@@ -324,6 +324,69 @@ test "dirty linked worktree owning base branch rejects promotion" with fs, exec,
     assert br_out.trim() == ""
 }
 
+priv fn assert_ignored_path_collision(dir: str, local_is_file: bool, linked: bool) -> Result<void, str> needs { fs, exec, clock, rand } {
+    init_test_repo(dir)?
+    let _ = tgit_ok(dir, ["checkout", "worker"], 15000)?
+    let incoming = if local_is_file { "cache/file" } else { "cache" }
+    let local = if local_is_file { "cache" } else { "cache/file" }
+    if local_is_file {
+        fs_mkdir_all(f"{dir}/cache")?
+    }
+    fs_write_text(f"{dir}/{incoming}", "incoming content\n")?
+    let _ = tgit_ok(dir, ["add", "--", incoming], 10000)?
+    let _ = tgit_ok(dir, ["commit", "-m", "add incoming cache path"], 15000)?
+
+    let mut owner = dir
+    if linked {
+        owner = f"{dir}_owner"
+        let _ = tgit_ok(dir, ["worktree", "add", owner, "master"], 30000)?
+    } else {
+        let _ = tgit_ok(dir, ["checkout", "master"], 15000)?
+    }
+    let base_before = tgit_ok(owner, ["rev-parse", "HEAD"], 10000)?
+    fs_write_text(f"{dir}/.git/info/exclude", f"/{local}\n")?
+    if not local_is_file {
+        fs_mkdir_all(f"{owner}/cache")?
+    }
+    fs_write_text(f"{owner}/{local}", "local ignored content\n")?
+    assert tgit_ok(owner, ["check-ignore", "--", local], 10000)? == local
+
+    let res = integrate_branch_isolated(dir, "master", "worker", "task_path_collision", "true", 60000)?
+    assert not res.ok
+    assert res.failure_phase == "base_advance"
+    assert res.error_msg.starts_with("base_ignored_or_untracked_collision:")
+    assert res.error_msg.contains(f"files in {owner}: {local}")
+    assert tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)? == base_before
+    assert tgit_ok(owner, ["rev-parse", "HEAD"], 10000)? == base_before
+    assert fs_read_text(f"{owner}/{local}")? == "local ignored content\n"
+    assert not fs_exists(f"{owner}/worker.txt")?
+    let wt_list = tgit_ok(dir, ["worktree", "list", "--porcelain"], 15000)?
+    assert not wt_list.contains("mage_refinery_")
+    assert tgit_ok(dir, ["branch", "--list", "mage/integrate/*"], 15000)? == ""
+    if linked {
+        let _ = tgit_ok(dir, ["worktree", "remove", "--force", owner], 30000)?
+    }
+    return Ok()
+}
+
+test "path collision predicate requires a complete path component" {
+    assert rf_paths_collide("cache", "cache")
+    assert rf_paths_collide("cache", "cache/file")
+    assert rf_paths_collide("cache/file", "cache")
+    assert not rf_paths_collide("cache", "cache-old/file")
+    assert not rf_paths_collide("cache/local", "cache/incoming")
+}
+
+test "ignored cache file blocks promotion of a tracked cache directory" with fs, exec, rand, fake_clock(2000) {
+    assert_ignored_path_collision(f"/tmp/mage_test_rf_local_file_{rand_u64()}", true, false)?
+    assert_ignored_path_collision(f"/tmp/mage_test_rf_linked_file_{rand_u64()}", true, true)?
+}
+
+test "ignored file in cache directory blocks promotion of a tracked cache file" with fs, exec, rand, fake_clock(2000) {
+    assert_ignored_path_collision(f"/tmp/mage_test_rf_local_dir_{rand_u64()}", false, false)?
+    assert_ignored_path_collision(f"/tmp/mage_test_rf_linked_dir_{rand_u64()}", false, true)?
+}
+
 test "unmodified baseline and failed test runs cannot replace a verified checkpoint" {
     assert checkpoint_is_verified(17, true, 4)
     assert not checkpoint_is_verified(0, false, 0)

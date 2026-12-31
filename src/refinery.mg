@@ -469,6 +469,23 @@ priv fn rf_split_nul(raw: str) -> [str] {
     return out
 }
 
+fn rf_paths_collide(a: str, b: str) -> bool {
+    return a == b or a.starts_with(b + "/") or b.starts_with(a + "/")
+}
+
+priv fn rf_path_prefixes(path: str) -> [str] {
+    let mut prefixes: [str] = []
+    let mut i: i64 = 0
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            prefixes.push(path[0..i])
+        }
+        i += 1
+    }
+    prefixes.push(path)
+    return prefixes
+}
+
 priv fn rf_check_base_path_collisions(target_dir: str, base_sha: str, merged_sha: str) -> Result<void, str> needs { exec } {
     let (d_rc, d_out, d_err) = rf_git(target_dir, ["diff", "--name-only", "-z", f"{base_sha}..{merged_sha}"], 15000)?
     if d_rc != 0 {
@@ -479,9 +496,11 @@ priv fn rf_check_base_path_collisions(target_dir: str, base_sha: str, merged_sha
         return Ok()
     }
     let mut incoming_set: Map<str, bool> = {}
+    let mut incoming_prefixes: Map<str, bool> = {}
     for p in incoming {
-        if p != "" {
-            incoming_set.set(p, true)
+        incoming_set.set(p, true)
+        for prefix in rf_path_prefixes(p) {
+            incoming_prefixes.set(prefix, true)
         }
     }
     let (ig_rc, ig_out, ig_err) = rf_git(target_dir, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], 15000)?
@@ -493,14 +512,18 @@ priv fn rf_check_base_path_collisions(target_dir: str, base_sha: str, merged_sha
         return Err(f"base_collision_untracked_failed: {un_err.trim()}")
     }
     let mut collisions: [str] = []
-    for p in rf_split_nul(ig_out) {
-        if incoming_set.contains(p) {
-            collisions.push(p)
-        }
-    }
-    for p in rf_split_nul(un_out) {
-        if incoming_set.contains(p) {
-            collisions.push(p)
+    for local_out in [ig_out, un_out] {
+        for p in rf_split_nul(local_out) {
+            if incoming_prefixes.contains(p) {
+                collisions.push(p)
+            } else {
+                for prefix in rf_path_prefixes(p) {
+                    if incoming_set.contains(prefix) {
+                        collisions.push(p)
+                        break
+                    }
+                }
+            }
         }
     }
     if collisions.len() > 0 {
