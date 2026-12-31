@@ -1613,7 +1613,7 @@ test "e2e v032 P1-3: live read dispatcher defaults to 400 lines, consecutive tur
     assert leg_rep == "warn10=true block11=true unlock13=true"
 }
 
-test "e2e v033 P0-1: tracked .mage/config.toml rejected by cleanliness while untracked .mage/spill/x.log allowed" with fs, exec, fake_clock(90000), rand {
+test "e2e v033 P0-1: tracked .mage/config.toml and untracked .mage/spill/x.log are both rejected by integration cleanliness" with fs, exec, fake_clock(90000), rand {
     let dir = f"/tmp/mage_e2e_v033_p01_{rand_u64()}"
     let _ = e2e_init_repo(dir, "base.txt", "base\n")?
     let base_br = e2e_git_ok(dir, ["rev-parse", "--abbrev-ref", "HEAD"])?
@@ -1658,12 +1658,14 @@ test "e2e v033 P0-1: tracked .mage/config.toml rejected by cleanliness while unt
         dir,
         base_br,
         "w_cfg_dirty",
-        "t_spill_ok",
+        "t_spill_rejected",
         "mkdir -p .mage/spill && echo log > .mage/spill/x.log",
         15000
     )?
-    assert r_spill.ok
-    assert e2e_git_ok(dir, ["rev-parse", f"refs/heads/{base_br}"])? != base_before
+    assert not r_spill.ok
+    assert r_spill.failure_phase == "dirty_after_verify"
+    assert r_spill.error_msg.contains("[preserved integration_worktree=")
+    assert e2e_git_ok(dir, ["rev-parse", f"refs/heads/{base_br}"])? == base_before
 }
 
 priv fn mock_zero_usage_server(srv: i64, report_ch: chan<i64>) needs { net, async } {

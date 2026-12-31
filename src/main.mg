@@ -2460,16 +2460,7 @@ priv fn verify_branch_owned_files_before_deadline(repo_dir: str, base_sha: str, 
 }
 
 priv fn check_integration_worktree_clean_before_deadline(wp: str, deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
-    let (rc, out, err) = git_before_deadline(wp, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"], 15000, deadline_ms)?
-    if rc != 0 or err.trim() != "" or out.len() >= 16 * 1024 * 1024 {
-        return Err(f"dirty_after_verify: git status failed or output may be incomplete: {err.trim()}")
-    }
-    for line in out.lines() {
-        if line.trim() != "" and not (line.len() >= 4 and line.starts_with("?? ") and is_worker_mage_runtime_untracked(unquote_git_path(line[3..]))) {
-            return Err(f"dirty_after_verify: {line}")
-        }
-    }
-    return Ok()
+    return check_integration_worktree_clean_deadline(wp, deadline_ms)
 }
 
 fn can_remove_worker_worktree(wt_path: str, owned: bool, resumed: bool) -> bool needs { exec } {
@@ -2486,7 +2477,13 @@ fn can_remove_worker_worktree(wt_path: str, owned: bool, resumed: bool) -> bool 
                 if line.len() < 4 or not (line.starts_with("?? ") or line.starts_with("!! ")) {
                     return false
                 }
-                if not is_worker_mage_runtime_untracked(unquote_git_path(line[3..])) {
+                let p = unquote_git_path(line[3..])
+                let allowed = if line.starts_with("?? ") {
+                    is_worker_porcelain_runtime_path(p)
+                } else {
+                    is_worker_mage_runtime_untracked(p)
+                }
+                if not allowed {
                     return false
                 }
             }
@@ -2497,6 +2494,31 @@ fn can_remove_worker_worktree(wt_path: str, owned: bool, resumed: bool) -> bool 
 
 priv fn is_worker_mage_runtime_untracked(path: str) -> bool {
     return path == ".mage/trace.jsonl" or path == ".mage/repair_trace.jsonl" or path == ".mage/best.index" or path == ".mage/error_summary.json" or path == ".mage/worktree_owner.json" or path == ".mage/trajectory.jsonl" or path == ".mage/checkpoint.json" or path == ".mage/best_checkpoint.json"
+}
+
+priv fn is_worker_porcelain_runtime_path(path: str) -> bool {
+    return is_worker_mage_runtime_untracked(path) or path.starts_with(".mage/spill/step_") or path.starts_with(".mage/jobs/job_")
+}
+
+priv fn check_worker_workdir_clean(workdir: str) -> Result<void, str> needs { exec } {
+    let (rc, out, err) = git_exec(workdir, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], 15000)?
+    if rc != 0 or err.trim() != "" or out.len() >= 16 * 1024 * 1024 {
+        return Err(f"dirty_workdir: git status failed or incomplete: {err.trim()}")
+    }
+    for line in out.lines() {
+        let tr = line.trim()
+        if tr == "" {
+            continue
+        }
+        if line.len() >= 4 and line.starts_with("?? ") {
+            let p = unquote_git_path(line[3..])
+            if is_worker_porcelain_runtime_path(p) {
+                continue
+            }
+        }
+        return Err(f"dirty_workdir: {tr}")
+    }
+    return Ok()
 }
 
 fn parse_porcelain_paths(raw: str) -> [str] {
@@ -2524,12 +2546,12 @@ fn parse_porcelain_paths(raw: str) -> [str] {
             }
         }
         for cp in candidates {
-            if line.starts_with("?? ") and is_worker_mage_runtime_untracked(cp) {
+            if line.starts_with("?? ") and is_worker_porcelain_runtime_path(cp) {
                 continue
             }
             match normalize_rel_path(cp) {
                 Ok(norm) {
-                    if line.starts_with("?? ") and is_worker_mage_runtime_untracked(norm) {
+                    if line.starts_with("?? ") and is_worker_porcelain_runtime_path(norm) {
                         continue
                     }
                     if not str_list_contains(out, norm) {
@@ -3238,7 +3260,7 @@ priv fn porcelain_z_push_add(edits: SnapshotIndexEdits, raw_path: str, untracked
         Ok(n) => n
         Err(_) => p
     }
-    if untracked and is_worker_mage_runtime_untracked(norm) {
+    if untracked and is_worker_porcelain_runtime_path(norm) {
         return
     }
     if not str_list_contains(edits.to_add, norm) {
@@ -3255,7 +3277,7 @@ priv fn porcelain_z_push_remove(edits: SnapshotIndexEdits, raw_path: str) {
         Ok(n) => n
         Err(_) => p
     }
-    if is_worker_mage_runtime_untracked(norm) {
+    if is_worker_porcelain_runtime_path(norm) {
         return
     }
     if not str_list_contains(edits.to_remove, norm) {
@@ -3652,7 +3674,7 @@ priv fn run_peer_review_check_route_deadline(
             for line in st.1.lines() {
                 if line.len() >= 4 and line.starts_with("?? ") {
                     let rel = unquote_git_path(line[3..])
-                    if rel == "" or is_worker_mage_runtime_untracked(rel) {
+                    if rel == "" or is_worker_porcelain_runtime_path(rel) {
                         continue
                     }
                     match safe_resolve_path(wt_path, rel) {
@@ -3889,7 +3911,7 @@ priv fn hash_untracked_files_from_status(workdir: str, status_raw: str) -> Resul
     for line in status_raw.lines() {
         if line.len() >= 4 and line.starts_with("?? ") {
             let rel = unquote_git_path(line[3..])
-            if rel == "" or is_worker_mage_runtime_untracked(rel) {
+            if rel == "" or is_worker_porcelain_runtime_path(rel) {
                 continue
             }
             match safe_resolve_path(workdir, rel) {
@@ -3983,6 +4005,7 @@ fn capture_worktree_rev(workdir: str, has_git: bool, _mut_counter: i64) -> (str,
         ""
     }
     let mut non_mage_dirty = false
+    let mut filtered_status_lines: [str] = []
     for line in status.lines() {
         let tr = line.trim()
         if tr == "" {
@@ -3990,16 +4013,17 @@ fn capture_worktree_rev(workdir: str, has_git: bool, _mut_counter: i64) -> (str,
         }
         if line.len() >= 4 and line.starts_with("?? ") {
             let p = unquote_git_path(line[3..])
-            if is_worker_mage_runtime_untracked(p) {
+            if is_worker_porcelain_runtime_path(p) {
                 continue
             }
         }
         non_mage_dirty = true
-        break
+        filtered_status_lines.push(line)
     }
     if not non_mage_dirty {
         return (head, tree)
     }
+    let filtered_status = str_join(filtered_status_lines, "\n")
     let diff_head = if head != "" {
         match git_exec(workdir, ["diff", "--binary", "HEAD"], 8000) {
             Ok(t) {
@@ -4034,7 +4058,7 @@ fn capture_worktree_rev(workdir: str, has_git: bool, _mut_counter: i64) -> (str,
         Ok(v) => v
         Err(e) => return ("rev_error", e)
     }
-    let rev_tree = sha256_hex(f"{head}|{tree}|{status}|{diff_head}|{diff_c}|{untracked_h}")[..24]
+    let rev_tree = sha256_hex(f"{head}|{tree}|{filtered_status}|{diff_head}|{diff_c}|{untracked_h}")[..24]
     return (head, rev_tree)
 }
 
@@ -9536,7 +9560,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                             unknown_cost_turns += ds.unknown_cost_turns
                         }
                         if has_git_repo {
-                            match check_integration_worktree_clean(workdir) {
+                            match check_worker_workdir_clean(workdir) {
                                 Ok(_) {}
                                 Err(_) {
                                     direct_mutations += 1
@@ -9896,7 +9920,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         let _ = job_cleanup_all(mut job_reg)
     }
     if parent_bg_jobs_started > 0 and has_git_repo {
-        match check_integration_worktree_clean(workdir) {
+        match check_worker_workdir_clean(workdir) {
             Ok(_) {}
             Err(_) {
                 direct_mutations += 1

@@ -1181,6 +1181,7 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
     }
     let mut final_text = ""
     let mut saw_turn_completed = false
+    let mut active_turn_id = ""
     let mut line_no: i64 = 0
     let mut inp: i64 = 0
     let mut outp: i64 = 0
@@ -1196,6 +1197,22 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
         }
         let ev_type = j_str_or(line, "type", "")
         let item = j_raw_or(line, "item", "")
+        let turn_obj = j_raw_or(line, "turn", "")
+        let mut ev_turn_id = j_str_or(line, "turn_id", "").trim()
+        if ev_turn_id == "" and turn_obj.starts_with("{") {
+            ev_turn_id = j_str_or(turn_obj, "id", "").trim()
+        }
+        if ev_turn_id == "" and item.starts_with("{") {
+            ev_turn_id = j_str_or(item, "turn_id", "").trim()
+        }
+        if ev_turn_id != "" {
+            if active_turn_id != "" and ev_turn_id != active_turn_id {
+                return Err("adapters: codex jsonl turn_id mismatch")
+            }
+            if active_turn_id == "" {
+                active_turn_id = ev_turn_id
+            }
+        }
         let is_message = is_codex_message(ev_type)
         if saw_turn_completed {
             return Err("adapters: codex jsonl event after turn.completed")

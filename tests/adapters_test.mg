@@ -684,6 +684,7 @@ test "Codex JSONL requires an uncontradicted terminal turn.completed" {
         item + "\n" + r#"{"type":"turn.completed","error":{"message":"failed"}}"#,
         item + "\n" + r#"{"type":"turn.completed","turn":{"error":["failed"]}}"#,
         r#"{"type":"thread.started","error":"failed"}"# + "\n" + ready,
+        r#"{"type":"turn.started","turn_id":"A"}"# + "\n" + item + "\n" + r#"{"type":"turn.completed","turn_id":"B"}"#,
         r#"{"type":"thread.started","response":{"is_error":true}}"# + "\n" + ready,
         ready + "\n" + r#"{"type":"trailer","status":"failed"}"#,
         ready + "\n" + r#"{"type":"trailer","payload":{"status":"ok"}}"#,

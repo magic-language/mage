@@ -702,20 +702,21 @@ priv fn assert_ignored_spill_preserved(verify_ok: bool) -> Result<void, str> nee
         cmd = cmd + " && exit 3"
     }
     let res = integrate_branch_isolated(dir, "master", "worker", "ignored_spill", cmd, 10000)?
-    assert not res.ok
     assert res.evidence.verify_passed == verify_ok
     if verify_ok {
-        assert res.failure_phase == "dirty_after_verify"
+        assert res.ok
+        assert tgit_ok(dir, ["rev-parse", "master"], 10000)? != before
     } else {
+        assert not res.ok
         assert res.failure_phase == "verify_failed"
         assert res.verify_exit_code == 3
+        assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == before
     }
-    assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == before
     assert_preserved_refinery_note(dir, res, ".mage/spill/user.txt", "ignored-note\n")?
     return Ok()
 }
 
-test "successful verifier cannot promote or discard an ignored user spill file" with fs, exec, rand, fake_clock(2000) {
+test "successful verifier promotes and preserves an ignored user spill file" with fs, exec, rand, fake_clock(2000) {
     assert_ignored_spill_preserved(true)?
 }
 

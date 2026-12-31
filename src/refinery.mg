@@ -424,10 +424,8 @@ priv fn rf_abort_merge(wp: str, hard_deadline_ms: i64) -> Result<str, str> needs
 }
 
 fn is_allowed_mage_untracked_path(path: str) -> bool {
-    if path == ".mage/trajectory.jsonl" or path == ".mage/checkpoint.json" or path == ".mage/best_checkpoint.json" or path == ".mage/worktree_owner.json" {
-        return true
-    }
-    return path.starts_with(".mage/spill/") or path.starts_with(".mage/jobs/")
+    let _ = path
+    return false
 }
 
 fn verify_branch_owned_files_deadline(worktree_path: str, base_sha: str, target_sha: str, owned_files: [str], hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
@@ -439,12 +437,12 @@ fn verify_branch_owned_files_deadline(worktree_path: str, base_sha: str, target_
 }
 
 fn check_integration_worktree_clean(worktree_path: str) -> Result<void, str> needs { exec } {
-    let (rc, out, err) = rf_git(worktree_path, ["-c", "core.quotePath=false", "status", "--ignored", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], 15000)?
+    let (rc, out, err) = rf_git(worktree_path, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], 15000)?
     return rf_check_integration_status(rc, out, err)
 }
 
 fn check_integration_worktree_clean_deadline(worktree_path: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
-    let (rc, out, err) = rf_git_deadline(worktree_path, ["-c", "core.quotePath=false", "status", "--ignored", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], 15000, hard_deadline_ms)?
+    let (rc, out, err) = rf_git_deadline(worktree_path, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], 15000, hard_deadline_ms)?
     return rf_check_integration_status(rc, out, err)
 }
 
@@ -578,9 +576,130 @@ priv fn rf_promotion_diff(cwd: str, old: str, next: str, filter: str, hard_deadl
     return Ok(out)
 }
 
+priv fn rf_safe_rel_path(path: str) -> bool {
+    if path == "" or path.starts_with("/") or path.ends_with("/") {
+        return false
+    }
+    for part in path.split("/") {
+        if part == "" or part == "." or part == ".." or part == ".git" {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn rf_slash_count(path: str) -> i64 {
+    let mut n = 0
+    for i in 0..path.len() {
+        if path.byte_at(i) == 47 {
+            n += 1
+        }
+    }
+    return n
+}
+
+priv fn rf_sort_str_list(items: [str]) -> [str] {
+    let mut out: [str] = []
+    for x in items {
+        out.push(x)
+    }
+    out.sort()
+    return out
+}
+
+priv fn rf_sort_dirs_deepest(items: [str]) -> [str] {
+    let mut out: [str] = []
+    for x in items {
+        out.push(x)
+    }
+    let n = out.len()
+    let mut i = 0
+    while i < n {
+        let mut best = i
+        let mut j = i + 1
+        while j < n {
+            let dc = rf_slash_count(out[j])
+            let bc = rf_slash_count(out[best])
+            if dc > bc or (dc == bc and out[j] < out[best]) {
+                best = j
+            }
+            j += 1
+        }
+        if best != i {
+            let tmp = out[i]
+            out[i] = out[best]
+            out[best] = tmp
+        }
+        i += 1
+    }
+    return out
+}
+
 priv fn rf_promotion_added_paths(cwd: str, mode: str, paths: str) -> Result<str, str> needs { exec } {
-    let script = "import errno, os, stat, sys\npaths = sys.stdin.buffer.read().split(b'\\0')[:-1]\nflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\nroot = os.open('.', flags)\ndef parent(parts):\n    fd = os.dup(root)\n    try:\n        for p in parts:\n            child = os.open(p, flags, dir_fd=fd)\n            os.close(fd)\n            fd = child\n        return fd\n    except OSError:\n        os.close(fd)\n        raise\ndef visit(path, remove):\n    parts = path.split(b'/')\n    if any(p in (b'', b'.', b'..', b'.git') for p in parts):\n        raise ValueError()\n    try:\n        fd = parent(parts[:-1])\n    except (FileNotFoundError, NotADirectoryError):\n        return\n    try:\n        name = parts[-1]\n        if remove == 'unlink':\n            m = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode\n            if stat.S_ISREG(m) or stat.S_ISLNK(m):\n                os.unlink(name, dir_fd=fd)\n            else:\n                raise ValueError()\n        else:\n            os.rmdir(name, dir_fd=fd)\n    except FileNotFoundError:\n        pass\n    except OSError as e:\n        if remove != 'rmdir' or e.errno not in (errno.ENOTEMPTY, errno.ENOTDIR):\n            raise\n    finally:\n        os.close(fd)\nmode = sys.argv[1]\nif mode == 'snapshot':\n    dirs = set()\n    for path in paths:\n        while b'/' in path:\n            path = path.rsplit(b'/', 1)[0]\n            if not os.path.isdir(path) or os.path.islink(path):\n                dirs.add(path)\n    for path in sorted(dirs, key=lambda p: (-p.count(b'/'), p)):\n        sys.stdout.buffer.write(path + b'\\0')\nelse:\n    for path in paths:\n        visit(path, mode)\n"
-    return rf_command("python3", ["-c", script, mode], cwd, paths)
+    let items = rf_split_nul(paths)
+    for p in items {
+        if not rf_safe_rel_path(p) {
+            return Err(f"unsafe_promotion_path: {p}")
+        }
+    }
+    if mode == "snapshot" {
+        let mut seen: Set<str> = Set::new()
+        let mut dirs: [str] = []
+        for p in items {
+            let mut cur = p
+            while true {
+                let mut slash = -1
+                let mut i = cur.len() - 1
+                while i >= 0 {
+                    if cur.byte_at(i) == 47 {
+                        slash = i
+                        break
+                    }
+                    i -= 1
+                }
+                if slash <= 0 {
+                    break
+                }
+                cur = cur[..slash]
+                if not seen.contains(cur) {
+                    seen.insert(cur)
+                    dirs.push(cur)
+                }
+            }
+        }
+        if dirs.len() == 0 {
+            return Ok("")
+        }
+        let mut args = ["-c", "for d do if [ ! -d \"$d\" ] || [ -L \"$d\" ]; then printf '%s\\0' \"$d\"; fi; done", "sh"]
+        for d in dirs {
+            args.push(d)
+        }
+        let raw = rf_command("sh", args, cwd, "")?
+        let missing = rf_sort_dirs_deepest(rf_split_nul(raw))
+        if missing.len() == 0 {
+            return Ok("")
+        }
+        let mut sb = StrBuf::new(64)
+        for d in missing {
+            sb.push(d)
+            sb.push_byte(0)
+        }
+        return Ok(sb.to_str())
+    }
+    if mode == "unlink" {
+        for p in items {
+            let _ = rf_command("sh", ["-c", "if [ -e \"$1\" ] || [ -L \"$1\" ]; then if [ -f \"$1\" ] || [ -L \"$1\" ]; then rm -f -- \"$1\"; else exit 1; fi; fi", "sh", p], cwd, "")?
+        }
+        return Ok("")
+    }
+    if mode == "rmdir" {
+        for d in items {
+            let env_map: Map<str, str> = {}
+            let _ = exec_run_ex("sh", ["-c", "if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then rmdir -- \"$1\" 2>/dev/null || true; fi", "sh", d], cwd, env_map, "", 10000)?
+        }
+        return Ok("")
+    }
+    return Err(f"unknown_promotion_path_mode: {mode}")
 }
 
 priv fn rf_promotion_verify(cwd: str, branch_ref: str, sha: str, checked_out: bool, locks: [str]) -> Result<void, str> needs { exec } {
@@ -890,7 +1009,8 @@ fn create_integration_worktree_deadline(
 }
 
 priv fn rf_check_integration_cleanup_status(wp: str) -> Result<void, str> needs { exec } {
-    return check_integration_worktree_clean(wp)
+    let (rc, out, err) = rf_git(wp, ["-c", "core.quotePath=false", "status", "--ignored", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], 15000)?
+    return rf_check_integration_status(rc, out, err)
 }
 
 priv fn rf_command(cmd: str, args: [str], cwd: str, input: str) -> Result<str, str> needs { exec } {
@@ -915,89 +1035,114 @@ priv fn rf_restore_quarantine(repo: str, wp: str, q: str, reason: str) -> Result
     return Ok(f"[preserved integration_worktree={q}] {reason}")
 }
 
-priv fn rf_remove_quarantine(q: str) -> Result<str, str> needs { exec } {
-    let script = str_join([
-        "import os, stat, subprocess, sys",
-        "root = sys.argv[1]",
-        "flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW",
-        "fd = os.open(root, flags)",
-        "def entries(fd):",
-        "    return [os.fsencode(n) for n in os.listdir(fd)]",
-        "def mode(fd, name):",
-        "    return os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode",
-        "def git_paths(args):",
-        "    result = subprocess.run(['git', *args], cwd=root, capture_output=True, check=True)",
-        "    raw = result.stdout",
-        "    if result.stderr or (raw and not raw.endswith(b'\\0')):",
-        "        raise ValueError()",
-        "    return raw.split(b'\\0')[:-1]",
-        "def remove_tracked(fd, parts):",
-        "    name = parts[0]",
-        "    if len(parts) > 1:",
-        "        child = os.open(name, flags, dir_fd=fd)",
-        "        try:",
-        "            remove_tracked(child, parts[1:])",
-        "        finally:",
-        "            os.close(child)",
-        "    else:",
-        "        m = mode(fd, name)",
-        "        if not (stat.S_ISREG(m) or stat.S_ISLNK(m)):",
-        "            raise ValueError()",
-        "        os.unlink(name, dir_fd=fd)",
-        "def empty_dirs(fd, top, remove):",
-        "    for name in entries(fd):",
-        "        if top and name == b'.git':",
-        "            continue",
-        "        if not stat.S_ISDIR(mode(fd, name)):",
-        "            raise ValueError()",
-        "        child = os.open(name, flags, dir_fd=fd)",
-        "        try:",
-        "            empty_dirs(child, False, remove)",
-        "        finally:",
-        "            os.close(child)",
-        "        if remove:",
-        "            os.rmdir(name, dir_fd=fd)",
-        "try:",
-        "    pointer = os.open(b'.git', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)",
-        "    with os.fdopen(pointer, 'rb') as stream:",
-        "        pointer_stat = os.fstat(stream.fileno())",
-        "        if not stat.S_ISREG(pointer_stat.st_mode):",
-        "            raise ValueError()",
-        "        data = stream.read()",
-        "    tracked = git_paths(['ls-files', '-z'])",
-        "    if sorted(tracked) != sorted(git_paths(['ls-tree', '-r', '--name-only', '-z', 'HEAD'])):",
-        "        raise ValueError()",
-        "    if git_paths(['ls-files', '-v', '-z']) != [b'H ' + p for p in tracked]:",
-        "        raise ValueError()",
-        "    for path in tracked:",
-        "        parts = path.split(b'/')",
-        "        if any(p in (b'', b'.', b'..', b'.git') for p in parts):",
-        "            raise ValueError()",
-        "        remove_tracked(fd, parts)",
-        "    empty_dirs(fd, True, False)",
-        "except (OSError, ValueError, subprocess.SubprocessError):",
-        "    print('concurrent_write_detected')",
-        "    sys.exit(0)",
-        "removed_pointer = False",
-        "try:",
-        "    empty_dirs(fd, True, True)",
-        "    current = os.stat(b'.git', dir_fd=fd, follow_symlinks=False)",
-        "    if entries(fd) != [b'.git'] or not os.path.samestat(current, pointer_stat):",
-        "        raise ValueError()",
-        "    os.unlink(b'.git', dir_fd=fd)",
-        "    removed_pointer = True",
-        "    os.rmdir(root)",
-        "except (OSError, ValueError):",
-        "    if removed_pointer:",
-        "        try:",
-        "            pointer = os.open(b'.git', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd)",
-        "            with os.fdopen(pointer, 'wb') as stream:",
-        "                stream.write(data)",
-        "        except OSError:",
-        "            pass",
-        "    print('rmdir_nonempty')"
-    ], "\n")
-    return rf_command("python3", ["-c", script, q], q, "")
+priv fn rf_is_real_dir(cwd: str, rel: str) -> Result<bool, str> needs { exec } {
+    let env_map: Map<str, str> = {}
+    let (rc, _, _) = exec_run_ex("sh", ["-c", "[ -d \"$1\" ] && [ ! -L \"$1\" ]", "sh", rel], cwd, env_map, "", 10000)?
+    return Ok(rc == 0)
+}
+
+priv fn rf_collect_quarantine_dirs(root: str, rel: str, top: bool, mut dirs: [str]) -> Result<bool, str> needs { fs, exec } {
+    let dir_path = if rel == "" { root } else { f"{root}/{rel}" }
+    let entries = match fs_list_dir(dir_path) {
+        Ok(xs) => xs
+        Err(_) => return Ok(false)
+    }
+    for name in entries {
+        if top and name == ".git" {
+            continue
+        }
+        let child_rel = if rel == "" { name } else { f"{rel}/{name}" }
+        if not rf_is_real_dir(root, child_rel)? {
+            return Ok(false)
+        }
+        if not rf_collect_quarantine_dirs(root, child_rel, false, mut dirs)? {
+            return Ok(false)
+        }
+        dirs.push(child_rel)
+    }
+    return Ok(true)
+}
+
+priv fn rf_remove_quarantine(q: str) -> Result<str, str> needs { fs, exec } {
+    let env_map: Map<str, str> = {}
+    let (ptr_rc, _, _) = exec_run_ex("sh", ["-c", "[ -f .git ] && [ ! -L .git ]", "sh"], q, env_map, "", 10000)?
+    if ptr_rc != 0 {
+        return Ok("concurrent_write_detected")
+    }
+    let git_ptr_data = match fs_read_text(f"{q}/.git") {
+        Ok(d) => d
+        Err(_) => return Ok("concurrent_write_detected")
+    }
+    let tracked_raw = match rf_command("git", ["ls-files", "-z"], q, "") {
+        Ok(o) => o
+        Err(_) => return Ok("concurrent_write_detected")
+    }
+    let head_raw = match rf_command("git", ["ls-tree", "-r", "--name-only", "-z", "HEAD"], q, "") {
+        Ok(o) => o
+        Err(_) => return Ok("concurrent_write_detected")
+    }
+    let verbose_raw = match rf_command("git", ["ls-files", "-v", "-z"], q, "") {
+        Ok(o) => o
+        Err(_) => return Ok("concurrent_write_detected")
+    }
+    if (tracked_raw != "" and tracked_raw.byte_at(tracked_raw.len() - 1) != 0) or (head_raw != "" and head_raw.byte_at(head_raw.len() - 1) != 0) or (verbose_raw != "" and verbose_raw.byte_at(verbose_raw.len() - 1) != 0) {
+        return Ok("concurrent_write_detected")
+    }
+    let tracked = rf_split_nul(tracked_raw)
+    let head_files = rf_split_nul(head_raw)
+    let verbose = rf_split_nul(verbose_raw)
+    let s_tracked = rf_sort_str_list(tracked)
+    let s_head = rf_sort_str_list(head_files)
+    if s_tracked.len() != s_head.len() or verbose.len() != tracked.len() {
+        return Ok("concurrent_write_detected")
+    }
+    for i in 0..s_tracked.len() {
+        if s_tracked[i] != s_head[i] {
+            return Ok("concurrent_write_detected")
+        }
+    }
+    for i in 0..tracked.len() {
+        if verbose[i] != f"H {tracked[i]}" or not rf_safe_rel_path(tracked[i]) {
+            return Ok("concurrent_write_detected")
+        }
+    }
+    for p in tracked {
+        let (u_rc, _, _) = exec_run_ex("sh", ["-c", "if [ -L \"$1\" ] || [ -f \"$1\" ]; then unlink \"$1\"; else exit 1; fi", "sh", p], q, env_map, "", 10000)?
+        if u_rc != 0 {
+            return Ok("concurrent_write_detected")
+        }
+    }
+    let mut dirs: [str] = []
+    if not rf_collect_quarantine_dirs(q, "", true, mut dirs)? {
+        return Ok("concurrent_write_detected")
+    }
+    for d in dirs {
+        let (r_rc, _, _) = exec_run_ex("rmdir", ["--", d], q, env_map, "", 10000)?
+        if r_rc != 0 {
+            return Ok("rmdir_nonempty")
+        }
+    }
+    let remaining = match fs_list_dir(q) {
+        Ok(xs) => xs
+        Err(_) => return Ok("rmdir_nonempty")
+    }
+    if remaining.len() != 1 or remaining[0] != ".git" {
+        return Ok("rmdir_nonempty")
+    }
+    let (ptr_chk, _, _) = exec_run_ex("sh", ["-c", "[ -f .git ] && [ ! -L .git ]", "sh"], q, env_map, "", 10000)?
+    if ptr_chk != 0 {
+        return Ok("rmdir_nonempty")
+    }
+    let (un_rc, _, _) = exec_run_ex("unlink", [".git"], q, env_map, "", 10000)?
+    if un_rc != 0 {
+        return Ok("rmdir_nonempty")
+    }
+    let (rm_root_rc, _, _) = exec_run_ex("rmdir", ["--", q], "/tmp", env_map, "", 10000)?
+    if rm_root_rc != 0 {
+        let _ = fs_write_text(f"{q}/.git", git_ptr_data)
+        return Ok("rmdir_nonempty")
+    }
+    return Ok("")
 }
 
 priv fn rf_quarantine_integration(iw: IntegrationWorktree) -> Result<str, str> needs { fs, exec } {
