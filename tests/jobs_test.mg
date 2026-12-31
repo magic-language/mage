@@ -33,23 +33,27 @@ test "job_start runs a background command, polls to exited, and captures logs" w
             return
         }
     }
-    assert job.id == "job_1"
+    assert job.id.starts_with("job_")
+    assert job.id.ends_with("_1")
+    assert job.id.len() > 5
     assert job.cmd == "echo line1; echo line2"
     assert job.cwd == "/tmp"
     assert job.status == JobStatus.Running
     assert job.exit_code == -1
     assert job.timeout_ms == 60000
-    assert job.log_path == f"{dir}/job_1.log"
+    assert job.log_path.starts_with(f"{dir}/")
+    assert job.log_path.ends_with(".log")
     assert job.handle >= 0
     assert reg.jobs.len() == 1
     assert reg.next_id == 2
+    assert reg.session.len() > 0
     assert fs_exists(job.log_path)?
 
     let mut seen_exited = false
     let mut polls: i64 = 0
     while polls < 100 {
         if not seen_exited {
-            match job_status(mut reg, "job_1") {
+            match job_status(mut reg, job.id) {
                 Ok(s) => {
                     if s.status == JobStatus.Exited {
                         assert s.exit_code == 0
@@ -69,7 +73,7 @@ test "job_start runs a background command, polls to exited, and captures logs" w
     }
     assert seen_exited
 
-    let logs = match job_logs(reg, "job_1", 10, 8192) {
+    let logs = match job_logs(reg, job.id, 10, 8192) {
         Ok(t) => t
         Err(_) => {
             assert false
@@ -300,7 +304,7 @@ test "job_status transitions a running job to timed_out after its timeout elapse
     while polls < 300 {
         if not timed_out {
             advance_clock(100)
-            sleep_ms(10)
+            let _ = exec_run("/bin/sleep", ["0.01"], "", 1000)
             match job_status(mut reg, job.id) {
                 Ok(s) => {
                     if s.status == JobStatus.TimedOut {
@@ -388,4 +392,294 @@ test "job_start rejects empty commands, missing cwd, and unknown job ids" with f
             assert false
         }
     }
+}
+
+test "regression 1: run_command_soft reports pending state instead of success" with fs, exec, fake_clock(1000) {
+    let dir = "/tmp/mage_jobs_t_soft_pending"
+    let mut reg = job_registry_new(dir)
+    let res = run_command_soft(mut reg, "/tmp", "echo start; sleep 5", 40, 60000)
+    let (still_running, out, code, jid) = match res {
+        Ok(t) => t
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert still_running
+    assert code == -1
+    assert code != 0
+    assert out.contains("status=still_running")
+    assert out.contains("still_running=true")
+    assert jid.starts_with("job_")
+    let _ = job_kill(mut reg, jid)
+    let _ = job_cleanup_all(mut reg)
+
+    let mut q_done = false
+    let mut q_code: i64 = -1
+    let mut q_out = ""
+    let mut q_tries: i64 = 0
+    while q_tries < 30 and not q_done {
+        let quick = run_command_soft(mut reg, "/tmp", "exit 0", 600000, 600000)
+        match quick {
+            Ok(t) => {
+                let (q_run, q_t, q_c, q_jid) = t
+                if not q_run {
+                    q_done = true
+                    q_code = q_c
+                    q_out = q_t
+                } else {
+                    let _ = job_kill(mut reg, q_jid)
+                    let _ = job_cleanup_all(mut reg)
+                }
+            }
+            Err(_) => {
+                assert false
+                return
+            }
+        }
+        q_tries = q_tries + 1
+    }
+    assert q_done
+    assert q_code == 0
+    assert not q_out.contains("status=still_running")
+    let _ = job_cleanup_all(mut reg)
+}
+
+test "regression 2: deadline enforced independently of polling schedule" with fs, exec, fake_clock(1000) {
+    let dir = "/tmp/mage_jobs_t_deadline"
+    let mut reg = job_registry_new(dir)
+    let started = job_start(mut reg, "sleep 1.2; exit 0", "/tmp", 1000)
+    let job = match started {
+        Ok(j) => j
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let _ = exec_run("/bin/sleep", ["1.5"], "", 5000)
+    advance_clock(1500)
+    let st = match job_status(mut reg, job.id) {
+        Ok(s) => s
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert st.status == JobStatus.TimedOut
+    assert st.exit_code == -9
+    assert job_status_str(st.status) == "timed_out"
+    assert job_status_str(st.status) != "exited"
+    let _ = job_cleanup_all(mut reg)
+
+    let mut reg2 = job_registry_new("/tmp/mage_jobs_t_deadline_fast")
+    let started2 = job_start(mut reg2, "echo fast; exit 0", "/tmp", 5000)
+    let job2 = match started2 {
+        Ok(j) => j
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let _ = exec_run("/bin/sleep", ["0.8"], "", 5000)
+    let st2 = match job_status(mut reg2, job2.id) {
+        Ok(s) => s
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert st2.status == JobStatus.Exited
+    assert st2.exit_code == 0
+    let _ = job_cleanup_all(mut reg2)
+}
+
+test "regression 3: registries sharing a directory never collide" with fs, exec, fake_clock(1000) {
+    let dir = "/tmp/mage_jobs_t_nonce"
+    let mut reg_a = job_registry_new(dir)
+    let mut reg_b = job_registry_new(dir)
+    let a = match job_start(mut reg_a, "sleep 0.4; exit 3", "/tmp", 60000) {
+        Ok(j) => j
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let b = match job_start(mut reg_b, "exit 7", "/tmp", 60000) {
+        Ok(j) => j
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert a.id != b.id
+    assert a.log_path != b.log_path
+    assert reg_a.session != reg_b.session
+    assert fs_exists(a.log_path)?
+    assert fs_exists(b.log_path)?
+    let _ = exec_run("/bin/sleep", ["0.8"], "", 5000)
+    let a_st = match job_status(mut reg_a, a.id) {
+        Ok(s) => s
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let b_st = match job_status(mut reg_b, b.id) {
+        Ok(s) => s
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert a_st.status == JobStatus.Exited
+    assert a_st.exit_code == 3
+    assert b_st.status == JobStatus.Exited
+    assert b_st.exit_code == 7
+    let _ = job_cleanup_all(mut reg_a)
+    let _ = job_cleanup_all(mut reg_b)
+}
+
+test "regression 4: log and marker paths are absolute before spawning" with fs, exec, fake_clock(1000) {
+    let mut reg = job_registry_new("mage_jobs_absrel")
+    let started = job_start(mut reg, "echo absolute; exit 0", "/tmp", 60000)
+    let job = match started {
+        Ok(j) => j
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert job.log_path.starts_with("/")
+    assert job.log_path.starts_with("/tmp/")
+    let rc_path = f"{job.log_path}.rc"
+    let dur_path = f"{job.log_path}.dur"
+    let mut done = false
+    let mut polls: i64 = 0
+    while polls < 200 {
+        if not done {
+            match job_status(mut reg, job.id) {
+                Ok(s) => {
+                    if not (s.status == JobStatus.Running) {
+                        done = true
+                    } else {
+                        let _ = exec_run("/bin/sleep", ["0.02"], "", 2000)
+                    }
+                }
+                Err(_) => {
+                    break
+                }
+            }
+        }
+        polls = polls + 1
+    }
+    assert done
+    let fin = match job_status(mut reg, job.id) {
+        Ok(s) => s
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert fin.status == JobStatus.Exited
+    assert fin.exit_code == 0
+    assert fs_exists(rc_path)?
+    assert fs_exists(dur_path)?
+    let logs = match job_logs(reg, job.id, 5, 4096) {
+        Ok(t) => t
+        Err(_) => ""
+    }
+    assert logs == "absolute"
+    let _ = job_cleanup_all(mut reg)
+}
+
+test "regression 5: malformed or empty exit markers report Failed" with fs, exec, fake_clock(1000) {
+    let dir = "/tmp/mage_jobs_t_marker"
+    let mut reg = job_registry_new(dir)
+    let started = job_start(mut reg, "sleep 3", "/tmp", 60000)
+    let job = match started {
+        Ok(j) => j
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let rc_path = f"{job.log_path}.rc"
+    fs_write_text(rc_path, "")?
+    let empty_st = match job_status(mut reg, job.id) {
+        Ok(s) => s
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert empty_st.status == JobStatus.Failed
+    assert empty_st.exit_code == -1
+    assert job_status_str(empty_st.status) == "failed"
+
+    let mut reg2 = job_registry_new("/tmp/mage_jobs_t_marker_garbage")
+    let started2 = job_start(mut reg2, "sleep 3", "/tmp", 60000)
+    let job2 = match started2 {
+        Ok(j) => j
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let rc_path2 = f"{job2.log_path}.rc"
+    fs_write_text(rc_path2, "0abc")?
+    let garbage_st = match job_status(mut reg2, job2.id) {
+        Ok(s) => s
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert garbage_st.status == JobStatus.Failed
+    assert garbage_st.exit_code == -1
+
+    let mut reg3 = job_registry_new("/tmp/mage_jobs_t_marker_partial")
+    let started3 = job_start(mut reg3, "sleep 3", "/tmp", 60000)
+    let job3 = match started3 {
+        Ok(j) => j
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let rc_path3 = f"{job3.log_path}.rc"
+    fs_write_text(rc_path3, "3\n7")?
+    let partial_st = match job_status(mut reg3, job3.id) {
+        Ok(s) => s
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert partial_st.status == JobStatus.Failed
+    assert partial_st.exit_code == -1
+
+    let mut reg4 = job_registry_new("/tmp/mage_jobs_t_marker_ok")
+    let started4 = job_start(mut reg4, "sleep 3", "/tmp", 60000)
+    let job4 = match started4 {
+        Ok(j) => j
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let rc_path4 = f"{job4.log_path}.rc"
+    fs_write_text(rc_path4, "-7\n")?
+    let signed_st = match job_status(mut reg4, job4.id) {
+        Ok(s) => s
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert signed_st.status == JobStatus.Exited
+    assert signed_st.exit_code == -7
+    let _ = job_cleanup_all(mut reg)
+    let _ = job_cleanup_all(mut reg2)
+    let _ = job_cleanup_all(mut reg3)
+    let _ = job_cleanup_all(mut reg4)
 }
