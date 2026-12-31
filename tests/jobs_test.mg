@@ -552,7 +552,6 @@ test "regression 4: log and marker paths are absolute before spawning" with fs, 
     assert job.log_path.starts_with("/")
     assert job.log_path.starts_with("/tmp/")
     let rc_path = f"{job.log_path}.rc"
-    let dur_path = f"{job.log_path}.dur"
     let mut done = false
     let mut polls: i64 = 0
     while polls < 200 {
@@ -583,7 +582,6 @@ test "regression 4: log and marker paths are absolute before spawning" with fs, 
     assert fin.status == JobStatus.Exited
     assert fin.exit_code == 0
     assert fs_exists(rc_path)?
-    assert fs_exists(dur_path)?
     let logs = match job_logs(reg, job.id, 5, 4096) {
         Ok(t) => t
         Err(_) => ""

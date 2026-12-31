@@ -309,24 +309,18 @@ priv fn job_refresh(mut reg: JobRegistry, idx: i64) -> void needs { fs, exec, cl
         return
     }
     let rc_path = f"{cur.log_path}.rc"
-    let dur_path = f"{cur.log_path}.dur"
+    let to_path = f"{cur.log_path}.to"
     let done = match fs_exists(rc_path) {
         Ok(b) => b
         Err(_) => false
     }
     if done {
         let _ = exec_wait(cur.handle, 1000, 1024)
-        let dur = match job_read_marker(dur_path) {
-            Ok(d) => d
-            Err(_) => -1
+        let timed_out_marker = match fs_exists(to_path) {
+            Ok(b) => b
+            Err(_) => false
         }
-        let elapsed = now_ms() - cur.started_at_ms
-        let over_deadline = if dur >= 0 {
-            dur > cur.timeout_ms
-        } else {
-            elapsed >= cur.timeout_ms
-        }
-        if over_deadline {
+        if timed_out_marker {
             reg.jobs[idx].status = JobStatus.TimedOut
             reg.jobs[idx].exit_code = -9
         } else {
@@ -353,11 +347,11 @@ priv fn job_refresh(mut reg: JobRegistry, idx: i64) -> void needs { fs, exec, cl
             Err(_) => false
         }
         if not kill_ok and late_done {
-            let dur = match job_read_marker(dur_path) {
-                Ok(d) => d
-                Err(_) => -1
+            let timed_out_marker = match fs_exists(to_path) {
+                Ok(b) => b
+                Err(_) => false
             }
-            if dur >= 0 and dur <= cur.timeout_ms {
+            if not timed_out_marker {
                 match job_read_marker(rc_path) {
                     Ok(rc) => {
                         reg.jobs[idx].status = JobStatus.Exited
@@ -404,18 +398,18 @@ fn job_start(mut reg: JobRegistry, cmd: str, cwd: str, timeout_ms: i64) -> Resul
     let log_path = f"{base_dir}/{jid}.log"
     let rc_path = f"{log_path}.rc"
     let rc_tmp = f"{log_path}.rc.tmp"
-    let dur_path = f"{log_path}.dur"
-    let dur_tmp = f"{log_path}.dur.tmp"
+    let to_path = f"{log_path}.to"
+    let to_tmp = f"{log_path}.to.tmp"
     let _ = fs_remove(rc_path)
     let _ = fs_remove(rc_tmp)
-    let _ = fs_remove(dur_path)
-    let _ = fs_remove(dur_tmp)
+    let _ = fs_remove(to_path)
+    let _ = fs_remove(to_tmp)
     fs_write_text(log_path, "")?
     let quoted_log = job_shell_quote(log_path)
     let quoted_rc = job_shell_quote(rc_path)
     let quoted_tmp = job_shell_quote(rc_tmp)
-    let quoted_dur = job_shell_quote(dur_path)
-    let quoted_dur_tmp = job_shell_quote(dur_tmp)
+    let quoted_to = job_shell_quote(to_path)
+    let quoted_to_tmp = job_shell_quote(to_tmp)
     let t_sec = eff_timeout / 1000
     let t_rem = eff_timeout - t_sec * 1000
     let t_pad = if t_rem < 10 {
@@ -427,8 +421,7 @@ fn job_start(mut reg: JobRegistry, cmd: str, cwd: str, timeout_ms: i64) -> Resul
     }
     let t_arg = f"{t_sec}.{t_pad}s"
     let quoted_cmd = job_shell_quote(cmd)
-    let over_ms = eff_timeout + 1
-    let shell_cmd = f"__t0=$(date +%s%3N); timeout -k 0.2s {t_arg} /bin/sh -c {quoted_cmd} > {quoted_log} 2>&1; __rc=$?; __t1=$(date +%s%3N); __d=$((__t1 - __t0)); if [ \"$__rc\" -eq 124 ] || [ \"$__rc\" -eq 137 ]; then __d={over_ms}; fi; printf '%s' \"$__d\" > {quoted_dur_tmp}; mv -f {quoted_dur_tmp} {quoted_dur}; printf '%s' \"$__rc\" > {quoted_tmp} && mv -f {quoted_tmp} {quoted_rc}"
+    let shell_cmd = f"timeout -k 0.2s {t_arg} /bin/sh -c {quoted_cmd} > {quoted_log} 2>&1; __rc=$?; if [ \"$__rc\" -eq 124 ] || [ \"$__rc\" -eq 137 ]; then printf '1' > {quoted_to_tmp} && mv -f {quoted_to_tmp} {quoted_to}; fi; printf '%s' \"$__rc\" > {quoted_tmp} && mv -f {quoted_tmp} {quoted_rc}"
     let env_map: Map<str, str> = {}
     let handle = exec_spawn("/bin/sh", ["-c", shell_cmd], cwd, env_map, false, "")?
     let job = BgJob(
