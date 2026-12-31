@@ -1,3 +1,4 @@
+import std/http as http
 import config
 import provider
 
@@ -420,7 +421,7 @@ priv fn build_responses_body(route: ModelRoute, req: TurnRequest) -> str {
     sb.push(",\"max_output_tokens\":")
     sb.push_i64(adapter_eff_max_tokens(route, req))
     if req.stream {
-        sb.push(",\"stream\":false")
+        sb.push(",\"stream\":true")
     }
     sb.push("}")
     return sb.to_str()
@@ -442,6 +443,9 @@ priv fn build_chat_body(route: ModelRoute, req: TurnRequest, with_ignore: bool) 
     if with_ignore {
         sb.push(adapter_ignore_json(req.provider_ignore))
     }
+    if req.stream {
+        sb.push(",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    }
     sb.push("}")
     return sb.to_str()
 }
@@ -460,6 +464,9 @@ priv fn build_anthropic_body(route: ModelRoute, req: TurnRequest) -> str {
     }
     sb.push(",\"messages\":")
     sb.push(anthropic_messages_json(req.messages))
+    if req.stream {
+        sb.push(",\"stream\":true")
+    }
     sb.push("}")
     return sb.to_str()
 }
@@ -1324,6 +1331,318 @@ fn run_cli_bridge(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, Pro
     }
 }
 
+priv fn read_stream_all_text_deadline(stream: http.StreamResponse, deadline_ms: i64) -> Result<str, str> needs { net, clock } {
+    let mut buf: [u8] = []
+    while true {
+        let rem = deadline_ms - now_ms()
+        if rem <= 0 {
+            return Err("request_deadline_exceeded")
+        }
+        let chunk = stream.read_chunk(8192, min(rem, 45000))?
+        if chunk.len() == 0 {
+            break
+        }
+        let mut i: i64 = 0
+        while i < chunk.len() {
+            buf.push(chunk[i])
+            i += 1
+        }
+    }
+    return bytes_to_str(buf)
+}
+
+priv fn turn_result_from_stream(
+    protocol: str,
+    provider_name: str,
+    model: str,
+    resp: ProviderResponse,
+    ttft_ms: i64,
+    decode_ms: i64,
+    total_ms: i64,
+    http_status: i64
+) -> TurnResult {
+    let safe_total = max(total_ms, 1)
+    let safe_ttft = clamp(ttft_ms, 0, safe_total)
+    let safe_decode = max(decode_ms, 1)
+    let eff_provider = if protocol == "openrouter" and resp.provider_name != "" { resp.provider_name } else { provider_name }
+    return TurnResult(
+        protocol: protocol,
+        provider_name: eff_provider,
+        model: model,
+        stop_reason: resp.stop_reason,
+        assistant_text: resp.assistant_text,
+        tool_calls: resp.tool_calls,
+        continuation: [],
+        usage: resp.usage,
+        ttft_ms: safe_ttft,
+        total_ms: safe_total,
+        decode_tps: compute_decode_tps(resp.usage.output_tokens, safe_decode),
+        cache_hit_pct: clamp(resp.cache_hit_pct, 0, 100),
+        http_status: http_status,
+        was_streamed: true
+    )
+}
+
+fn call_http_adapter(
+    route: ModelRoute,
+    req: TurnRequest,
+    api_key: str,
+    payload: str,
+    eff_timeout: i64,
+    t0: i64
+) -> Result<TurnResult, ProviderError> needs { net, clock } {
+    let proto = normalize_protocol(route.protocol, route.base_url)
+    let url = adapter_endpoint(proto, route.base_url, route.model)
+    let req_bytes = payload.len()
+    let deadline_ms = t0 + eff_timeout
+    let want_sse = req.stream and (proto == "openrouter" or proto == "openai_chat" or proto == "anthropic_messages")
+    let headers: Map<str, str> = {}
+    headers.set("content-type", "application/json")
+    if want_sse {
+        headers.set("accept", "text/event-stream, application/json")
+    }
+    if proto == "anthropic_messages" {
+        headers.set("x-api-key", api_key)
+        headers.set("anthropic-version", "2023-06-01")
+    } else if proto == "gemini" {
+        headers.set("x-goog-api-key", api_key)
+    } else if api_key != "" {
+        headers.set("authorization", f"Bearer {api_key}")
+    }
+    let mut stream = match http.open_stream("POST", url, headers, payload, eff_timeout) {
+        Ok(s) => s
+        Err(e) => return Err(ProviderError(
+            kind: "ambiguous_transport",
+            http_status: 0,
+            retry_after_ms: 0,
+            confirmed_pre_gen: false,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: now_ms(),
+            provider_name: route.provider,
+            message: f"http_transport_error: {e}"
+        ))
+    }
+    defer stream.close()
+    let http_status = stream.status
+    if http_status < 200 or http_status >= 300 {
+        let ra_hdr = stream.header("retry-after")
+        let err_deadline = min(deadline_ms, now_ms() + 5000)
+        let err_body = match read_stream_all_text_deadline(stream, err_deadline) {
+            Ok(s) => s
+            Err(_) => ""
+        }
+        let mut err = classify_http_error(http_status, ra_hdr, err_body, req_bytes, t0, now_ms())
+        if err.provider_name == "" {
+            err.provider_name = route.provider
+        }
+        return Err(err)
+    }
+    let ctype = stream.header("content-type").to_lower()
+    if want_sse and ctype.contains("text/event-stream") {
+        if proto == "anthropic_messages" {
+            let mut aacc = anthropic_stream_acc_new()
+            let mut a_first_ms: i64 = -1
+            while true {
+                let rem = deadline_ms - now_ms()
+                if rem <= 0 {
+                    return Err(ProviderError(
+                        kind: "ambiguous_transport",
+                        http_status: http_status,
+                        retry_after_ms: 0,
+                        confirmed_pre_gen: false,
+                        request_bytes: req_bytes,
+                        start_ms: t0,
+                        end_ms: now_ms(),
+                        provider_name: route.provider,
+                        message: "request_deadline_exceeded"
+                    ))
+                }
+                let maybe_ev = match stream.next_sse(min(rem, 45000)) {
+                    Ok(ev) => ev
+                    Err(e) => return Err(ProviderError(
+                        kind: "ambiguous_transport",
+                        http_status: http_status,
+                        retry_after_ms: 0,
+                        confirmed_pre_gen: false,
+                        request_bytes: req_bytes,
+                        start_ms: t0,
+                        end_ms: now_ms(),
+                        provider_name: route.provider,
+                        message: f"sse_read_error: {e}"
+                    ))
+                }
+                match maybe_ev {
+                    None => break
+                    Some(ev) {
+                        match anthropic_stream_acc_feed(mut aacc, ev.event, ev.data) {
+                            Err(feed_err) => return Err(ProviderError(
+                                kind: "ambiguous_transport",
+                                http_status: http_status,
+                                retry_after_ms: 0,
+                                confirmed_pre_gen: false,
+                                request_bytes: req_bytes,
+                                start_ms: t0,
+                                end_ms: now_ms(),
+                                provider_name: route.provider,
+                                message: feed_err
+                            ))
+                            Ok(got_tok) {
+                                if got_tok and a_first_ms < 0 {
+                                    a_first_ms = now_ms()
+                                }
+                            }
+                        }
+                        if aacc.saw_message_stop {
+                            break
+                        }
+                    }
+                }
+            }
+            let a_end = now_ms()
+            let a_total = max(a_end - t0, 1)
+            let a_ttft = if a_first_ms >= 0 { max(a_first_ms - t0, 0) } else { a_total }
+            let a_decode = if a_first_ms >= 0 { max(a_total - a_ttft, 1) } else { 1 }
+            let a_resp = match anthropic_stream_acc_finish(aacc, a_ttft, a_decode, a_total) {
+                Ok(r) => r
+                Err(fin_err) => return Err(ProviderError(
+                    kind: "ambiguous_transport",
+                    http_status: http_status,
+                    retry_after_ms: 0,
+                    confirmed_pre_gen: false,
+                    request_bytes: req_bytes,
+                    start_ms: t0,
+                    end_ms: a_end,
+                    provider_name: route.provider,
+                    message: fin_err
+                ))
+            }
+            return Ok(turn_result_from_stream(proto, route.provider, route.model, a_resp, a_ttft, a_decode, a_total, http_status))
+        }
+        let mut acc = openai_stream_acc_new()
+        let mut first_token_ms: i64 = -1
+        while true {
+            let rem = deadline_ms - now_ms()
+            if rem <= 0 {
+                return Err(ProviderError(
+                    kind: "ambiguous_transport",
+                    http_status: http_status,
+                    retry_after_ms: 0,
+                    confirmed_pre_gen: false,
+                    request_bytes: req_bytes,
+                    start_ms: t0,
+                    end_ms: now_ms(),
+                    provider_name: route.provider,
+                    message: "request_deadline_exceeded"
+                ))
+            }
+            let maybe_ev = match stream.next_sse(min(rem, 45000)) {
+                Ok(ev) => ev
+                Err(e) => return Err(ProviderError(
+                    kind: "ambiguous_transport",
+                    http_status: http_status,
+                    retry_after_ms: 0,
+                    confirmed_pre_gen: false,
+                    request_bytes: req_bytes,
+                    start_ms: t0,
+                    end_ms: now_ms(),
+                    provider_name: route.provider,
+                    message: f"sse_read_error: {e}"
+                ))
+            }
+            match maybe_ev {
+                None => break
+                Some(ev) {
+                    if ev.event == "error" {
+                        return Err(ProviderError(
+                            kind: "ambiguous_transport",
+                            http_status: http_status,
+                            retry_after_ms: 0,
+                            confirmed_pre_gen: false,
+                            request_bytes: req_bytes,
+                            start_ms: t0,
+                            end_ms: now_ms(),
+                            provider_name: route.provider,
+                            message: f"sse_event_error: {ev.data}"
+                        ))
+                    }
+                    let d = ev.data.trim()
+                    match openai_stream_acc_feed(mut acc, d) {
+                        Err(feed_err) => return Err(ProviderError(
+                            kind: "ambiguous_transport",
+                            http_status: http_status,
+                            retry_after_ms: 0,
+                            confirmed_pre_gen: false,
+                            request_bytes: req_bytes,
+                            start_ms: t0,
+                            end_ms: now_ms(),
+                            provider_name: route.provider,
+                            message: feed_err
+                        ))
+                        Ok(got_tok) {
+                            if got_tok and first_token_ms < 0 {
+                                first_token_ms = now_ms()
+                            }
+                        }
+                    }
+                    if acc.saw_done {
+                        break
+                    }
+                }
+            }
+        }
+        let end_ms = now_ms()
+        let total_ms = max(end_ms - t0, 1)
+        let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
+        let decode_ms = if first_token_ms >= 0 { max(total_ms - ttft_ms, 1) } else { 1 }
+        let resp = match openai_stream_acc_finish(acc, ttft_ms, decode_ms, total_ms) {
+            Ok(r) => r
+            Err(fin_err) => return Err(ProviderError(
+                kind: "ambiguous_transport",
+                http_status: http_status,
+                retry_after_ms: 0,
+                confirmed_pre_gen: false,
+                request_bytes: req_bytes,
+                start_ms: t0,
+                end_ms: end_ms,
+                provider_name: route.provider,
+                message: fin_err
+            ))
+        }
+        return Ok(turn_result_from_stream(proto, route.provider, route.model, resp, ttft_ms, decode_ms, total_ms, http_status))
+    }
+    let body = match read_stream_all_text_deadline(stream, deadline_ms) {
+        Ok(b) => b
+        Err(e) => return Err(ProviderError(
+            kind: "ambiguous_transport",
+            http_status: http_status,
+            retry_after_ms: 0,
+            confirmed_pre_gen: false,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: now_ms(),
+            provider_name: route.provider,
+            message: f"body_read_error: {e}"
+        ))
+    }
+    let t1 = now_ms()
+    let elapsed = max(t1 - t0, 1)
+    match parse_adapter_response_body(proto, route.provider, route.model, body, elapsed) {
+        Ok(r) => return Ok(r)
+        Err(e) => return Err(ProviderError(
+            kind: "ambiguous_transport",
+            http_status: http_status,
+            retry_after_ms: 0,
+            confirmed_pre_gen: false,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: t1,
+            provider_name: route.provider,
+            message: f"adapter_parse_error: {e}"
+        ))
+    }
+}
+
 priv fn adapter_endpoint(proto: str, base_url: str, model: str) -> str {
     let b = base_url.trim()
     let mut end = b.len()
@@ -1410,17 +1729,6 @@ fn complete_route_with_key(route: ModelRoute, api_key_override: str, req: TurnRe
             message: f"missing_api_key_env: {route.api_key_env}"
         ))
     }
-    let url = adapter_endpoint(proto, route.base_url, route.model)
-    let headers: Map<str, str> = {}
-    headers.set("content-type", "application/json")
-    if proto == "anthropic_messages" {
-        headers.set("x-api-key", api_key)
-        headers.set("anthropic-version", "2023-06-01")
-    } else if proto == "gemini" {
-        headers.set("x-goog-api-key", api_key)
-    } else if api_key != "" {
-        headers.set("authorization", f"Bearer {api_key}")
-    }
     let eff_timeout = if req.timeout_ms > 0 {
         req.timeout_ms
     } else if route.timeout_ms > 0 {
@@ -1430,43 +1738,7 @@ fn complete_route_with_key(route: ModelRoute, api_key_override: str, req: TurnRe
     }
     let eff_timeout = clamp(eff_timeout, 100, 600000)
     let _ = fs_exists(".")
-    let (status, _resp_headers, body) = match http_request_timeout("POST", url, headers, payload, eff_timeout) {
-        Ok(t) => t
-        Err(e) => return Err(ProviderError(
-            kind: "ambiguous_transport",
-            http_status: 0,
-            retry_after_ms: 0,
-            confirmed_pre_gen: false,
-            request_bytes: payload.len(),
-            start_ms: t0,
-            end_ms: now_ms(),
-            provider_name: route.provider,
-            message: f"http_transport_error: {e}"
-        ))
-    }
-    let t1 = now_ms()
-    if status < 200 or status >= 300 {
-        let mut err = classify_http_error(status, "", body, payload.len(), t0, t1)
-        if err.provider_name == "" {
-            err.provider_name = route.provider
-        }
-        return Err(err)
-    }
-    let elapsed = max(t1 - t0, 1)
-    match parse_adapter_response_body(proto, route.provider, route.model, body, elapsed) {
-        Ok(r) => return Ok(r)
-        Err(e) => return Err(ProviderError(
-            kind: "ambiguous_transport",
-            http_status: status,
-            retry_after_ms: 0,
-            confirmed_pre_gen: false,
-            request_bytes: payload.len(),
-            start_ms: t0,
-            end_ms: t1,
-            provider_name: route.provider,
-            message: f"adapter_parse_error: {e}"
-        ))
-    }
+    return call_http_adapter(route, req, api_key, payload, eff_timeout, t0)
 }
 
 fn complete_route(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
