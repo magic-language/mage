@@ -1559,13 +1559,13 @@ fn call_http_adapter(
                             }
                         }
                         if aacc.saw_message_stop {
-                            drain_sse_trailer(stream, deadline_ms)
                             break
                         }
                     }
                 }
             }
             let a_end = now_ms()
+            drain_sse_trailer(stream, deadline_ms)
             let a_total = max(a_end - t0, 1)
             let a_ttft = if a_first_ms >= 0 { max(a_first_ms - t0, 0) } else { a_total }
             let a_decode = if a_first_ms >= 0 { max(a_total - a_ttft, 1) } else { 1 }
@@ -1652,13 +1652,13 @@ fn call_http_adapter(
                         }
                     }
                     if acc.saw_done {
-                        drain_sse_trailer(stream, deadline_ms)
                         break
                     }
                 }
             }
         }
         let end_ms = now_ms()
+        drain_sse_trailer(stream, deadline_ms)
         let total_ms = max(end_ms - t0, 1)
         let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
         let decode_ms = if first_token_ms >= 0 { max(total_ms - ttft_ms, 1) } else { 1 }

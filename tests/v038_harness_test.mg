@@ -154,3 +154,51 @@ test "v042 timed-out provider waiter cancels cleanly and never strands next live
     let r2 = recv(ch2)
     assert r2 == "ok"
 }
+
+priv fn mixed_waiter_b(coord: Mutex<Coordinator>, ready: chan<i64>, done: chan<str>) needs { clock, async } {
+    send(ready, 1)
+    match coord_acquire_provider_turn_ex(coord, 600, 500) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            let _ = coord_refund_provider_turn(coord, move lease)
+            send(done, "ok")
+        }
+        Err(e) => send(done, e)
+    }
+}
+
+priv fn mixed_waiter_c(coord: Mutex<Coordinator>, ready: chan<i64>, done: chan<(str, i64)>) needs { clock, async } {
+    send(ready, 2)
+    let t0 = now_ms()
+    match coord_acquire_provider_turn_ex(coord, 100, 500) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            let dt = now_ms() - t0
+            let _ = coord_refund_provider_turn(coord, move lease)
+            send(done, ("ok", dt))
+        }
+        Err(e) => send(done, (e, now_ms() - t0))
+    }
+}
+
+test "v043 terminal budget rejection relays wakeup to queued smaller-hold permit waiter" with fake_clock(1000), async {
+    let coord = coordinator_new(1000, 10, 4, 1, 1)?
+    let (lease_a, _, _) = coord_acquire_provider_turn_ex(coord, 600, 100)?
+    let ready: chan<i64> = chan(4)
+    let done_b: chan<str> = chan(1)
+    let done_c: chan<(str, i64)> = chan(1)
+    scope {
+        spawn mixed_waiter_b(coord, ready, done_b)
+        let _ = recv(ready)
+        sleep_ms(10)
+        spawn mixed_waiter_c(coord, ready, done_c)
+        let _ = recv(ready)
+        sleep_ms(10)
+        let _ = coord_settle_provider_turn(coord, move lease_a, 500, false)?
+    }
+    let rb = recv(done_b)
+    let (rc, c_dt) = recv(done_c)
+    assert rb == "budget_exhausted"
+    assert rc == "ok"
+    assert c_dt < 100
+}

@@ -904,16 +904,29 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
         return Err("sse_incomplete: anthropic stream ended without message_stop or stop_reason")
     }
     let nblocks = acc.block_types.len()
+    let mut grouped: Map<i64, [str]> = {}
+    let mut ci: i64 = 0
+    while ci < acc.chunk_blocks.len() {
+        let bidx = acc.chunk_blocks[ci]
+        let mut cur = match grouped.get(bidx) {
+            Some(v) => v
+            None => []
+        }
+        cur.push(acc.chunk_texts[ci])
+        grouped.set(bidx, cur)
+        ci += 1
+    }
     let mut assembled: [str] = []
     let mut bi: i64 = 0
     while bi < nblocks {
         let sb = StrBuf.new(64)
-        let mut ci: i64 = 0
-        while ci < acc.chunk_blocks.len() {
-            if acc.chunk_blocks[ci] == bi {
-                sb.push(acc.chunk_texts[ci])
+        match grouped.get(bi) {
+            Some(parts) {
+                for p in parts {
+                    sb.push(p)
+                }
             }
-            ci += 1
+            None {}
         }
         assembled.push(sb.to_str())
         bi += 1
@@ -1362,6 +1375,15 @@ priv fn execute_provider_http(
                 }
             }
             let end_ms = now_ms()
+            let mut dr_tries: i64 = 0
+            while dr_tries < 4 {
+                let drem = min(max(deadline_ms - now_ms(), 1), 300)
+                match stream.read_chunk(4096, drem) {
+                    Ok(b) { if b.len() == 0 { break } }
+                    Err(_) => break
+                }
+                dr_tries += 1
+            }
             let total_ms = max(end_ms - t0, 1)
             let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
             let decode_ms = if first_token_ms >= 0 { max(end_ms - first_token_ms, 1) } else { 1 }
@@ -1443,6 +1465,15 @@ priv fn execute_provider_http(
                 }
             }
             let end_ms = now_ms()
+            let mut dr_tries: i64 = 0
+            while dr_tries < 4 {
+                let drem = min(max(deadline_ms - now_ms(), 1), 300)
+                match stream.read_chunk(4096, drem) {
+                    Ok(b) { if b.len() == 0 { break } }
+                    Err(_) => break
+                }
+                dr_tries += 1
+            }
             let total_ms = max(end_ms - t0, 1)
             let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
             let decode_ms = if first_token_ms >= 0 { max(end_ms - first_token_ms, 1) } else { 1 }
