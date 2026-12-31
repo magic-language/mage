@@ -843,10 +843,12 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
         return Err("adapters: chat response has empty choices")
     }
     let c0 = choices[0]
-    let stop_reason = j_str_or(c0, "finish_reason", "stop")
+    let mut stop_reason = j_str_or(c0, "finish_reason", "stop")
     let msg = j_raw_or(c0, "message", "{}")
-    let text = j_str_or(msg, "content", "")
+    let mut text = j_str_or(msg, "content", "")
     let mut calls: [ToolCall] = []
+    let mut truncated_tc = false
+    let mut truncated_nm = ""
     match json_get_raw(msg, "tool_calls") {
         Ok(tcs_raw) {
             match json_array_items(tcs_raw) {
@@ -862,7 +864,13 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
                             Err(_) => j_raw_or(fn_obj, "arguments", "{}")
                         }
                         if nm != "" {
-                            calls.push(ToolCall(id: id, name: nm, input_json: args))
+                            let eff_args = if args.trim() != "" { args } else { "{}" }
+                            if not json_valid(eff_args) {
+                                truncated_tc = true
+                                truncated_nm = nm
+                                break
+                            }
+                            calls.push(ToolCall(id: id, name: nm, input_json: eff_args))
                         }
                         i += 1
                     }
@@ -871,6 +879,13 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
             }
         }
         Err(_) {}
+    }
+    if truncated_tc {
+        calls = []
+        stop_reason = "length"
+        if text.trim() == "" {
+            text = f"(truncated tool_call arguments JSON for `{truncated_nm}`)"
+        }
     }
     let usage_obj = j_raw_or(body, "usage", "{}")
     let inp = clamp_usage(j_i64_or(usage_obj, "prompt_tokens", 0))

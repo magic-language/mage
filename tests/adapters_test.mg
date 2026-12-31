@@ -539,3 +539,39 @@ test "adapters p0 endpoint normalization appends chat completions to bare v1 bas
     assert adapter_endpoint("openai_chat", "https://api.openai.com", "gpt-4.1") == "https://api.openai.com/v1/chat/completions"
     assert adapter_endpoint("openai_responses", "https://api.openai.com/v1", "gpt-5") == "https://api.openai.com/v1/responses"
 }
+
+test "adapters recover mid-write truncated tool_call JSON as length stop even when finish_reason is tool_calls or missing" {
+    let mut oacc = openai_stream_acc_new()
+    let c1 = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_w1","type":"function","function":{"name":"write","arguments":"{\"path\":\"big.md\",\"content\":\"half"}}]}}]}"#
+    let c2 = r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":4096}}"#
+    assert openai_stream_acc_feed(mut oacc, c1)?
+    assert not openai_stream_acc_feed(mut oacc, c2)?
+    let oresp = openai_stream_acc_finish(oacc, 50, 200, 250)?
+    assert oresp.stop_reason == "length"
+    assert oresp.tool_calls.len() == 0
+    assert oresp.assistant_text.contains("write")
+
+    let mut oacc2 = openai_stream_acc_new()
+    assert openai_stream_acc_feed(mut oacc2, c1)?
+    let oresp2 = openai_stream_acc_finish(oacc2, 50, 200, 250)?
+    assert oresp2.stop_reason == "length"
+    assert oresp2.tool_calls.len() == 0
+
+    let chat_body = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"write","arguments":"{\"path\":\"x.mg\",\"content\":\"unterminated"}}]}}],"usage":{"prompt_tokens":50,"completion_tokens":4096}}"#
+    let parsed = parse_adapter_response_body("openrouter", "Particle AI", "deepseek/deepseek-v4.1-flash-1214", chat_body, 100)?
+    assert parsed.stop_reason == "length"
+    assert parsed.tool_calls.len() == 0
+
+    let mut aacc = anthropic_stream_acc_new()
+    let at0 = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"write","input":{}}}"#
+    let apj = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.mg\",\"content\":\"cut"}}"#
+    let amd = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4096}}"#
+    let astop = r#"{"type":"message_stop"}"#
+    assert anthropic_stream_acc_feed(mut aacc, "content_block_start", at0)?
+    assert anthropic_stream_acc_feed(mut aacc, "content_block_delta", apj)?
+    assert not anthropic_stream_acc_feed(mut aacc, "message_delta", amd)?
+    assert not anthropic_stream_acc_feed(mut aacc, "message_stop", astop)?
+    let aresp = anthropic_stream_acc_finish(aacc, 20, 100, 120)?
+    assert aresp.stop_reason == "length"
+    assert aresp.tool_calls.len() == 0
+}

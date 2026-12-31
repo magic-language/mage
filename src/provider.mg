@@ -775,12 +775,25 @@ priv fn build_openai_assistant_raw(assistant_text: str, calls: [ToolCall]) -> st
 }
 
 fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, total_ms: i64) -> Result<ProviderResponse, str> {
-    if not acc.saw_done and not acc.saw_finish_reason {
+    let mut has_partial_tc = false
+    let mut pi: i64 = 0
+    while pi < acc.tc_names.len() {
+        if acc.tc_names[pi] != "" {
+            let pj = str_join(acc.tc_arg_parts[pi], "")
+            if pj != "" and not json_valid(pj) {
+                has_partial_tc = true
+                break
+            }
+        }
+        pi += 1
+    }
+    if not acc.saw_done and not acc.saw_finish_reason and not has_partial_tc {
         return Err("sse_incomplete: stream ended without [DONE] or finish_reason")
     }
     let text = str_join(acc.text_parts, "")
     let mut calls: [ToolCall] = []
     let mut truncated_tc = false
+    let mut truncated_name = ""
     let mut i: i64 = 0
     while i < acc.tc_names.len() {
         let nm = acc.tc_names[i]
@@ -789,24 +802,27 @@ fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, 
             let joined_args = str_join(acc.tc_arg_parts[i], "")
             let raw_args = if joined_args != "" { joined_args } else { "{}" }
             if not json_valid(raw_args) {
-                if acc.stop_reason == "length" {
-                    truncated_tc = true
-                    break
-                }
-                return Err(f"sse_incomplete: malformed tool_call arguments JSON for `{nm}`")
+                truncated_tc = true
+                truncated_name = nm
+                break
             }
             calls.push(ToolCall(id: cid, name: nm, input_json: raw_args))
         }
         i += 1
     }
+    let mut eff_stop = acc.stop_reason
+    let mut eff_text = text
     if truncated_tc {
         calls = []
+        eff_stop = "length"
+        if eff_text.trim() == "" {
+            eff_text = f"(truncated tool_call arguments JSON for `{truncated_name}`)"
+        }
     }
-    let mut eff_stop = acc.stop_reason
     if eff_stop == "" {
         if calls.len() > 0 {
             eff_stop = "tool_calls"
-        } else if text != "" {
+        } else if eff_text != "" {
             eff_stop = "stop"
         } else {
             return Err("sse_incomplete: empty stream without finish_reason")
@@ -818,10 +834,10 @@ fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, 
     let safe_dec = if decode_ms > 0 { decode_ms } else { 1 }
     let hit_pct = compute_openai_cache_hit_pct(safe_in, safe_cr)
     let tps = compute_decode_tps(safe_out, safe_dec)
-    let raw_msg = build_openai_assistant_raw(text, calls)
+    let raw_msg = build_openai_assistant_raw(eff_text, calls)
     return Ok(ProviderResponse(
         stop_reason: eff_stop,
-        assistant_text: text,
+        assistant_text: eff_text,
         tool_calls: calls,
         raw_content_json: raw_msg,
         continuation: [],
@@ -1102,6 +1118,8 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
     let mut calls: [ToolCall] = []
     let mut thinking_blocks: [str] = []
     let mut emitted: i64 = 0
+    let mut truncated_tc = false
+    let mut truncated_name = ""
     let mut i: i64 = 0
     while i < nblocks {
         let bt = acc.block_types[i]
@@ -1146,11 +1164,9 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
             let cname = acc.block_names[i]
             let raw_in = if assembled[i] != "" { assembled[i] } else if acc.block_inputs[i] != "" { acc.block_inputs[i] } else { "{}" }
             if not json_valid(raw_in) {
-                if acc.stop_reason == "max_tokens" or acc.stop_reason == "length" {
-                    i += 1
-                    continue
-                }
-                return Err(f"sse_incomplete: malformed tool_use input JSON for `{cname}`")
+                truncated_tc = true
+                truncated_name = cname
+                break
             }
             calls.push(ToolCall(id: cid, name: cname, input_json: raw_in))
             if emitted > 0 {
@@ -1172,6 +1188,16 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
     if eff_stop == "max_tokens" {
         eff_stop = "length"
     }
+    let mut eff_text = text_buf.to_str()
+    let mut eff_raw = raw_buf.to_str()
+    if truncated_tc {
+        calls = []
+        eff_stop = "length"
+        if eff_text.trim() == "" {
+            eff_text = f"(truncated tool_use input JSON for `{truncated_name}`)"
+        }
+        eff_raw = f"[{{\"type\":\"text\",\"text\":{json_escape(eff_text)}}}]"
+    }
     let safe_in = clamp(acc.input_tokens, 0, 100000000)
     let safe_out = clamp(acc.output_tokens, 0, 100000000)
     let safe_cr = clamp(acc.cache_read_tokens, 0, 100000000)
@@ -1181,9 +1207,9 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
     let tps = compute_decode_tps(safe_out, safe_dec)
     return Ok(ProviderResponse(
         stop_reason: eff_stop,
-        assistant_text: text_buf.to_str(),
+        assistant_text: eff_text,
         tool_calls: calls,
-        raw_content_json: raw_buf.to_str(),
+        raw_content_json: eff_raw,
         continuation: thinking_blocks,
         usage: TokenUsage(
             input_tokens: safe_in,
@@ -1366,7 +1392,7 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
                             Ok(s) => s
                             Err(_) => "{}"
                         }
-                        if stop_reason == "length" and not json_valid(args_str) {
+                        if not json_valid(args_str) {
                             truncated_tc = true
                             break
                         }
@@ -1378,8 +1404,10 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
         }
         Err(_) {}
     }
+    let mut eff_stop = stop_reason
     if truncated_tc {
         calls = []
+        eff_stop = "length"
     }
 
     let mut inp: i64 = 0
@@ -1405,7 +1433,7 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
     let hit_pct = compute_openai_cache_hit_pct(safe_in, safe_cr)
 
     return Ok(ProviderResponse(
-        stop_reason: stop_reason,
+        stop_reason: eff_stop,
         assistant_text: assistant_text,
         tool_calls: calls,
         raw_content_json: msg,
