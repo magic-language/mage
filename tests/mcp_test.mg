@@ -252,3 +252,162 @@ test "unsupported transport is rejected" with exec, net, async, fake_clock(1000)
     assert mcp_discover_tools(cfg).is_err()
     assert mcp_call_tool(cfg, "tool", "{}").is_err()
 }
+
+fn mcp_test_http_session_server(srv: i64) needs { net, async } {
+    let mut i = 0
+    let mut saw_initialized = false
+    while i < 12 {
+        let conn = http_accept(srv).unwrap_or(0)
+        if conn > 0 {
+            let path = http_req_path(conn)
+            let body = http_req_body(conn)
+            if path == "/shutdown" {
+                let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+                break
+            }
+            if body.contains("notifications/initialized") {
+                saw_initialized = true
+                let _ = http_respond(conn, 202, "application/json", "{}")
+            } else if body.contains("initialize") {
+                let mut hdrs: Map<str, str> = {}
+                hdrs.set("Content-Type", "application/json")
+                hdrs.set("Mcp-Session-Id", "sess-42")
+                let payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}}}}"
+                let _ = http_respond_full(conn, 200, hdrs, str_to_bytes(payload))
+            } else if body.contains("tools/list") {
+                let sid = http_req_header(conn, "mcp-session-id")
+                if saw_initialized and sid == "sess-42" {
+                    let _ = http_respond(conn, 200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"add\",\"description\":\"Add numbers\",\"inputSchema\":{\"type\":\"object\"}}]}}")
+                } else {
+                    let _ = http_respond(conn, 400, "application/json", "{\"error\":\"missing handshake or session\"}")
+                }
+            } else if body.contains("tools/call") {
+                let sid = http_req_header(conn, "mcp-session-id")
+                if saw_initialized and sid == "sess-42" {
+                    let _ = http_respond(conn, 200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"sum=7\"}]}}")
+                } else {
+                    let _ = http_respond(conn, 400, "application/json", "{\"error\":\"missing handshake or session\"}")
+                }
+            } else {
+                let _ = http_respond(conn, 400, "application/json", "{\"error\":\"unexpected request\"}")
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn mcp_test_http_init_error_server(srv: i64) needs { net, async } {
+    let mut i = 0
+    while i < 12 {
+        let conn = http_accept(srv).unwrap_or(0)
+        if conn > 0 {
+            let path = http_req_path(conn)
+            let body = http_req_body(conn)
+            if path == "/shutdown" {
+                let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+                break
+            }
+            if body.contains("initialize") {
+                let _ = http_respond(conn, 200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"initialize rejected\"}}")
+            } else {
+                let _ = http_respond(conn, 200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"add\"}]}}")
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn mcp_test_stdio_init_error_script() -> str {
+    return "while IFS= read -r l; do case \"$l\" in *\\\"id\\\":1,*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"init rejected\"}}';; *\\\"id\\\":3,*) echo '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"should never be used\"}]}}';; *\\\"id\\\":2,*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\"}]}}';; esac; done"
+}
+
+test "validate initialize response rejects rpc errors and gaps" {
+    let ok = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{}}}"
+    let validated = mcp_validate_initialize_json("srv", ok)?
+    assert validated == ok
+    let rpc_err = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"nope\"}}"
+    assert mcp_validate_initialize_json("srv", rpc_err).is_err()
+    let missing = "{\"jsonrpc\":\"2.0\",\"id\":1}"
+    assert mcp_validate_initialize_json("srv", missing).is_err()
+    let scalar = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}"
+    assert mcp_validate_initialize_json("srv", scalar).is_err()
+    assert mcp_validate_initialize_json("srv", "not json").is_err()
+    assert mcp_validate_initialize_json("srv", "").is_err()
+    let notif = mcp_build_initialized_notif()
+    assert json_valid(notif)
+    assert json_get_str(notif, "method")? == "notifications/initialized"
+    assert json_get_str(notif, "jsonrpc")? == "2.0"
+    assert json_get_raw(notif, "id").is_err()
+}
+
+test "stdio initialize rpc error fails closed despite later tool result" with exec, net, async, fake_clock(1000) {
+    let env: Map<str, str> = {}
+    let mut args: [str] = []
+    args.push("-c")
+    args.push(mcp_test_stdio_init_error_script())
+    let cfg = McpServerConfig(name: "badinit", transport: "stdio", cmd: "/bin/sh", args: args, url: "", env: env, timeout_ms: 8000)
+    let discover = mcp_discover_tools(cfg)
+    assert discover.is_err()
+    match discover {
+        Ok(_v) {
+            assert false
+        }
+        Err(e) {
+            assert e.contains("init rejected")
+        }
+    }
+    let call = mcp_call_tool(cfg, "echo", "{}")
+    assert call.is_err()
+    match call {
+        Ok(_v) {
+            assert false
+        }
+        Err(e) {
+            assert e.contains("init rejected")
+        }
+    }
+}
+
+test "http mcp preserves session id and sends notifications initialized" with exec, net, async, fake_clock(1000) {
+    let srv = http_listen("127.0.0.1:0").unwrap_or(0)
+    defer http_close(srv)
+    let port = http_local_port(srv).unwrap_or(0)
+    assert port > 0
+    scope {
+        spawn mcp_test_http_session_server(srv)
+        let env: Map<str, str> = {}
+        let cfg = McpServerConfig(name: "sesshttp", transport: "http", cmd: "", args: [], url: f"http://127.0.0.1:{port}/mcp", env: env, timeout_ms: 8000)
+        let tools: [McpToolSpec] = mcp_discover_tools(cfg).unwrap_or([])
+        assert tools.len() == 1
+        assert tools[0].name == "add"
+        assert tools[0].qualified_name == "mcp__sesshttp__add"
+        let fallback = McpCallResult(ok: false, is_error: true, text: "", raw_json: "", elapsed_ms: 0)
+        let res = mcp_call_tool(cfg, "add", "{\"a\":3,\"b\":4}").unwrap_or(fallback)
+        assert res.ok
+        assert res.text == "sum=7"
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+}
+
+test "http initialize rpc error fails closed" with exec, net, async, fake_clock(1000) {
+    let srv = http_listen("127.0.0.1:0").unwrap_or(0)
+    defer http_close(srv)
+    let port = http_local_port(srv).unwrap_or(0)
+    assert port > 0
+    scope {
+        spawn mcp_test_http_init_error_server(srv)
+        let env: Map<str, str> = {}
+        let cfg = McpServerConfig(name: "badhttpinit", transport: "http", cmd: "", args: [], url: f"http://127.0.0.1:{port}/mcp", env: env, timeout_ms: 8000)
+        let discover = mcp_discover_tools(cfg)
+        assert discover.is_err()
+        match discover {
+            Ok(_v) {
+                assert false
+            }
+            Err(e) {
+                assert e.contains("initialize rejected")
+            }
+        }
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+}

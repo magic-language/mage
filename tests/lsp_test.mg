@@ -301,3 +301,137 @@ test "lsp live stdio exchange rejects json-rpc error payloads from server" with 
     let locs_null = lsp_parse_locations_resp(out[1])?
     assert locs_null.len() == 0
 }
+
+test "lsp correlate never parses initialize capabilities as a location" {
+    let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":2}}}"
+    let hover_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"ok\"}}}"
+    let init_only = lsp_correlate([init_body], 1)?
+    assert init_only == init_body
+    let hover = lsp_correlate([init_body, hover_body], 2)?
+    assert hover == hover_body
+    assert lsp_correlate([init_body], 2).is_err()
+    let init_req = lsp_build_initialize_req(1, lsp_path_to_uri("/repo"))
+    let init_valid = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}"
+    let validated = lsp_validate_initialize([init_valid], 1)?
+    assert validated == init_valid
+    assert json_get_i64(validated, "id")? == json_get_i64(init_req, "id")?
+    assert json_get_str(validated, "method").is_err()
+    assert lsp_validate_initialize([hover_body], 1).is_err()
+    let bad_init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}"
+    assert lsp_validate_initialize([bad_init], 1).is_err()
+    assert lsp_validate_initialize([], 1).is_err()
+}
+
+test "lsp correlate skips mismatched response ids" {
+    let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}"
+    let stale = "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":[{\"uri\":\"file:///stale/a.mg\",\"range\":{\"start\":{\"line\":9,\"character\":9},\"end\":{\"line\":9,\"character\":9}}}]}"
+    let want = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[{\"uri\":\"file:///repo/src/a.mg\",\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":5}}}]}"
+    let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///repo/src/a.mg\",\"diagnostics\":[]}}"
+    let picked = lsp_correlate([init_body, stale, notif, want], 2)?
+    assert picked == want
+    let locs = lsp_parse_locations_resp(picked)?
+    assert locs.len() == 1
+    assert locs[0].file == "/repo/src/a.mg"
+    assert locs[0].line == 1
+    assert locs[0].col == 2
+    let missing = lsp_correlate([init_body, stale, notif], 2)
+    assert missing.is_err()
+    match missing {
+        Ok(_v) {
+            assert false
+        }
+        Err(e) {
+            assert e.contains("no response matching id 2")
+            assert e.contains("3 skipped frames")
+        }
+    }
+}
+
+test "lsp rpc errors propagate instead of empty results" {
+    let init_err = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"invalid initialize\"}}"
+    match lsp_correlate([init_err], 1) {
+        Ok(_v) {
+            assert false
+        }
+        Err(e) {
+            assert e.contains("rpc error")
+            assert e.contains("invalid initialize")
+        }
+    }
+    assert lsp_validate_initialize([init_err], 1).is_err()
+    let hover_err = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32602,\"message\":\"bad position\"}}"
+    let init_ok = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}"
+    match lsp_correlate([init_ok, hover_err], 2) {
+        Ok(_v) {
+            assert false
+        }
+        Err(e) {
+            assert e.contains("bad position")
+        }
+    }
+    let locs_err = lsp_correlate([init_ok, hover_err], 2)
+    assert locs_err.is_err()
+}
+
+test "lsp correlate diagnostics matches target document uri" {
+    let doc_uri = lsp_path_to_uri("/repo/src/a.mg")
+    assert doc_uri == "file:///repo/src/a.mg"
+    let other = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///repo/src/other.mg\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":7,\"character\":0},\"end\":{\"line\":7,\"character\":1}},\"severity\":1,\"message\":\"not my file\"}]}}"
+    let mine = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///repo/src/a.mg\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":3,\"character\":4},\"end\":{\"line\":3,\"character\":8}},\"severity\":1,\"code\":\"E0200\",\"message\":\"mine\"}]}}"
+    let init_ok = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}"
+    let diags = lsp_correlate_diagnostics([init_ok, other, mine], doc_uri)?
+    assert diags.len() == 1
+    assert diags[0].file == "/repo/src/a.mg"
+    assert diags[0].line == 3
+    assert diags[0].col == 4
+    assert diags[0].message == "mine"
+    assert lsp_correlate_diagnostics([init_ok, other], doc_uri).is_err()
+    let empty_mine = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///repo/src/a.mg\",\"diagnostics\":[]}}"
+    let cleared = lsp_correlate_diagnostics([other, empty_mine], doc_uri)?
+    assert cleared.len() == 0
+}
+
+test "lsp initialized notification validates json" {
+    let notif = lsp_send_initialized_notif()
+    assert json_valid(notif)
+    assert json_get_str(notif, "method")? == "initialized"
+    assert json_get_str(notif, "jsonrpc")? == "2.0"
+    assert json_get_raw(notif, "id").is_err()
+}
+
+test "lsp live stdio exchange validates handshake order and failures" with exec {
+    let root_uri = lsp_path_to_uri("/repo")
+    let doc_uri = lsp_path_to_uri("/repo/src/a.mg")
+    let stdin_text = f"{lsp_encode_frame(lsp_build_initialize_req(1, root_uri))}{lsp_encode_frame(lsp_send_initialized_notif())}{lsp_encode_frame(lsp_build_hover_req(2, doc_uri, 0, 1))}"
+    let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"hoverProvider\":true}}}"
+    let hover_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"contents\":\"fn add\"}}"
+    let ok_script = f"cat >/dev/null; printf '%s' '{lsp_encode_frame(init_body)}{lsp_encode_frame(hover_body)}'"
+    let frames = lsp_run_protocol_exchange("/bin/sh", ["-c", ok_script], "/tmp", stdin_text, 5000, "ir")?
+    assert frames.len() == 2
+    let init_valid = lsp_validate_initialize(frames, 1)?
+    assert init_valid == init_body
+    let hover = lsp_parse_hover_resp(lsp_correlate(frames, 2)?)?
+    assert hover.found
+    assert hover.contents == "fn add"
+    let err_init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"initialize rejected\"}}"
+    let err_script = f"cat >/dev/null; printf '%s' '{lsp_encode_frame(err_init)}{lsp_encode_frame(hover_body)}'"
+    match lsp_run_protocol_exchange("/bin/sh", ["-c", err_script], "/tmp", stdin_text, 5000, "ir") {
+        Ok(_v) {
+            assert false
+        }
+        Err(e) {
+            assert e.contains("initialize rejected")
+        }
+    }
+    let one_script = f"cat >/dev/null; printf '%s' '{lsp_encode_frame(init_body)}'"
+    let one_ver = lsp_run_protocol_exchange("/bin/sh", ["-c", one_script], "/tmp", stdin_text, 5000, "ir")?
+    assert one_ver.len() == 1
+    let other_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"capabilities\":{}}}"
+    let other_script = f"cat >/dev/null; printf '%s' '{lsp_encode_frame(other_body)}'"
+    let id_only = lsp_run_protocol_exchange("/bin/sh", ["-c", other_script], "/tmp", stdin_text, 5000, "r")?
+    assert id_only.len() == 1
+    assert lsp_run_protocol_exchange("/bin/sh", ["-c", other_script], "/tmp", stdin_text, 5000, "i").is_err()
+    let null_init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}"
+    let null_script = f"cat >/dev/null; printf '%s' '{lsp_encode_frame(null_init)}'"
+    assert lsp_run_protocol_exchange("/bin/sh", ["-c", null_script], "/tmp", stdin_text, 5000, "ir").is_err()
+}
