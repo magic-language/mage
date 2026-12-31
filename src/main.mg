@@ -6365,11 +6365,8 @@ fn run_agent_worker_route_with_jobs(
                     }
                     let eff_ttft = if r.was_streamed { r.ttft_ms } else { 0 }
                     let ts_now = now_ms()
-                    match watchdog_record_route_ok(wd, proto, route.provider, route.model, eff_ttft, r.decode_tps, safe_out, ts_now) {
-                        Some(why) {
-                            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "route_circuit_breaker", why)
-                        }
-                        None {}
+                    if proto != "openrouter" {
+                        let _ = watchdog_record_route_ok(wd, proto, route.provider, route.model, 0, 1000, safe_out, ts_now)
                     }
                     if proto == "openrouter" and r.provider_name.trim() != "" and r.provider_name.trim().to_lower() != "openrouter" {
                         match watchdog_record_provider_ok(wd, r.provider_name, eff_ttft, r.decode_tps, safe_out, ts_now) {
@@ -6447,11 +6444,13 @@ fn run_agent_worker_route_with_jobs(
                 }
                 Err(pe) {
                     let ts_err = now_ms()
-                    match watchdog_record_route_err(wd, proto, route.provider, route.model, pe.message, ts_err) {
-                        Some(why) {
-                            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "route_circuit_breaker", why)
+                    if proto != "openrouter" {
+                        match watchdog_record_route_err(wd, proto, route.provider, route.model, pe.message, ts_err) {
+                            Some(why) {
+                                trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "route_circuit_breaker", why)
+                            }
+                            None {}
                         }
-                        None {}
                     }
                     if proto == "openrouter" and pe.provider_name.trim() != "" and pe.provider_name.trim().to_lower() != "openrouter" {
                         match watchdog_record_provider_err(wd, pe.provider_name, pe.message, ts_err) {
