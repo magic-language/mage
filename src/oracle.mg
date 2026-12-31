@@ -341,19 +341,116 @@ fn load_best_checkpoint(path: str) -> Result<BestCheckpoint, str> needs { fs } {
     return json_decode<BestCheckpoint>(raw)
 }
 
+priv fn owned_path_is_unsafe(raw_path: str) -> bool {
+    let t = raw_path.trim()
+    if t == "" {
+        return true
+    }
+    if t.starts_with("/") or t.starts_with("\\") or t.starts_with("~") {
+        return true
+    }
+    if t.contains("\\") {
+        return true
+    }
+    let mut i: i64 = 0
+    while i < t.len() {
+        if t.byte_at(i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    for seg in t.split("/") {
+        if seg == ".." {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn normalize_owned_path(raw_path: str) -> (str, bool) {
+    let t = raw_path.trim()
+    let is_dir = t.ends_with("/")
+    let mut parts: [str] = []
+    for seg in t.split("/") {
+        if seg == "" or seg == "." {
+            continue
+        }
+        parts.push(seg)
+    }
+    if parts.len() == 0 {
+        return ("", is_dir)
+    }
+    return (str_join(parts, "/"), is_dir)
+}
+
 fn is_path_owned_strict(rel_path: str, owned_files: [str], allow_unrestricted: bool) -> bool {
-    let _ = rel_path
-    let _ = owned_files.len()
-    return allow_unrestricted
+    if owned_path_is_unsafe(rel_path) {
+        return false
+    }
+    let norm = normalize_owned_path(rel_path)
+    let target = norm.0
+    if target == "" {
+        return false
+    }
+    if owned_files.len() == 0 {
+        return allow_unrestricted
+    }
+    for owned in owned_files {
+        if owned_path_is_unsafe(owned) {
+            continue
+        }
+        let onorm = normalize_owned_path(owned)
+        let opath = onorm.0
+        let odir = onorm.1
+        if opath == "" {
+            continue
+        }
+        if not odir and target == opath {
+            return true
+        }
+        if odir and target.starts_with(opath + "/") {
+            return true
+        }
+    }
+    return false
 }
 
 fn filter_valid_clusters(clusters: [OracleCluster], allow_unrestricted: bool) -> [OracleCluster] {
-    let _ = allow_unrestricted
-    return enforce_single_contract_owner(clusters)
+    let enforced = enforce_single_contract_owner(clusters)
+    let mut out: [OracleCluster] = []
+    for c in enforced {
+        if c.files.len() == 0 and not allow_unrestricted {
+            continue
+        }
+        out.push(c)
+    }
+    return out
+}
+
+priv fn clip_text(text: str, cap: i64) -> str {
+    let t = text.trim()
+    if t.len() > cap {
+        return t[..cap]
+    }
+    return t
 }
 
 fn validate_oracle_exec_and_parse(exit_code: i64, raw_stdout: str, raw_stderr: str) -> Result<OracleReport, str> {
-    let _ = exit_code
-    let _ = raw_stderr
-    return parse_oracle_report(raw_stdout)
+    if exit_code != 0 {
+        let err_clip = clip_text(raw_stderr, 240)
+        let out_clip = clip_text(raw_stdout, 240)
+        return Err(f"oracle: oracle command failed with exit code {exit_code}: stderr=`{err_clip}` stdout=`{out_clip}`")
+    }
+    let rep = parse_oracle_report(raw_stdout)?
+    if rep.total > 0 and rep.score > rep.total {
+        let sc = rep.score
+        let tt = rep.total
+        return Err(f"oracle: inconsistent report: score {sc} exceeds total {tt}")
+    }
+    if rep.holdout_total > 0 and rep.holdout_score > rep.holdout_total {
+        let hs = rep.holdout_score
+        let ht = rep.holdout_total
+        return Err(f"oracle: inconsistent report: holdout_score {hs} exceeds holdout_total {ht}")
+    }
+    return Ok(rep)
 }

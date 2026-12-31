@@ -14,6 +14,24 @@ struct BoundedReviewDiff {
     omitted_bytes: i64
 }
 
+priv fn review_safe_cut_index(text: str, limit: i64) -> i64 {
+    if limit >= text.len() {
+        return text.len()
+    }
+    if limit <= 0 {
+        return 0
+    }
+    let mut cut = limit
+    while cut > 0 {
+        let b = text.byte_at(cut)
+        if b < 128 or b >= 192 {
+            return cut
+        }
+        cut -= 1
+    }
+    return 0
+}
+
 fn bound_diff_for_review_ex(diff_text: str, max_bytes: i64) -> BoundedReviewDiff {
     let limit = if max_bytes < 512 { 512 } else { max_bytes }
     let orig = diff_text.len()
@@ -27,15 +45,16 @@ fn bound_diff_for_review_ex(diff_text: str, max_bytes: i64) -> BoundedReviewDiff
             omitted_bytes: 0
         )
     }
+    let cut = review_safe_cut_index(diff_text, limit)
     let kb = limit / 1024
-    let bounded = diff_text[..limit] + f"\n... [diff truncated at {kb}KB]"
+    let bounded = diff_text[..cut] + f"\n... [diff truncated at {kb}KB]"
     return BoundedReviewDiff(
         text: bounded,
         truncated: true,
         partial_review: true,
         original_bytes: orig,
-        kept_bytes: limit,
-        omitted_bytes: orig - limit
+        kept_bytes: cut,
+        omitted_bytes: orig - cut
     )
 }
 
@@ -45,9 +64,22 @@ fn bound_diff_for_review(diff_text: str, max_bytes: i64) -> str {
 }
 
 fn build_peer_review_user_prompt_ex(task_summary: str, owned_files: [str], diff_text: str) -> (str, bool) {
-    let prompt = build_peer_review_user_prompt(task_summary, owned_files, diff_text)
-    let _ = diff_text.len()
-    return (prompt, false)
+    let bd = bound_diff_for_review_ex(diff_text, 49152)
+    let scope_str = if owned_files.len() > 0 { str_join(owned_files, ", ") } else { "(unrestricted)" }
+    let sb = StrBuf.new(bd.text.len() + task_summary.len() + 640)
+    sb.push("Task / Contract Summary:\n")
+    sb.push(task_summary)
+    sb.push("\n\nAllowed Owned Files:\n")
+    sb.push(scope_str)
+    if bd.partial_review {
+        let omitted = bd.omitted_bytes
+        let cap_kb = 48
+        sb.push(f"\n\n[PARTIAL_REVIEW_WARNING] The diff was truncated at {cap_kb}KB; {omitted} bytes were omitted. You are reviewing a PARTIAL diff only and must not assume omitted changes are safe.\n")
+    }
+    sb.push("\n\nGit Diff (base..HEAD):\n")
+    sb.push(bd.text)
+    sb.push("\n\nReturn ONLY the JSON verdict object.")
+    return (sb.to_str(), bd.partial_review)
 }
 
 fn peer_review_system_prompt() -> str {
@@ -55,17 +87,8 @@ fn peer_review_system_prompt() -> str {
 }
 
 fn build_peer_review_user_prompt(task_summary: str, owned_files: [str], diff_text: str) -> str {
-    let bounded = bound_diff_for_review(diff_text, 12288)
-    let scope_str = if owned_files.len() > 0 { str_join(owned_files, ", ") } else { "(unrestricted)" }
-    let sb = StrBuf.new(bounded.len() + task_summary.len() + 512)
-    sb.push("Task / Contract Summary:\n")
-    sb.push(task_summary)
-    sb.push("\n\nAllowed Owned Files:\n")
-    sb.push(scope_str)
-    sb.push("\n\nGit Diff (base..HEAD):\n")
-    sb.push(bounded)
-    sb.push("\n\nReturn ONLY the JSON verdict object.")
-    return sb.to_str()
+    let res = build_peer_review_user_prompt_ex(task_summary, owned_files, diff_text)
+    return res.0
 }
 
 fn extract_review_json_object(raw: str) -> str {

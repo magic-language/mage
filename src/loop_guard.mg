@@ -66,6 +66,10 @@ fn should_soft_warn_progress(
 ) -> bool {
     requires accepted_mutations >= 0
     requires turns_since_mutation >= 0
+    ensures result == (is_team_mode and not allow_noop and accepted_mutations == 0 and turns_since_mutation >= 3)
+    ensures allow_noop => not result
+    ensures accepted_mutations > 0 => not result
+    ensures turns_since_mutation < 3 => not result
     return is_team_mode and not allow_noop and accepted_mutations == 0 and turns_since_mutation >= 3
 }
 
@@ -88,7 +92,8 @@ fn progress_guard_action(
 }
 
 fn soft_progress_warn_message(turns_since_mutation: i64) -> str {
-    return f"progress_guard_warn: {turns_since_mutation} turns without an edit to owned files."
+    requires turns_since_mutation >= 0
+    return f"progress_guard_warn: {turns_since_mutation} turns without an edit to owned files. This is an advisory warning only, not a block: if you are exploring to locate the exact code, continue, but prioritize landing a concrete edit to your owned files soon."
 }
 
 fn classify_repeat_count(prior_matches: i64) -> i64 {
