@@ -293,10 +293,11 @@ priv fn trace_write_line(handle: TraceHandle, line: str) needs { fs, clock } {
             let age = now - w.last_flush_ms
             if pending >= limit or (pending > 0 and age >= 1000) {
                 let batch = str_join(w.pending_lines, "")
-                w.pending_lines = []
                 w.flush_count = w.flush_count + 1
                 w.last_flush_ms = now
-                if not trace_append_batch(w.path, batch) {
+                if trace_append_batch(w.path, batch) {
+                    w.pending_lines = []
+                } else {
                     w.write_errors = w.write_errors + 1
                 }
             }
@@ -306,18 +307,27 @@ priv fn trace_write_line(handle: TraceHandle, line: str) needs { fs, clock } {
 
 fn trace_flush(handle: TraceHandle) -> i64 needs { fs, clock } {
     let mut wrote: i64 = 0
+    let mut failed = false
     let now = now_ms()
     lock handle.write_mu as mut w {
         w.last_flush_ms = now
         if w.path != "" and w.pending_lines.len() > 0 {
             let batch = str_join(w.pending_lines, "")
-            wrote = w.pending_lines.len()
-            w.pending_lines = []
+            let count = w.pending_lines.len()
             w.flush_count = w.flush_count + 1
-            if not trace_append_batch(w.path, batch) {
+            if trace_append_batch(w.path, batch) {
+                wrote = count
+                w.pending_lines = []
+            } else {
                 w.write_errors = w.write_errors + 1
+                failed = true
             }
+        } else if w.path != "" and w.write_errors > 0 {
+            failed = true
         }
+    }
+    if failed {
+        return -1
     }
     return wrote
 }

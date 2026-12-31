@@ -43,6 +43,7 @@ struct TurnResult {
     cache_hit_pct: i64
     http_status: i64
     was_streamed: bool
+    reported_cost_micro_usd: i64
 }
 
 fn canonical_tool_specs() -> [CanonicalToolSpec] {
@@ -658,7 +659,8 @@ priv fn make_turn_result_ex(
         decode_tps: compute_decode_tps(usage.output_tokens, decode_ms),
         cache_hit_pct: clamp(cache_hit_pct, 0, 100),
         http_status: http_status,
-        was_streamed: was_streamed
+        was_streamed: was_streamed,
+        reported_cost_micro_usd: 0
     )
 }
 
@@ -751,18 +753,15 @@ priv fn parse_responses_sse_result(provider_name: str, model: str, body: str, el
     if not saw_completed and saw_incomplete {
         return Err("adapters: responses sse stream incomplete without response.completed")
     }
+    if not saw_completed {
+        return Err("adapters: responses sse stream ended before response.completed")
+    }
     if completed_resp != "" {
         let mut r = parse_responses_result(provider_name, model, completed_resp, elapsed_ms)?
         r.was_streamed = true
         return Ok(r)
     }
-    if output_items.len() == 0 {
-        return Err("adapters: responses sse stream contained no output items")
-    }
-    let synthetic = f"{{\"status\":{json_escape(if stop_reason == "length" { "incomplete" } else { "completed" })},\"output\":{join_json_arr(output_items)},\"usage\":{{}}}}"
-    let mut r2 = parse_responses_result(provider_name, model, synthetic, elapsed_ms)?
-    r2.was_streamed = true
-    return Ok(r2)
+    return Err("adapters: responses sse response.completed missing response payload")
 }
 
 priv fn parse_responses_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
@@ -920,7 +919,7 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
             eff_provider = up
         }
     }
-    return Ok(make_turn_result(
+    let mut r = make_turn_result(
         protocol,
         eff_provider,
         model,
@@ -931,7 +930,9 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
         hit_pct,
         elapsed_ms,
         200
-    ))
+    )
+    r.reported_cost_micro_usd = parse_reported_cost_micro_usd(usage_obj)
+    return Ok(r)
 }
 
 priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
@@ -1567,7 +1568,8 @@ priv fn turn_result_from_stream(
         decode_tps: compute_decode_tps(resp.usage.output_tokens, safe_decode),
         cache_hit_pct: clamp(resp.cache_hit_pct, 0, 100),
         http_status: http_status,
-        was_streamed: true
+        was_streamed: true,
+        reported_cost_micro_usd: resp.reported_cost_micro_usd
     )
 }
 

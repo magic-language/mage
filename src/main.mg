@@ -2324,7 +2324,7 @@ priv fn is_worker_mage_runtime_untracked(path: str) -> bool {
     if is_allowed_mage_untracked_path(path) {
         return true
     }
-    if path == ".mage/trace.jsonl" or path == ".mage/repair_trace.jsonl" or path == ".mage/best.index" or path == ".mage/error_summary.json" {
+    if path == ".mage/trace.jsonl" or path == ".mage/repair_trace.jsonl" or path == ".mage/best.index" or path == ".mage/error_summary.json" or path == ".mage/worktree_owner.json" {
         return true
     }
     return false
@@ -2336,27 +2336,42 @@ fn parse_porcelain_paths(raw: str) -> [str] {
         if line.len() < 4 {
             continue
         }
-        let mut path_part = line[3..]
+        let path_part = line[3..]
         let arrow = path_part.find(" -> ")
+        let mut candidates: [str] = []
         if arrow >= 0 {
-            path_part = path_part[arrow + 4..]
-        }
-        path_part = unquote_git_path(path_part)
-        if path_part == "" {
-            continue
-        }
-        if line.starts_with("?? ") and is_worker_mage_runtime_untracked(path_part) {
-            continue
-        }
-        match normalize_rel_path(path_part) {
-            Ok(norm) {
-                if line.starts_with("?? ") and is_worker_mage_runtime_untracked(norm) {
-                    continue
-                }
-                out.push(norm)
+            let old_p = unquote_git_path(path_part[..arrow])
+            let new_p = unquote_git_path(path_part[arrow + 4..])
+            if old_p != "" {
+                candidates.push(old_p)
             }
-            Err(_) {
-                out.push(path_part)
+            if new_p != "" {
+                candidates.push(new_p)
+            }
+        } else {
+            let one_p = unquote_git_path(path_part)
+            if one_p != "" {
+                candidates.push(one_p)
+            }
+        }
+        for cp in candidates {
+            if line.starts_with("?? ") and is_worker_mage_runtime_untracked(cp) {
+                continue
+            }
+            match normalize_rel_path(cp) {
+                Ok(norm) {
+                    if line.starts_with("?? ") and is_worker_mage_runtime_untracked(norm) {
+                        continue
+                    }
+                    if not str_list_contains(out, norm) {
+                        out.push(norm)
+                    }
+                }
+                Err(_) {
+                    if not str_list_contains(out, cp) {
+                        out.push(cp)
+                    }
+                }
             }
         }
     }
@@ -2393,21 +2408,29 @@ fn verify_worktree_changes_strict(
     }
 
     if base_sha != "" {
-        let (df_rc, df_out, df_err) = git_exec(wt_path, ["diff", "--name-only", f"{base_sha}..HEAD"], 10000)?
+        let (df_rc, df_out, df_err) = git_exec(wt_path, ["diff", "--name-status", "-M", f"{base_sha}..HEAD"], 10000)?
         if df_rc != 0 {
             return Err(f"git diff failed (rc={df_rc}): {df_err.trim()}")
         }
         for line in df_out.lines() {
             let trimmed = line.trim()
-            if trimmed == "" or trimmed == ".mage" or trimmed.starts_with(".mage/") {
+            if trimmed == "" {
                 continue
             }
-            let norm = match normalize_rel_path(trimmed) {
-                Ok(n) => n
-                Err(_) => trimmed
-            }
-            if not str_list_contains(all_changed, norm) {
-                all_changed.push(norm)
+            let parts = trimmed.split("\t")
+            let mut pi: i64 = 1
+            while pi < parts.len() {
+                let p = parts[pi].trim()
+                if p != "" and p != ".mage" and not p.starts_with(".mage/") {
+                    let norm = match normalize_rel_path(p) {
+                        Ok(n) => n
+                        Err(_) => p
+                    }
+                    if not str_list_contains(all_changed, norm) {
+                        all_changed.push(norm)
+                    }
+                }
+                pi += 1
             }
         }
     }
@@ -4732,6 +4755,11 @@ fn run_agent_worker_wd(
     let worker_wall = max(now_ms() - worker_t0, 1)
     trace_record_worker_wall(trace_handle, worker_wall)
     let mut persist_errors: [str] = []
+    for fa in failed_attempts {
+        if fa.starts_with("wal_append_failed:") {
+            persist_errors.push(fa)
+        }
+    }
     let tf_rc = trace_flush(trace_handle)
     if tf_rc < 0 {
         persist_errors.push(f"trace_flush_failed: rc={tf_rc}")
@@ -5500,6 +5528,7 @@ priv fn team_worker_loop(
         let model = task.model
 
         let mut wt_ok = false
+        let mut wt_owned_by_mage = false
         let mut wt_err = ""
         if job.resume_worktree.trim() != "" and fs_is_dir(job.resume_worktree.trim()) {
             let res_t0 = now_ms()
@@ -5517,6 +5546,23 @@ priv fn team_worker_loop(
                 }
                 Err(e) {
                     wt_err = f"resume worktree git error: {e}"
+                }
+            }
+            if wt_ok {
+                let owner_path = f"{wt_path}/.mage/worktree_owner.json"
+                match fs_read_text(owner_path) {
+                    Ok(raw_own) {
+                        if json_valid(raw_own) {
+                            let own_kind = match json_get_str(raw_own, "owner") { Ok(v) => v, Err(_) => "" }
+                            let own_repo = match json_get_str(raw_own, "repo") { Ok(v) => v, Err(_) => "" }
+                            let own_task = match json_get_str(raw_own, "task_id") { Ok(v) => v, Err(_) => "" }
+                            let own_br = match json_get_str(raw_own, "branch") { Ok(v) => v, Err(_) => "" }
+                            if own_kind == "mage" and own_repo == repo_dir and own_task == task.id and own_br == branch {
+                                wt_owned_by_mage = true
+                            }
+                        }
+                    }
+                    Err(_) {}
                 }
             }
             if wt_ok {
@@ -5562,6 +5608,10 @@ priv fn team_worker_loop(
                     let (rc, _, stderr) = tup
                     if rc == 0 {
                         wt_ok = true
+                        wt_owned_by_mage = true
+                        let _ = fs_mkdir_all(f"{wt_path}/.mage")
+                        let own_json = f"{{\"owner\":\"mage\",\"repo\":{json_escape(repo_dir)},\"task_id\":{json_escape(task.id)},\"branch\":{json_escape(branch)}}}"
+                        let _ = fs_write_text(f"{wt_path}/.mage/worktree_owner.json", own_json)
                     } else {
                         wt_err = f"git worktree add failed: {stderr.trim()}"
                     }
@@ -6000,7 +6050,7 @@ priv fn team_worker_loop(
             if oracle_cmd.trim() == "" {
                 verify_wait_ms = if verify_cmd.trim() != "" { coord_acquire_build(coord) } else { 0 }
                 let tm0 = now_ms()
-                let iso_res = integrate_branch_isolated(repo_dir, base_branch, branch, task.id, verify_cmd, 60000)
+                let iso_res = integrate_branch_isolated_owned(repo_dir, base_branch, branch, task.id, verify_cmd, 60000, task.owned_files, task.owned_files.len() == 0)
                 let iso_dur = max(now_ms() - tm0, 0)
                 if verify_cmd.trim() != "" {
                     coord_release_build(coord)
@@ -6198,7 +6248,7 @@ priv fn team_worker_loop(
 
         let mut preserved_branch = ""
         let mut preserved_worktree = ""
-        if merge_ok {
+        if merge_ok and wt_owned_by_mage {
             let cl_t0 = now_ms()
             let (wr_rc, _, wr_err) = match git_exec(repo_dir, ["worktree", "remove", "--force", wt_path], 15000) {
                 Ok(t) => t
@@ -6220,6 +6270,9 @@ priv fn team_worker_loop(
                 wr_rc == 0 and br_rc == 0,
                 if wr_rc == 0 and br_rc == 0 { branch } else { f"{wr_err.trim()} {br_err.trim()}" }
             )
+        } else if merge_ok {
+            preserved_branch = branch
+            preserved_worktree = wt_path
         } else {
             preserved_branch = branch
             preserved_worktree = wt_path
@@ -8032,7 +8085,12 @@ fn run_agent_worker_route_with_jobs(
                     let safe_out = clamp(u.output_tokens, 0, 100000000)
                     let safe_cr = clamp(u.cache_read_tokens, 0, 100000000)
                     let safe_cw = clamp(u.cache_write_tokens, 0, 100000000)
-                    let charge = compute_turn_charge(bmode, route.provider, route.model, safe_in, safe_out, safe_cr, safe_cw)
+                    let base_charge = compute_turn_charge(bmode, route.provider, route.model, safe_in, safe_out, safe_cr, safe_cw)
+                    let charge = if bmode == BillingMode.ApiMetered and sr.reported_cost_micro_usd > 0 {
+                        apply_reported_usage_cost(base_charge, sr.reported_cost_micro_usd)
+                    } else {
+                        base_charge
+                    }
                     if not charge.pricing_known {
                         all_pricing_known = false
                         unknown_cost_turns += 1
@@ -8273,13 +8331,24 @@ fn run_agent_worker_route_with_jobs(
                     }
                 }
             }
-            let use_stream = proto == "openrouter" or proto == "openai_chat" or proto == "anthropic_messages"
+            let use_stream = proto == "openrouter" or proto == "openai_chat" or proto == "anthropic_messages" or proto == "openai_codex" or proto == "openai_responses" or proto == "github_copilot"
+            let mut eff_req_timeout = eff_timeout
+            let mut eff_acq_timeout: i64 = 30000
+            if hard_timeout_ms > 0 {
+                let rem_hard = hard_timeout_ms - max(now_ms() - worker_t0, 0)
+                if rem_hard <= 0 {
+                    fatal_turn_status = "hard_timeout"
+                    break
+                }
+                eff_req_timeout = min(eff_req_timeout, max(rem_hard, 100))
+                eff_acq_timeout = min(eff_acq_timeout, max(rem_hard, 1))
+            }
             let attempt_req = TurnRequest(
                 system_prompt: sys_prompt,
                 messages: history,
                 tools: tools_list,
                 max_tokens: eff_max_tokens,
-                timeout_ms: eff_timeout,
+                timeout_ms: eff_req_timeout,
                 stream: use_stream,
                 provider_ignore: eff_ignore,
                 workdir: workdir
@@ -8288,13 +8357,22 @@ fn run_agent_worker_route_with_jobs(
             let attempt_ctx = preflight_ctx_chars(route, attempt_payload_res, attempt_req)
             safe_ctx = attempt_ctx
             let (want_hold, _) = estimate_worst_case_route_micro_usd(route, safe_ctx, eff_max_tokens)
-            let acq = coord_acquire_provider_turn_for_mode(coord, bmode, want_hold, 30000)
+            let acq = coord_acquire_provider_turn_for_mode(coord, bmode, want_hold, eff_acq_timeout)
             let (lease, prov_wait_ms, hold_units) = match acq {
                 Ok(tup) => tup
                 Err(reason) {
-                    fatal_turn_status = reason
+                    if hard_timeout_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_ms {
+                        fatal_turn_status = "hard_timeout"
+                    } else {
+                        fatal_turn_status = reason
+                    }
                     break
                 }
+            }
+            if hard_timeout_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_ms {
+                let _ = coord_settle_provider_turn_ex(coord, move lease, 0, false)
+                fatal_turn_status = "hard_timeout"
+                break
             }
             let call_res = match attempt_payload_res {
                 Ok(attempt_payload) => {
@@ -8314,7 +8392,12 @@ fn run_agent_worker_route_with_jobs(
                     let safe_out = clamp(u.output_tokens, 0, 100000000)
                     let safe_cr = clamp(u.cache_read_tokens, 0, 100000000)
                     let safe_cw = clamp(u.cache_write_tokens, 0, 100000000)
-                    let charge = compute_turn_charge(bmode, route.provider, route.model, safe_in, safe_out, safe_cr, safe_cw)
+                    let base_charge = compute_turn_charge(bmode, route.provider, route.model, safe_in, safe_out, safe_cr, safe_cw)
+                    let charge = if bmode == BillingMode.ApiMetered and r.reported_cost_micro_usd > 0 {
+                        apply_reported_usage_cost(base_charge, r.reported_cost_micro_usd)
+                    } else {
+                        base_charge
+                    }
                     if not charge.pricing_known {
                         all_pricing_known = false
                         unknown_cost_turns += 1
@@ -8394,7 +8477,7 @@ fn run_agent_worker_route_with_jobs(
                     if r.tool_calls.len() > 0 {
                         ev = f"tool_call:{r.tool_calls[0].name}"
                     }
-                    let _ = wal_append(wal_path, TrajectoryEntry(
+                    match wal_append(wal_path, TrajectoryEntry(
                         step: turns_done,
                         event: ev,
                         cache_read_tokens: safe_cr,
@@ -8403,7 +8486,12 @@ fn run_agent_worker_route_with_jobs(
                         output_tokens: safe_out,
                         cost_cents: (turn_micro + 9999) / 10000,
                         latency_ms: r.total_ms
-                    ))
+                    )) {
+                        Ok(_) {}
+                        Err(we) {
+                            failed_attempts.push(f"wal_append_failed: {we}")
+                        }
+                    }
                     got_resp = Some(r)
                     break
                 }
@@ -8511,6 +8599,12 @@ fn run_agent_worker_route_with_jobs(
                 status = "provider_error: no_response"
                 break
             }
+        }
+
+        if hard_timeout_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_ms {
+            let _ = trace_flush(trace_handle)
+            status = "hard_timeout"
+            break
         }
 
         let low_stop = resp.stop_reason.trim().to_lower()
@@ -9043,6 +9137,11 @@ fn run_agent_worker_route_with_jobs(
     let worker_wall = max(now_ms() - worker_t0, 1)
     trace_record_worker_wall(trace_handle, worker_wall)
     let mut persist_errors: [str] = []
+    for fa in failed_attempts {
+        if fa.starts_with("wal_append_failed:") {
+            persist_errors.push(fa)
+        }
+    }
     let tf_rc = trace_flush(trace_handle)
     if tf_rc < 0 {
         persist_errors.push(f"trace_flush_failed: rc={tf_rc}")
@@ -9258,11 +9357,12 @@ priv fn parse_session_args(argv: [str]) -> Result<(CliIntent, str, str, str, str
     return Ok((intent, config_path, trace_path, api_url_override, api_key_override, model_override, route_name))
 }
 
-priv fn resolve_session_route(
+fn resolve_session_route(
     cfg: MageConfig,
     route_name: str,
     model_override: str,
-    api_url_override: str
+    api_url_override: str,
+    api_key_override: str
 ) -> ModelRoute needs { fs, env, clock } {
     let cli_ov = if route_name.trim() != "" { route_name.trim() } else { model_override.trim() }
     let has_cfg_route = match cfg.routes.get(cfg.roles.worker.trim()) {
@@ -9273,12 +9373,16 @@ priv fn resolve_session_route(
         }
     }
     let mut route = resolve_role_route(cfg, "worker", cli_ov)
-    if cli_ov == "" and api_url_override.trim() == "" and not has_cfg_route {
+    if cli_ov == "" and api_url_override.trim() == "" and api_key_override.trim() == "" and not has_cfg_route {
         let has_openai_key = match env_get("OPENAI_API_KEY") {
             Some(v) => v.trim() != ""
             None => false
         }
-        if not has_openai_key {
+        let has_anth_key = match env_get("ANTHROPIC_API_KEY") {
+            Some(v) => v.trim() != "" and not is_anthropic_oauth_token(v.trim())
+            None => false
+        }
+        if not has_openai_key and not has_anth_key {
             let sub_proto = discover_default_subscription()
             if sub_proto == "openai_codex" {
                 route = ModelRoute(
@@ -9355,7 +9459,10 @@ priv fn resolve_session_route(
     }
     let final_proto = normalize_protocol(route.protocol, route.base_url)
     if final_proto == "anthropic_messages" and route.billing_mode == "api_metered" {
-        let env_k = if route.api_key_env.trim() != "" {
+        let explicit_k = api_key_override.trim()
+        let env_k = if explicit_k != "" {
+            explicit_k
+        } else if route.api_key_env.trim() != "" {
             match env_get(route.api_key_env.trim()) {
                 Some(v) => v.trim()
                 None => ""
@@ -9623,10 +9730,14 @@ fn execute_session_prompt_ex(
     }
 
     let _ = trace_emit_summary(trace_handle, eff_workers)
-    let _ = trace_flush(trace_handle)
-    let outcome = map_run_status_to_outcome(rr.status, verify_blocked or review_rejected)
+    let final_flush_rc = trace_flush(trace_handle)
+    let trace_failed = final_flush_rc < 0
+    let delegated_incomplete = rr.delegated_tasks_total > 0 and rr.delegated_tasks_merged < rr.delegated_tasks_total and not (rr.accepted_mutations > 0 and not verify_blocked and verify_status == "passed")
+    let outcome = map_run_status_to_outcome(rr.status, verify_blocked or review_rejected or delegated_incomplete or trace_failed)
     let base_summary = if rr.submission.trim() != "" { rr.submission.trim() } else { rr.status }
-    let summary_text = f"{base_summary}{review_note}"
+    let del_note = if delegated_incomplete { f" [delegated_tasks_failed: merged={rr.delegated_tasks_merged}/{rr.delegated_tasks_total}]" } else { "" }
+    let tr_note = if trace_failed { " [trace_flush_failed]" } else { "" }
+    let summary_text = f"{base_summary}{review_note}{del_note}{tr_note}"
     let total_tasks = if rr.delegated_tasks_total > 0 { rr.delegated_tasks_total } else { 1 }
     let total_merged = if rr.delegated_tasks_total > 0 {
         rr.delegated_tasks_merged
@@ -9665,7 +9776,7 @@ priv fn cmd_session(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, 
     } else {
         load_mage_config(intent.repo_dir)?
     }
-    let route = resolve_session_route(cfg, route_name, model_override, api_url_override)
+    let route = resolve_session_route(cfg, route_name, model_override, api_url_override, api_key_override)
     let verify_override = if intent.verify_cmd.trim() != "" { intent.verify_cmd.trim() } else { cfg.default_verify_cmd.trim() }
     let vplan = discover_verify_plan(intent.repo_dir, verify_override)
     let explicit_verify = intent.verify_cmd.trim() != ""
@@ -9928,7 +10039,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
     } else {
         load_mage_config(intent.repo_dir)?
     }
-    let route = resolve_session_route(cfg, route_name, model_override, api_url_override)
+    let route = resolve_session_route(cfg, route_name, model_override, api_url_override, api_key_override)
     let verify_override = if intent.verify_cmd.trim() != "" { intent.verify_cmd.trim() } else { cfg.default_verify_cmd.trim() }
     let vplan = discover_verify_plan(intent.repo_dir, verify_override)
     let eff_workers = if intent.workers_explicit { intent.max_workers } else { max(cfg.max_workers, 1) }
@@ -9943,7 +10054,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.7 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.8 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")

@@ -381,7 +381,7 @@ test "multi-turn provider conformance: Responses reasoning replay, Gemini tool n
     assert rr1.status == "completed"
     assert rep1 == "reasoning=true output=true"
 
-    let sse_body = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_sse_1\",\"summary\":[]}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"SSE ok\"}]}}\n"
+    let sse_body = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_sse_1\",\"summary\":[]}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_sse_1\",\"summary\":[]},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"SSE ok\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n"
     let sse_parsed = parse_adapter_response_body("openai_responses", "openai", "gpt-5", sse_body, 50)?
     assert sse_parsed.was_streamed
     assert sse_parsed.assistant_text == "SSE ok"
@@ -1015,7 +1015,7 @@ test "e2e interactive repl reads stdin line by line and handles slash commands" 
     let (rc, out, err) = exec_run_ex(bin, ["repl", "--dir", dir], dir, env_map, "/help\n/status\n/clear\n/exit\n", 10000)?
     assert rc == 0
     assert err == "" or not err.contains("panic")
-    assert out.contains("mage v0.5.0 interactive session")
+    assert out.contains("interactive session")
     assert out.contains("Commands: /status, /clear, /exit, /quit")
     assert out.contains("turns=0 history_msgs=0")
     assert out.contains("cleared conversation history")

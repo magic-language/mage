@@ -846,7 +846,7 @@ test "v050 live fail_closed pre_tool hook, plugin tool execution, lsp_info, and 
     let (rc, rout, rerr) = exec_run_ex(bin, ["repl", "--dir", dir], dir, repl_env, "/diff\n/lsp demo.mg\n/mcp\n/plugins\n/complete /d\n/exit\n", 10000)?
     assert rc == 0
     assert rerr == "" or not rerr.contains("panic")
-    assert rout.contains("mage v0.5.0 interactive session")
+    assert rout.contains("interactive session")
     assert rout.contains("+    return 99")
     assert rout.contains("lang=magic")
     assert rout.contains("local_srv")

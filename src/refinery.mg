@@ -403,7 +403,7 @@ priv fn rf_abort_merge(wp: str) -> str needs { exec } {
 }
 
 fn is_allowed_mage_untracked_path(path: str) -> bool {
-    if path == ".mage/trajectory.jsonl" or path == ".mage/checkpoint.json" or path == ".mage/best_checkpoint.json" {
+    if path == ".mage/trajectory.jsonl" or path == ".mage/checkpoint.json" or path == ".mage/best_checkpoint.json" or path == ".mage/worktree_owner.json" {
         return true
     }
     if path.starts_with(".mage/spill/") or path.starts_with(".mage/jobs/") {
@@ -450,6 +450,66 @@ priv fn rf_worktree_dirty(repo_dir: str) -> Result<bool, str> needs { exec } {
     return Ok(dirty)
 }
 
+priv fn rf_split_nul(raw: str) -> [str] {
+    let mut out: [str] = []
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i < raw.len() {
+        if raw.byte_at(i) == 0 {
+            if i > start {
+                out.push(raw[start..i])
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < raw.len() {
+        out.push(raw[start..])
+    }
+    return out
+}
+
+priv fn rf_check_base_path_collisions(target_dir: str, base_sha: str, merged_sha: str) -> Result<void, str> needs { exec } {
+    let (d_rc, d_out, d_err) = rf_git(target_dir, ["diff", "--name-only", "-z", f"{base_sha}..{merged_sha}"], 15000)?
+    if d_rc != 0 {
+        return Err(f"base_collision_diff_failed: {d_err.trim()}")
+    }
+    let incoming = rf_split_nul(d_out)
+    if incoming.len() == 0 {
+        return Ok()
+    }
+    let mut incoming_set: Map<str, bool> = {}
+    for p in incoming {
+        if p != "" {
+            incoming_set.set(p, true)
+        }
+    }
+    let (ig_rc, ig_out, ig_err) = rf_git(target_dir, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], 15000)?
+    if ig_rc != 0 {
+        return Err(f"base_collision_ignored_failed: {ig_err.trim()}")
+    }
+    let (un_rc, un_out, un_err) = rf_git(target_dir, ["ls-files", "--others", "--exclude-standard", "-z"], 15000)?
+    if un_rc != 0 {
+        return Err(f"base_collision_untracked_failed: {un_err.trim()}")
+    }
+    let mut collisions: [str] = []
+    for p in rf_split_nul(ig_out) {
+        if incoming_set.contains(p) {
+            collisions.push(p)
+        }
+    }
+    for p in rf_split_nul(un_out) {
+        if incoming_set.contains(p) {
+            collisions.push(p)
+        }
+    }
+    if collisions.len() > 0 {
+        let joined = str_join(collisions, ", ")
+        return Err(f"base_ignored_or_untracked_collision: promotion would overwrite existing local files in {target_dir}: {rf_clip(joined, 300)}")
+    }
+    return Ok()
+}
+
 priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str) -> Result<void, str> needs { exec } {
     let bb = iw.base_branch
     let (cur_rc, cur_out, cur_err) = rf_git(iw.repo_dir, ["rev-parse", "--verify", f"refs/heads/{bb}"], 10000)?
@@ -466,6 +526,7 @@ priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str) -> Resu
         if dirty {
             return Err(f"base_dirty: {bb} has uncommitted changes in {iw.repo_dir}")
         }
+        rf_check_base_path_collisions(iw.repo_dir, cur_sha, merged_sha)?
         let (m_rc, m_out, m_err) = rf_git(iw.repo_dir, ["merge", "--ff-only", merged_sha], 30000)?
         if m_rc != 0 {
             return Err(f"base_ff_failed: {m_err.trim()} {m_out.trim()}")
@@ -488,6 +549,7 @@ priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str) -> Resu
         if owner_dirty {
             return Err(f"base_dirty: {bb} has uncommitted changes in linked worktree {owner}")
         }
+        rf_check_base_path_collisions(owner, cur_sha, merged_sha)?
         let (lm_rc, lm_out, lm_err) = rf_git(owner, ["merge", "--ff-only", merged_sha], 30000)?
         if lm_rc != 0 {
             let detail = if lm_err.trim() != "" {

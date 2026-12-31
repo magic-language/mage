@@ -480,13 +480,14 @@ test "adapters p0 responses stream preserves reasoning continuation" {
     assert parsed.continuation[0].contains("enc_r")
 
     let sse_only = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"enc_r\"}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n"
-    let streamed = parse_adapter_response_body("openai_responses", "openai", "gpt-5", sse_only, 200)?
-    assert streamed.was_streamed
-    assert streamed.continuation.len() == 1
+    match parse_adapter_response_body("openai_responses", "openai", "gpt-5", sse_only, 200) {
+        Ok(_) => assert false
+        Err(e) => assert e.contains("response.completed")
+    }
     let plain = parse_adapter_response_body("openai_responses", "openai", "gpt-5", r#"{"status":"completed","output":[{"type":"reasoning","encrypted_content":"enc_r"},{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":4}}"#, 200)?
     assert plain.continuation.len() == 1
     assert plain.continuation[0].contains("enc_r")
-    assert streamed.continuation[0] == plain.continuation[0]
+    assert parsed.continuation[0].contains("enc_r")
 }
 
 test "adapters p0 529 overloaded is not confirmed_pre_gen and midstream errors are post_gen_fatal" {

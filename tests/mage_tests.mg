@@ -628,10 +628,11 @@ test "provider builds valid KV-cache Anthropic payload and parses tool_use respo
 test "parse_porcelain_paths skips .mage and normalizes modified and untracked paths" {
     let sample = " M src/math.mg\n?? .mage/trajectory.jsonl\n?? .mage/spill/step_1_c0.log\n?? src/new_file.mg\nR  old.mg -> src/renamed.mg\n"
     let paths = parse_porcelain_paths(sample)
-    assert paths.len() == 3
+    assert paths.len() == 4
     assert paths[0] == "src/math.mg"
     assert paths[1] == "src/new_file.mg"
-    assert paths[2] == "src/renamed.mg"
+    assert paths[2] == "old.mg"
+    assert paths[3] == "src/renamed.mg"
 }
 
 test "OpenRouter SSE delta.reasoning and reasoning_content trigger first_token_ms before tool_calls and handle length truncation" {

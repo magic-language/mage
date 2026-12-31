@@ -1044,16 +1044,15 @@ fn coord_acquire_refinery_ex(coord: Mutex<Coordinator>, timeout_ms: i64) -> Resu
     return Err("refinery_permit_timeout")
 }
 
+fn coord_acquire_refinery_bounded(coord: Mutex<Coordinator>, timeout_ms: i64) -> Result<i64, str> needs { clock, async } {
+    return coord_acquire_refinery_ex(coord, max(timeout_ms, 1))
+}
+
 fn coord_acquire_refinery(coord: Mutex<Coordinator>) -> i64 needs { clock, async } {
-    let t0 = now_ms()
-    let mut got = false
-    while not got {
-        match coord_acquire_refinery_ex(coord, 30000) {
-            Ok(_) { got = true }
-            Err(_) { got = false }
-        }
+    match coord_acquire_refinery_ex(coord, 300000) {
+        Ok(w) => return w
+        Err(_) => return -1
     }
-    return max(now_ms() - t0, 0)
 }
 
 fn coord_release_refinery(coord: Mutex<Coordinator>, merge_ok: bool) needs { async } {

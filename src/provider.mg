@@ -33,6 +33,7 @@ struct ProviderResponse {
     was_streamed: bool
     reasoning_chunks: i64
     reasoning_chars: i64
+    reported_cost_micro_usd: i64
 }
 
 struct ProviderError {
@@ -61,6 +62,7 @@ struct OpenAiStreamAcc {
     cache_read_tokens: i64
     reasoning_chunks: i64
     reasoning_chars: i64
+    reported_cost_micro_usd: i64
 }
 
 struct AnthropicStreamAcc {
@@ -544,8 +546,85 @@ fn openai_stream_acc_new() -> OpenAiStreamAcc {
         output_tokens: 0,
         cache_read_tokens: 0,
         reasoning_chunks: 0,
-        reasoning_chars: 0
+        reasoning_chars: 0,
+        reported_cost_micro_usd: 0
     )
+}
+
+fn parse_reported_cost_micro_usd(usage_json: str) -> i64 {
+    if usage_json.trim() == "" or not json_valid(usage_json) {
+        return 0
+    }
+    let raw = match json_get_raw(usage_json, "cost") {
+        Ok(r) => r.trim()
+        Err(_) => ""
+    }
+    if raw == "" or raw == "null" {
+        return 0
+    }
+    let s = if raw.len() >= 2 and raw.starts_with("\"") and raw.ends_with("\"") {
+        raw[1..raw.len() - 1].trim()
+    } else {
+        raw
+    }
+    if s == "" or s.starts_with("-") {
+        return 0
+    }
+    let mut whole: i64 = 0
+    let mut frac: i64 = 0
+    let mut frac_digits: i64 = 0
+    let mut saw_dot = false
+    let mut saw_digit = false
+    let mut round_up = false
+    let mut i: i64 = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b == 46 {
+            if saw_dot {
+                return 0
+            }
+            saw_dot = true
+            i += 1
+            continue
+        }
+        if b == 101 or b == 69 {
+            return 0
+        }
+        if b < 48 or b > 57 {
+            return 0
+        }
+        let d = i64(b - 48)
+        saw_digit = true
+        if not saw_dot {
+            if whole > 1000000000 {
+                return 0
+            }
+            whole = whole * 10 + d
+        } else {
+            if frac_digits < 6 {
+                frac = frac * 10 + d
+                frac_digits += 1
+            } else if d > 0 {
+                round_up = true
+            }
+        }
+        i += 1
+    }
+    if not saw_digit {
+        return 0
+    }
+    while frac_digits < 6 {
+        frac = frac * 10
+        frac_digits += 1
+    }
+    let mut total = whole * 1000000 + frac
+    if round_up {
+        total += 1
+    }
+    if total < 0 {
+        return 0
+    }
+    return total
 }
 
 fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bool, str> {
@@ -599,6 +678,10 @@ fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bo
                         }
                     }
                     Err(_) {}
+                }
+                let rc_micro = parse_reported_cost_micro_usd(u)
+                if rc_micro > 0 {
+                    acc.reported_cost_micro_usd = rc_micro
                 }
             }
         }
@@ -859,7 +942,8 @@ fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, 
         provider_name: acc.provider_name,
         was_streamed: true,
         reasoning_chunks: acc.reasoning_chunks,
-        reasoning_chars: acc.reasoning_chars
+        reasoning_chars: acc.reasoning_chars,
+        reported_cost_micro_usd: acc.reported_cost_micro_usd
     ))
 }
 
@@ -1229,7 +1313,8 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
         provider_name: "Anthropic",
         was_streamed: true,
         reasoning_chunks: acc.reasoning_chunks,
-        reasoning_chars: acc.reasoning_chars
+        reasoning_chars: acc.reasoning_chars,
+        reported_cost_micro_usd: 0
     ))
 }
 
@@ -1343,7 +1428,8 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
         provider_name: "Anthropic",
         was_streamed: false,
         reasoning_chunks: reasoning_chunks,
-        reasoning_chars: reasoning_chars
+        reasoning_chars: reasoning_chars,
+        reported_cost_micro_usd: 0
     ))
 }
 
@@ -1413,10 +1499,12 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
     let mut inp: i64 = 0
     let mut outp: i64 = 0
     let mut cr: i64 = 0
+    let mut reported_cost: i64 = 0
     match json_get_raw(body, "usage") {
         Ok(u) {
             inp = match json_get_i64(u, "prompt_tokens") { Ok(v) => v, Err(_) => 0 }
             outp = match json_get_i64(u, "completion_tokens") { Ok(v) => v, Err(_) => 0 }
+            reported_cost = parse_reported_cost_micro_usd(u)
             match json_get_raw(u, "prompt_tokens_details") {
                 Ok(d) {
                     cr = match json_get_i64(d, "cached_tokens") { Ok(v) => v, Err(_) => 0 }
@@ -1456,7 +1544,8 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
         provider_name: prov,
         was_streamed: false,
         reasoning_chunks: 0,
-        reasoning_chars: 0
+        reasoning_chars: 0,
+        reported_cost_micro_usd: reported_cost
     ))
 }
 
