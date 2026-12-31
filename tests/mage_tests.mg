@@ -1632,15 +1632,16 @@ test "background job tools dispatch cleanly through execute_tool_batch_with_jobs
     let out1 = execute_tool_batch_with_jobs(dir, spill, 1, start_calls, [], true, coord, mut known, mut job_reg, false, true, 0, 0)
     assert out1.len() == 1
     assert out1[0].ok
-    assert out1[0].output.contains("job_id=job_1")
+    assert out1[0].output.contains("job_id=job_")
     assert out1[0].output.contains("status=running")
+    let spawned_id = job_reg.jobs[0].id
 
     let _ = exec_run("/bin/sleep", ["0.05"], "", 1000)
 
     let inspect_calls = [
-        ToolCall(id: "j2", name: "job_logs", input_json: "{\"job_id\":\"job_1\",\"tail_lines\":10}"),
+        ToolCall(id: "j2", name: "job_logs", input_json: "{\"job_id\":\"" + spawned_id + "\",\"tail_lines\":10}"),
         ToolCall(id: "j3", name: "job_list", input_json: "{}"),
-        ToolCall(id: "j4", name: "job_kill", input_json: "{\"job_id\":\"job_1\"}")
+        ToolCall(id: "j4", name: "job_kill", input_json: "{\"job_id\":\"" + spawned_id + "\"}")
     ]
     let out2 = execute_tool_batch_with_jobs(dir, spill, 2, inspect_calls, [], true, coord, mut known, mut job_reg, false, true, 0, 0)
     assert out2.len() == 3

@@ -416,7 +416,19 @@ fn job_start(mut reg: JobRegistry, cmd: str, cwd: str, timeout_ms: i64) -> Resul
     let quoted_tmp = job_shell_quote(rc_tmp)
     let quoted_dur = job_shell_quote(dur_path)
     let quoted_dur_tmp = job_shell_quote(dur_tmp)
-    let shell_cmd = f"__t0=$(date +%s%3N); ({cmd}) > {quoted_log} 2>&1; __rc=$?; __t1=$(date +%s%3N); __d=$((__t1 - __t0)); printf '%s' \"$__d\" > {quoted_dur_tmp}; mv -f {quoted_dur_tmp} {quoted_dur}; printf '%s' \"$__rc\" > {quoted_tmp} && mv -f {quoted_tmp} {quoted_rc}"
+    let t_sec = eff_timeout / 1000
+    let t_rem = eff_timeout - t_sec * 1000
+    let t_pad = if t_rem < 10 {
+        f"00{t_rem}"
+    } else if t_rem < 100 {
+        f"0{t_rem}"
+    } else {
+        f"{t_rem}"
+    }
+    let t_arg = f"{t_sec}.{t_pad}s"
+    let quoted_cmd = job_shell_quote(cmd)
+    let over_ms = eff_timeout + 1
+    let shell_cmd = f"__t0=$(date +%s%3N); timeout -k 0.2s {t_arg} /bin/sh -c {quoted_cmd} > {quoted_log} 2>&1; __rc=$?; __t1=$(date +%s%3N); __d=$((__t1 - __t0)); if [ \"$__rc\" -eq 124 ] || [ \"$__rc\" -eq 137 ]; then __d={over_ms}; fi; printf '%s' \"$__d\" > {quoted_dur_tmp}; mv -f {quoted_dur_tmp} {quoted_dur}; printf '%s' \"$__rc\" > {quoted_tmp} && mv -f {quoted_tmp} {quoted_rc}"
     let env_map: Map<str, str> = {}
     let handle = exec_spawn("/bin/sh", ["-c", shell_cmd], cwd, env_map, false, "")?
     let job = BgJob(

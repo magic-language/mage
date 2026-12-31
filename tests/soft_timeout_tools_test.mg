@@ -144,7 +144,7 @@ test "soft timeout: run_command_soft returns fast command result without leaving
     let (still_running, output, exit_code, job_id) = tup
     assert not still_running
     assert exit_code == 0
-    assert job_id == "job_1"
+    assert job_id.starts_with("job_") and job_id.ends_with("_1")
     assert output.contains("hi")
     assert not output.contains("still_running")
     let listed = job_list(mut reg)
@@ -168,7 +168,7 @@ test "soft timeout: run_command_soft leaves a slow command alive, reports still_
     let (still_running, output, exit_code, job_id) = tup
     assert still_running
     assert exit_code == -1
-    assert job_id == "job_1"
+    assert job_id.starts_with("job_") and job_id.ends_with("_1")
     assert output.contains("status=still_running")
     assert output.contains(f"job_id={job_id}")
     assert output.contains("elapsed_ms=")
