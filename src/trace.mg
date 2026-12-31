@@ -225,6 +225,8 @@ struct TraceState {
     sum_worker_wall_ms: i64
     sum_cache_hit_pct: i64
     sum_decode_tps: i64
+    sum_decode_ms: i64
+    sum_output_tokens: i64
     llm_turns: i64
     merges_ok: i64
     merges_failed: i64
@@ -358,7 +360,13 @@ fn trace_new_with_run_id(path: str, run_id: str, start_ms: i64) -> Result<TraceH
         if parent != "" {
             fs_mkdir_all(parent)?
         }
-        let _ = fs_write_text(path, "")?
+        let existing = match fs_exists(path) {
+            Ok(b) => b
+            Err(_) => false
+        }
+        if not existing {
+            let _ = fs_append_text(path, "")?
+        }
     }
     let rid = if run_id.trim() != "" { run_id.trim() } else { f"run_{start_ms}" }
     let st = Mutex.new(TraceState(
@@ -376,6 +384,8 @@ fn trace_new_with_run_id(path: str, run_id: str, start_ms: i64) -> Result<TraceH
         sum_worker_wall_ms: 0,
         sum_cache_hit_pct: 0,
         sum_decode_tps: 0,
+        sum_decode_ms: 0,
+        sum_output_tokens: 0,
         llm_turns: 0,
         merges_ok: 0,
         merges_failed: 0,
@@ -446,6 +456,10 @@ fn trace_emit_llm_turn_ex(
         if outcome == "ok" {
             st.sum_cache_hit_pct = st.sum_cache_hit_pct + cache_hit_pct
             st.sum_decode_tps = st.sum_decode_tps + decode_tps
+            if decode_ms > 0 {
+                st.sum_decode_ms = st.sum_decode_ms + decode_ms
+                st.sum_output_tokens = st.sum_output_tokens + max(output_tokens, 0)
+            }
             st.llm_turns = st.llm_turns + 1
         }
     }
@@ -1005,7 +1019,13 @@ fn trace_emit_summary(handle: TraceHandle, workers: i64) -> RunSummaryEvent need
     lock handle.state as st {
         let trt = max(ts - st.start_ms, 1)
         let avg_hit = if st.llm_turns > 0 { st.sum_cache_hit_pct / st.llm_turns } else { 0 }
-        let avg_tps = if st.llm_turns > 0 { st.sum_decode_tps / st.llm_turns } else { 0 }
+        let avg_tps = if st.sum_decode_ms > 0 {
+            (st.sum_output_tokens * 1000) / st.sum_decode_ms
+        } else if st.llm_turns > 0 {
+            st.sum_decode_tps / st.llm_turns
+        } else {
+            0
+        }
         let work_sum = if st.sum_worker_wall_ms > 0 { st.sum_worker_wall_ms } else { st.total_llm_ms }
         let cfactor = f64(work_sum) / f64(trt)
         let out_status = if st.refinery_poisoned { "refinery_poisoned" } else if st.merges_failed > 0 { "partial_failure" } else { "ok" }
@@ -1048,6 +1068,8 @@ struct TraceProviderStat {
     sum_tps: i64
     sum_ms: i64
     max_ms: i64
+    sum_decode_ms: i64
+    sum_output_tokens: i64
 }
 
 priv fn trace_analyze_i64(line: str, key: str, dflt: i64) -> i64 {
@@ -1112,6 +1134,7 @@ fn analyze_trace_jsonl(content: str) -> str {
             let ptok = max(trace_analyze_i64(line, "prompt_tokens", 0), 0)
             let ctok = max(trace_analyze_i64(line, "cached_tokens", 0), 0)
             let otok = max(trace_analyze_i64(line, "output_tokens", 0), 0)
+            let dms = trace_analyze_i64(line, "decode_ms", 0)
             let outcome = trace_analyze_str(line, "outcome", "ok").trim()
             let err = trace_analyze_str(line, "error", "")
             let cost = trace_analyze_i64(line, "cost_micro_usd", 0)
@@ -1137,11 +1160,15 @@ fn analyze_trace_jsonl(content: str) -> str {
             }
             let mut st = match prov.get(pkey) {
                 Some(v) => v
-                None => TraceProviderStat(turns: 0, sum_tps: 0, sum_ms: 0, max_ms: 0)
+                None => TraceProviderStat(turns: 0, sum_tps: 0, sum_ms: 0, max_ms: 0, sum_decode_ms: 0, sum_output_tokens: 0)
             }
             st.turns = st.turns + 1
             st.sum_tps = st.sum_tps + tps
             st.sum_ms = st.sum_ms + total_ms
+            if dms > 0 {
+                st.sum_decode_ms = st.sum_decode_ms + dms
+                st.sum_output_tokens = st.sum_output_tokens + otok
+            }
             if total_ms > st.max_ms {
                 st.max_ms = total_ms
             }
@@ -1174,9 +1201,15 @@ fn analyze_trace_jsonl(content: str) -> str {
         for pkey in prov.keys() {
             let st = match prov.get(pkey) {
                 Some(v) => v
-                None => TraceProviderStat(turns: 0, sum_tps: 0, sum_ms: 0, max_ms: 0)
+                None => TraceProviderStat(turns: 0, sum_tps: 0, sum_ms: 0, max_ms: 0, sum_decode_ms: 0, sum_output_tokens: 0)
             }
-            let avg_tps = if st.turns > 0 { st.sum_tps / st.turns } else { 0 }
+            let avg_tps = if st.sum_decode_ms > 0 {
+                (st.sum_output_tokens * 1000) / st.sum_decode_ms
+            } else if st.turns > 0 {
+                st.sum_tps / st.turns
+            } else {
+                0
+            }
             let avg_ms = if st.turns > 0 { st.sum_ms / st.turns } else { 0 }
             out.push(f"  {pkey}: turns={st.turns} avg_tps={avg_tps} avg_ms={avg_ms} max_ms={st.max_ms}")
         }
