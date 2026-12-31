@@ -2114,6 +2114,10 @@ fn repair_coord_turn_limit(max_waves: i64, max_workers: i64, max_turns: i64) -> 
     return max(max_waves * max_workers * (max_turns + 6) * 2, 1)
 }
 
+fn is_safe_retryable_provider_error(pe: ProviderError) -> bool {
+    return (pe.kind == "retryable_rate_limit" or pe.kind == "retryable_server") and pe.confirmed_pre_gen
+}
+
 fn deterministic_backoff_ms(worker_id: str, turn: i64, attempt: i64, retry_after_ms: i64) -> i64 {
     let mut h: i64 = 0
     let mut i: i64 = 0
@@ -3230,7 +3234,7 @@ fn run_agent_worker_wd(
                         }
                         None {}
                     }
-                    let retryable = pe.kind == "retryable_rate_limit" or pe.kind == "retryable_server" or pe.kind == "ambiguous_transport"
+                    let retryable = is_safe_retryable_provider_error(pe)
                     let can_retry = retryable and attempt <= max_retries
                     let backoff = if can_retry {
                         deterministic_backoff_ms(worker_id, turns_done, attempt, pe.retry_after_ms)
@@ -7356,7 +7360,7 @@ fn run_agent_worker_route_with_jobs(
                             None {}
                         }
                     }
-                    let retryable = pe.kind == "retryable_rate_limit" or pe.kind == "retryable_server" or pe.kind == "ambiguous_transport"
+                    let retryable = is_safe_retryable_provider_error(pe)
                     let can_retry = retryable and attempt <= max_retries
                     let backoff = if can_retry {
                         deterministic_backoff_ms(worker_id, turns_done, attempt, pe.retry_after_ms)

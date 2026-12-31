@@ -854,3 +854,70 @@ test "v050 live fail_closed pre_tool hook, plugin tool execution, lsp_info, and 
     assert rout.contains("/diff")
     assert tui_visible_len(rout) == rout.len()
 }
+
+test "v051 ambiguous_transport never triggers automatic POST replay while confirmed pre-gen 429 and 503 still retry" {
+    let amb = ProviderError(
+        kind: "ambiguous_transport",
+        http_status: 0,
+        retry_after_ms: 0,
+        confirmed_pre_gen: false,
+        request_bytes: 512,
+        provider_name: "openrouter",
+        start_ms: 10,
+        end_ms: 20,
+        message: "mid-stream reset"
+    )
+    assert not is_safe_retryable_provider_error(amb)
+
+    let amb_pre = ProviderError(
+        kind: "ambiguous_transport",
+        http_status: 0,
+        retry_after_ms: 0,
+        confirmed_pre_gen: true,
+        request_bytes: 512,
+        provider_name: "openrouter",
+        start_ms: 10,
+        end_ms: 20,
+        message: "ambiguous"
+    )
+    assert not is_safe_retryable_provider_error(amb_pre)
+
+    let rl_ok = ProviderError(
+        kind: "retryable_rate_limit",
+        http_status: 429,
+        retry_after_ms: 1000,
+        confirmed_pre_gen: true,
+        request_bytes: 512,
+        provider_name: "openrouter",
+        start_ms: 10,
+        end_ms: 20,
+        message: "rate limited"
+    )
+    assert is_safe_retryable_provider_error(rl_ok)
+
+    let srv_ok = ProviderError(
+        kind: "retryable_server",
+        http_status: 503,
+        retry_after_ms: 500,
+        confirmed_pre_gen: true,
+        request_bytes: 512,
+        provider_name: "openrouter",
+        start_ms: 10,
+        end_ms: 20,
+        message: "overloaded"
+    )
+    assert is_safe_retryable_provider_error(srv_ok)
+
+    let srv_unconfirmed = ProviderError(
+        kind: "retryable_server",
+        http_status: 503,
+        retry_after_ms: 500,
+        confirmed_pre_gen: false,
+        request_bytes: 512,
+        provider_name: "openrouter",
+        start_ms: 10,
+        end_ms: 20,
+        message: "unconfirmed"
+    )
+    assert not is_safe_retryable_provider_error(srv_unconfirmed)
+}
