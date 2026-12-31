@@ -312,6 +312,218 @@ priv fn cmp_tool_note(msg_json: str) -> str {
     return " tool_result"
 }
 
+priv fn cmp_is_summary_text(t: str) -> bool {
+    let s = t.trim()
+    if s == "" {
+        return false
+    }
+    if s.starts_with("[compacted_history]") {
+        return true
+    }
+    if s.starts_with("[supervisor handover]") {
+        return true
+    }
+    if s.contains("[compacted_history]") {
+        return true
+    }
+    if s.contains("[supervisor handover]") {
+        return true
+    }
+    return false
+}
+
+priv fn cmp_prior_summary_text(msg_json: str) -> str {
+    let raw = msg_json.trim()
+    let mut content = ""
+    if json_valid(raw) {
+        match json_get_str(raw, "content") {
+            Ok(c) => content = c
+            Err(_) {}
+        }
+    }
+    if content == "" {
+        if cmp_is_summary_text(raw) {
+            return raw
+        }
+        return ""
+    }
+    if cmp_is_summary_text(content) {
+        return content
+    }
+    return ""
+}
+
+priv fn cmp_summary_signature(t: str) -> str {
+    let s = t.trim()
+    if s.len() > 120 {
+        return cmp_slice(s, 0, 120)
+    }
+    return s
+}
+
+priv fn cmp_merge_summary_text(prior: str, fresh: str) -> str {
+    let a = prior.trim()
+    let b = fresh.trim()
+    if a == "" {
+        return b
+    }
+    if b == "" {
+        return a
+    }
+    let sb = cmp_summary_signature(b)
+    if cmp_summary_signature(a) == sb {
+        return a
+    }
+    if sb != "" and a.contains(sb) {
+        return a
+    }
+    return a + "\n" + b
+}
+
+priv fn cmp_roleish(msg_json: str) -> str {
+    let r = cmp_role_of(msg_json)
+    if r == "system" or r == "assistant" or r == "tool" {
+        return r
+    }
+    return "user"
+}
+
+priv fn cmp_message_text_of(msg_json: str) -> str {
+    let raw = msg_json.trim()
+    if not json_valid(raw) {
+        return ""
+    }
+    let fields = match cmp_object_fields(raw) {
+        Ok(f) => f
+        Err(_) => return ""
+    }
+    let content_raw = cmp_object_get(fields.1, fields.0, "content")
+    if content_raw == "" {
+        return ""
+    }
+    if not content_raw.starts_with("[") {
+        return cmp_str_field_raw(fields.1, fields.0, "content")
+    }
+    let items = match json_array_items(content_raw) {
+        Ok(it) => it
+        Err(_) => return ""
+    }
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < items.len() {
+        let it = items[i]
+        let kind = match json_get_str(it, "type") {
+            Ok(s) => s
+            Err(_) => ""
+        }
+        if kind == "text" or kind == "input_text" or kind == "output_text" {
+            let t = match json_get_str(it, "text") {
+                Ok(s) => s
+                Err(_) => ""
+            }
+            if t != "" {
+                if out != "" {
+                    out = out + "\n"
+                }
+                out = out + t
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+priv fn cmp_text_block_json(text: str) -> str {
+    let sb = StrBuf.new(text.len() + 32)
+    sb.push("{\"type\":\"text\",\"text\":")
+    sb.push(json_escape(text))
+    sb.push("}")
+    return sb.to_str()
+}
+
+priv fn cmp_append_text_to_message(msg_json: str, extra: str) -> str {
+    let raw = msg_json.trim()
+    if extra == "" {
+        return msg_json
+    }
+    if not json_valid(raw) {
+        return msg_json
+    }
+    let fields = match cmp_object_fields(raw) {
+        Ok(f) => f
+        Err(_) => return msg_json
+    }
+    let keys = fields.0
+    let vals = fields.1
+    let content_raw = cmp_object_get(vals, keys, "content")
+    if content_raw == "" {
+        let (nk, nv) = cmp_object_set(keys, vals, "content", json_escape(extra))
+        return cmp_render_fields(nk, nv)
+    }
+    if content_raw.starts_with("[") {
+        let trimmed = content_raw.trim()
+        let inner = cmp_slice(trimmed, 1, trimmed.len() - 1).trim()
+        let block = cmp_text_block_json(extra)
+        let new_raw = if inner == "" {
+            "[" + block + "]"
+        } else {
+            "[" + block + "," + inner + "]"
+        }
+        let (nk, nv) = cmp_object_set(keys, vals, "content", new_raw)
+        return cmp_render_fields(nk, nv)
+    }
+    let cur = cmp_str_field_raw(vals, keys, "content")
+    let merged = if cur == "" { extra } else { cur + "\n\n" + extra }
+    let (nk, nv) = cmp_object_set(keys, vals, "content", json_escape(merged))
+    return cmp_render_fields(nk, nv)
+}
+priv fn cmp_collect_prior_summaries(messages_json: [str], split_idx: i64) -> str {
+    let mut prior = ""
+    let mut i: i64 = 1
+    while i < split_idx {
+        let found = cmp_prior_summary_text(messages_json[i])
+        if found != "" {
+            prior = cmp_merge_summary_text(prior, found)
+        }
+        i += 1
+    }
+    return prior
+}
+
+priv fn cmp_pick_summary_role(first_msg: str, tail_msg: str, tail_is_after_floor: bool) -> str {
+    let first_role = cmp_roleish(first_msg)
+    let first_floats = first_role == "system" or first_role == "tool"
+    if first_floats {
+        return "user"
+    }
+    if not tail_is_after_floor {
+        return "user"
+    }
+    let tail_role = cmp_roleish(tail_msg)
+    if tail_role == "user" {
+        return "assistant"
+    }
+    return "user"
+}
+
+priv fn cmp_assemble_compacted(floor_msg: str, summary_msg: str, tail: [str], floor_floats: bool) -> [str] {
+    let mut out: [str] = []
+    let first_role = cmp_roleish(floor_msg)
+    out.push(floor_msg)
+    let tail_is_user = tail.len() > 0 and cmp_roleish(tail[0]) == "user"
+    let sum_role = cmp_roleish(summary_msg)
+    if sum_role == "user" and (first_role == "user" or tail_is_user) {
+        let role_msg = f"{{\"role\":\"assistant\",\"content\":{json_escape(cmp_message_text_of(summary_msg))}}}"
+        out.push(role_msg)
+    } else {
+        out.push(summary_msg)
+    }
+    for m in tail {
+        out.push(m)
+    }
+    return out
+}
+
 priv fn cmp_build_summary(messages_json: [str], split_idx: i64, max_chars: i64) -> str {
     let n = messages_json.len()
     let dropped = split_idx - 1
@@ -691,6 +903,59 @@ priv fn cmp_truncate_tool_result_msg(msg_json: str, max_content_chars: i64) -> (
     return (msg_json, false)
 }
 
+priv fn cmp_clip_continuation_field(keys: [str], vals: [str], cap: i64) -> ([str], [str], bool) {
+    let cont_raw = cmp_object_get(vals, keys, "continuation")
+    if cont_raw == "" or cont_raw.len() <= cap {
+        return (keys, vals, false)
+    }
+    let items = match json_array_items(cont_raw) {
+        Ok(it) => it
+        Err(_) => return (keys, vals, false)
+    }
+    let sb = StrBuf.new(256)
+    sb.push("[")
+    let mut i: i64 = 0
+    while i < items.len() {
+        if i > 0 {
+            sb.push(",")
+        }
+        let it = items[i]
+        if it.len() > cap {
+            sb.push(json_escape(cmp_clip(it, cap) + " [truncated_reasoning_item]"))
+        } else {
+            sb.push(it)
+        }
+        i += 1
+    }
+    sb.push("]")
+    let (nk, nv) = cmp_object_set(keys, vals, "continuation", sb.to_str())
+    return (nk, nv, true)
+}
+
+priv fn cmp_truncate_keep_continuation(obj_json: str, new_content_raw: str, drop_oversized_cont: bool) -> str {
+    let raw = obj_json.trim()
+    if not json_valid(raw) {
+        return obj_json
+    }
+    let fields = match cmp_object_fields(raw) {
+        Ok(f) => f
+        Err(_) => return obj_json
+    }
+    let mut keys = fields.0
+    let mut vals = fields.1
+    let (nk, nv) = cmp_object_set(keys, vals, "content", new_content_raw)
+    keys = nk
+    vals = nv
+    if drop_oversized_cont {
+        let cap = cmp_object_get(vals, keys, "continuation").len()
+        let lim = if cap > 2048 { 2048 } else { cap }
+        let (ck, cv, _did) = cmp_clip_continuation_field(keys, vals, lim)
+        keys = ck
+        vals = cv
+    }
+    return cmp_render_fields(keys, vals)
+}
+
 priv fn cmp_truncate_generic_msg(msg_json: str, max_content_chars: i64) -> (str, bool) {
     let raw = msg_json.trim()
     let cap = if max_content_chars < 32 { 32 } else { max_content_chars }
@@ -716,9 +981,17 @@ priv fn cmp_truncate_generic_msg(msg_json: str, max_content_chars: i64) -> (str,
         if not did {
             return (msg_json, false)
         }
-        return (cmp_truncate_raw_content_in_object(raw, new_arr), true)
+        return (cmp_truncate_keep_continuation(raw, new_arr, true), true)
     }
     let content = cmp_str_field_raw(vals, keys, "content")
+    let cont_raw = cmp_object_get(vals, keys, "continuation")
+    if content == "" and cont_raw != "" and cont_raw.len() > cap {
+        let (ck, cv, cdid) = cmp_clip_continuation_field(keys, vals, cap)
+        if not cdid {
+            return (msg_json, false)
+        }
+        return (cmp_render_fields(ck, cv), true)
+    }
     if content == "" or content.len() <= cap {
         return (msg_json, false)
     }
@@ -770,50 +1043,305 @@ priv fn cmp_enforce_upper_bound(msgs: [str], cfg: CompactConfig) -> ([str], bool
             i += 1
         }
     }
+    if cur.len() > 0 {
+        let zcaps: [i64] = [2048, 512, 128, 48, 32]
+        for zcap in zcaps {
+            if estimate_messages_tokens(cur) <= cfg.context_limit_tokens {
+                break
+            }
+            let (nm, did) = cmp_truncate_tool_result_msg(cur[0], zcap)
+            if did {
+                cur[0] = nm
+                changed = true
+            }
+        }
+        if estimate_messages_tokens(cur) > cfg.context_limit_tokens {
+            let tiny = cfg.context_limit_tokens * 2
+            let final_cap = if tiny < 32 { 32 } else { tiny }
+            let (zm, zdid) = cmp_truncate_generic_msg(cur[0], final_cap)
+            if zdid {
+                cur[0] = zm
+                changed = true
+            }
+        }
+    }
     return (cur, changed)
+}
+
+priv fn cmp_list_has(items: [str], x: str) -> bool {
+    for it in items {
+        if it == x {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn cmp_remove_at(items: [str], idx: i64) -> [str] {
+    let mut out: [str] = []
+    let mut i: i64 = 0
+    while i < items.len() {
+        if i != idx {
+            out.push(items[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+priv fn cmp_fresh_call_id(used: [str], start_at: i64) -> (str, i64) {
+    let mut n = start_at
+    let mut guard: i64 = 0
+    while guard < 1000000 {
+        let cand = f"call_cmp_{n}"
+        if not cmp_list_has(used, cand) {
+            return (cand, n + 1)
+        }
+        n += 1
+        guard += 1
+    }
+    return (f"call_cmp_fallback_{start_at}", start_at + 1)
+}
+
+priv fn cmp_call_ids_of(msg_json: str) -> [str] {
+    let mut ids: [str] = []
+    let raw = msg_json.trim()
+    if not json_valid(raw) {
+        return ids
+    }
+    let fields = match cmp_object_fields(raw) {
+        Ok(f) => f
+        Err(_) => return ids
+    }
+    let tcs_raw = cmp_object_get(fields.1, fields.0, "tool_calls")
+    if tcs_raw == "" {
+        return ids
+    }
+    let items = match json_array_items(tcs_raw) {
+        Ok(it) => it
+        Err(_) => return ids
+    }
+    for it in items {
+        let id = match json_get_str(it, "id") {
+            Ok(s) => s
+            Err(_) => ""
+        }
+        ids.push(id)
+    }
+    return ids
+}
+
+priv fn cmp_str_field_of(msg_json: str, key: str) -> str {
+    let raw = msg_json.trim()
+    if not json_valid(raw) {
+        return ""
+    }
+    let fields = match cmp_object_fields(raw) {
+        Ok(f) => f
+        Err(_) => return ""
+    }
+    return cmp_str_field_raw(fields.1, fields.0, key)
+}
+
+priv fn cmp_apply_call_ids(msg_json: str, plan: [str]) -> (str, bool) {
+    let raw = msg_json.trim()
+    if not json_valid(raw) {
+        return (msg_json, false)
+    }
+    let fields = match cmp_object_fields(raw) {
+        Ok(f) => f
+        Err(_) => return (msg_json, false)
+    }
+    let keys = fields.0
+    let vals = fields.1
+    let tcs_raw = cmp_object_get(vals, keys, "tool_calls")
+    if tcs_raw == "" {
+        return (msg_json, false)
+    }
+    let items = match json_array_items(tcs_raw) {
+        Ok(it) => it
+        Err(_) => return (msg_json, false)
+    }
+    let sb = StrBuf.new(tcs_raw.len() + 64)
+    sb.push("[")
+    let mut changed = false
+    let mut i: i64 = 0
+    while i < items.len() {
+        if i > 0 {
+            sb.push(",")
+        }
+        let it = items[i]
+        let want = if i < plan.len() { plan[i] } else { "" }
+        if want == "" {
+            sb.push(it)
+        } else {
+            match cmp_object_fields(it.trim()) {
+                Ok(f) {
+                    let (nk, nv) = cmp_object_set(f.0, f.1, "id", json_escape(want))
+                    sb.push(cmp_render_fields(nk, nv))
+                    changed = true
+                }
+                Err(_) {
+                    sb.push(it)
+                }
+            }
+        }
+        i += 1
+    }
+    sb.push("]")
+    if not changed {
+        return (msg_json, false)
+    }
+    let (ok, ov) = cmp_object_set(keys, vals, "tool_calls", sb.to_str())
+    return (cmp_render_fields(ok, ov), true)
+}
+
+priv fn cmp_set_tool_call_id(msg_json: str, new_id: str) -> str {
+    let raw = msg_json.trim()
+    if not json_valid(raw) {
+        return msg_json
+    }
+    let fields = match cmp_object_fields(raw) {
+        Ok(f) => f
+        Err(_) => return msg_json
+    }
+    let (nk, nv) = cmp_object_set(fields.0, fields.1, "tool_call_id", json_escape(new_id))
+    return cmp_render_fields(nk, nv)
+}
+
+fn compact_sanitize_tool_ids(messages_json: [str]) -> ([str], i64) {
+    let mut out: [str] = []
+    let mut used: [str] = []
+    let mut next_n: i64 = 0
+    let mut repairs: i64 = 0
+    let mut rename_from: [str] = []
+    let mut rename_to: [str] = []
+    for m in messages_json {
+        let role = cmp_roleish(m)
+        if role == "assistant" {
+            let ids = cmp_call_ids_of(m)
+            if ids.len() == 0 {
+                out.push(m)
+                continue
+            }
+            let mut plan: [str] = []
+            let mut i: i64 = 0
+            while i < ids.len() {
+                let cur = ids[i]
+                let bad = cur == "" or cmp_list_has(used, cur)
+                if bad {
+                    let (fid, nn) = cmp_fresh_call_id(used, next_n)
+                    next_n = nn
+                    plan.push(fid)
+                    used.push(fid)
+                    rename_from.push(cur)
+                    rename_to.push(fid)
+                    repairs += 1
+                } else {
+                    plan.push("")
+                    used.push(cur)
+                }
+                i += 1
+            }
+            let (nm, _changed) = cmp_apply_call_ids(m, plan)
+            out.push(nm)
+            continue
+        }
+        if role == "tool" {
+            let cid = cmp_str_field_of(m, "tool_call_id")
+            let mut hit: i64 = -1
+            let mut i: i64 = 0
+            while i < rename_from.len() {
+                if rename_from[i] == cid {
+                    hit = i
+                    break
+                }
+                i += 1
+            }
+            if hit >= 0 {
+                let new_id = rename_to[hit]
+                rename_from = cmp_remove_at(rename_from, hit)
+                rename_to = cmp_remove_at(rename_to, hit)
+                out.push(cmp_set_tool_call_id(m, new_id))
+                repairs += 1
+            } else {
+                out.push(m)
+            }
+            continue
+        }
+        out.push(m)
+    }
+    return (out, repairs)
 }
 
 fn compact_messages(messages_json: [str], cfg: CompactConfig) -> CompactResult {
     let tok_before = estimate_messages_tokens(messages_json)
     let orig_len = messages_json.len()
-    if not needs_compaction(messages_json, cfg) {
+    let (sanitized, repairs) = compact_sanitize_tool_ids(messages_json)
+    let wire = sanitized
+    if not needs_compaction(wire, cfg) {
+        let mut bounded_msgs = wire
+        let mut did_bound = repairs > 0
+        if estimate_messages_tokens(wire) > cfg.context_limit_tokens {
+            let (bnd, did_trunc) = cmp_enforce_upper_bound(wire, cfg)
+            if did_trunc {
+                bounded_msgs = bnd
+                did_bound = true
+            }
+        }
         return CompactResult(
-            compacted: false,
-            messages_json: messages_json,
+            compacted: did_bound,
+            messages_json: bounded_msgs,
             original_count: orig_len,
-            compacted_count: orig_len,
+            compacted_count: bounded_msgs.len(),
             dropped_count: 0,
             tokens_before: tok_before,
-            tokens_after: tok_before,
+            tokens_after: estimate_messages_tokens(bounded_msgs),
             summary_text: "",
-            exceeds_limit: tok_before > cfg.context_limit_tokens
+            exceeds_limit: estimate_messages_tokens(bounded_msgs) > cfg.context_limit_tokens
         )
     }
+    let mut out: [str] = []
+    let mut summary_text = ""
+    let mut did_compact = repairs > 0
     let keep = if cfg.keep_recent_messages < 1 { 1 } else { cfg.keep_recent_messages }
     let mut split_idx = orig_len - keep
     if split_idx < 1 {
         split_idx = 1
     }
-    while split_idx > 1 and cmp_needs_backstep(messages_json[split_idx]) {
+    while split_idx > 1 and cmp_needs_backstep(wire[split_idx]) {
         split_idx -= 1
     }
     let dropped = split_idx - 1
-    let mut out: [str] = []
-    let mut summary_text = ""
-    let mut did_compact = false
     if dropped > 0 {
-        summary_text = cmp_build_summary(messages_json, split_idx, cfg.max_summary_chars)
-        let summary_msg = f"{{\"role\":\"user\",\"content\":{json_escape(summary_text)}}}"
-        out.push(messages_json[0])
-        out.push(summary_msg)
+        let prior = cmp_collect_prior_summaries(wire, split_idx)
+        let fresh = cmp_build_summary(wire, split_idx, cfg.max_summary_chars)
+        summary_text = cmp_merge_summary_text(prior, fresh)
+        if summary_text.len() > cfg.max_summary_chars {
+            let floor_keep = if prior != "" { prior.len() + 160 } else { 0 }
+            let room = if cfg.max_summary_chars - floor_keep < 256 { 256 } else { cfg.max_summary_chars - floor_keep }
+            let tail = cmp_clip(fresh, room)
+            summary_text = cmp_merge_summary_text(prior, tail)
+            if summary_text.len() > cfg.max_summary_chars {
+                summary_text = cmp_clip(summary_text, cfg.max_summary_chars)
+            }
+        }
+        let tail_idx = if split_idx < orig_len { split_idx } else { orig_len - 1 }
+        let srole = cmp_pick_summary_role(wire[0], wire[tail_idx], split_idx > 1)
+        let summary_msg = f"{{\"role\":{json_escape(srole)},\"content\":{json_escape(summary_text)}}}"
+        let mut tail_msgs: [str] = []
         let mut j = split_idx
         while j < orig_len {
-            out.push(messages_json[j])
+            tail_msgs.push(wire[j])
             j += 1
         }
+        let f0 = cmp_roleish(wire[0])
+        let floor_floats = f0 == "system" or f0 == "tool"
+        out = cmp_assemble_compacted(wire[0], summary_msg, tail_msgs, floor_floats)
         did_compact = true
     } else {
-        for m in messages_json {
+        summary_text = cmp_collect_prior_summaries(wire, orig_len)
+        for m in wire {
             out.push(m)
         }
     }
