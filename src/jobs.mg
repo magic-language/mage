@@ -381,6 +381,78 @@ fn job_list(mut reg: JobRegistry) -> [BgJob] needs { fs, exec, clock } {
     return reg.jobs
 }
 
+fn job_soft_timeout_clamp(soft_timeout_ms: i64) -> i64 {
+    if soft_timeout_ms <= 0 {
+        return 60000
+    }
+    return clamp(soft_timeout_ms, 25, 600000)
+}
+
+fn job_hard_timeout_clamp(hard_timeout_ms: i64) -> i64 {
+    if hard_timeout_ms <= 0 {
+        return 300000
+    }
+    return clamp(hard_timeout_ms, 5000, 600000)
+}
+
+fn run_command_soft(mut reg: JobRegistry, workdir: str, cmd: str, soft_timeout_ms: i64, hard_timeout_ms: i64) -> Result<(bool, str, i64, str), str> needs { exec, fs, clock } {
+    let hard = job_hard_timeout_clamp(hard_timeout_ms)
+    let soft = job_soft_timeout_clamp(soft_timeout_ms)
+    let started = job_start(mut reg, cmd, workdir, hard)?
+    let job_id = started.id
+    let mut done = false
+    let mut exit_code: i64 = -1
+    let mut polls: i64 = 0
+    let max_polls: i64 = 200000
+    while not done and polls < max_polls {
+        match job_status(mut reg, job_id) {
+            Ok(s) {
+                if not job_is_running(s.status) {
+                    done = true
+                    exit_code = s.exit_code
+                }
+            }
+            Err(e) => return Err(e)
+        }
+        if done {
+            break
+        }
+        let spent = now_ms() - started.started_at_ms
+        if spent >= soft {
+            break
+        }
+        sleep_ms(50)
+        polls = polls + 1
+    }
+    if done {
+        let tail = match job_logs(reg, job_id, 30, 4096) {
+            Ok(t) => t
+            Err(_) => ""
+        }
+        return Ok((false, tail, exit_code, job_id))
+    }
+    let still_elapsed = max(now_ms() - started.started_at_ms, 0)
+    let tail = match job_logs(reg, job_id, 30, 4096) {
+        Ok(t) => t
+        Err(_) => ""
+    }
+    let sb = StrBuf.new(tail.len() + 512)
+    sb.push("status=still_running job_id=")
+    sb.push(job_id)
+    sb.push(" elapsed_ms=")
+    sb.push_i64(still_elapsed)
+    sb.push(" soft_timeout_ms=")
+    sb.push_i64(soft)
+    sb.push(" hard_timeout_ms=")
+    sb.push_i64(hard)
+    sb.push("\n")
+    sb.push("tail (last 30 lines):\n")
+    sb.push(tail)
+    sb.push("\n")
+    sb.push("Process is still running. Call job_status/job_logs to check progress or job_kill to terminate if stuck.")
+    return Ok((true, sb.to_str(), -1, job_id))
+}
+
 fn job_cleanup_all(mut reg: JobRegistry) -> i64 needs { exec, clock } {
     let mut killed: i64 = 0
     let mut i: i64 = 0

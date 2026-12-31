@@ -233,6 +233,7 @@ struct TraceWriter {
     flush_threshold: i64
     write_errors: i64
     flush_count: i64
+    last_flush_ms: i64
 }
 
 struct TraceHandle {
@@ -269,15 +270,26 @@ priv fn trace_append_batch(path: str, batch: str) -> bool needs { fs } {
     }
 }
 
-priv fn trace_write_line(handle: TraceHandle, line: str) needs { fs } {
+priv fn trace_flush_limit(threshold: i64) -> i64 {
+    if threshold < 1 or threshold > 16 {
+        return 16
+    }
+    return threshold
+}
+
+priv fn trace_write_line(handle: TraceHandle, line: str) needs { fs, clock } {
     lock handle.write_mu as mut w {
         if w.path != "" {
             w.pending_lines.push(line)
-            let limit = if w.flush_threshold < 1 { 1 } else { w.flush_threshold }
-            if w.pending_lines.len() >= limit {
+            let now = now_ms()
+            let pending = w.pending_lines.len()
+            let limit = trace_flush_limit(w.flush_threshold)
+            let age = now - w.last_flush_ms
+            if pending >= limit or (pending > 0 and age >= 1000) {
                 let batch = str_join(w.pending_lines, "")
                 w.pending_lines = []
                 w.flush_count = w.flush_count + 1
+                w.last_flush_ms = now
                 if not trace_append_batch(w.path, batch) {
                     w.write_errors = w.write_errors + 1
                 }
@@ -286,9 +298,11 @@ priv fn trace_write_line(handle: TraceHandle, line: str) needs { fs } {
     }
 }
 
-fn trace_flush(handle: TraceHandle) -> i64 needs { fs } {
+fn trace_flush(handle: TraceHandle) -> i64 needs { fs, clock } {
     let mut wrote: i64 = 0
+    let now = now_ms()
     lock handle.write_mu as mut w {
+        w.last_flush_ms = now
         if w.path != "" and w.pending_lines.len() > 0 {
             let batch = str_join(w.pending_lines, "")
             wrote = w.pending_lines.len()
@@ -326,7 +340,15 @@ fn trace_pending_count(handle: TraceHandle) -> i64 {
     return n
 }
 
-fn trace_new_with_run_id(path: str, run_id: str, start_ms: i64) -> Result<TraceHandle, str> needs { fs } {
+fn trace_last_flush_ms(handle: TraceHandle) -> i64 {
+    let mut t: i64 = 0
+    lock handle.write_mu as w {
+        t = w.last_flush_ms
+    }
+    return t
+}
+
+fn trace_new_with_run_id(path: str, run_id: str, start_ms: i64) -> Result<TraceHandle, str> needs { fs, clock } {
     if path != "" {
         let parent = trace_parent_dir(path)
         if parent != "" {
@@ -358,14 +380,15 @@ fn trace_new_with_run_id(path: str, run_id: str, start_ms: i64) -> Result<TraceH
     let wmu = Mutex.new(TraceWriter(
         path: path,
         pending_lines: [],
-        flush_threshold: 32,
+        flush_threshold: 16,
         write_errors: 0,
-        flush_count: 0
+        flush_count: 0,
+        last_flush_ms: now_ms()
     ))
     return Ok(TraceHandle(state: st, write_mu: wmu))
 }
 
-fn trace_new(path: str, start_ms: i64) -> Result<TraceHandle, str> needs { fs } {
+fn trace_new(path: str, start_ms: i64) -> Result<TraceHandle, str> needs { fs, clock } {
     return trace_new_with_run_id(path, f"run_{start_ms}", start_ms)
 }
 
@@ -1006,4 +1029,157 @@ fn trace_emit_summary(handle: TraceHandle, workers: i64) -> RunSummaryEvent need
     trace_write_line(handle, line)
     let _ = trace_flush(handle)
     return summary
+}
+
+struct TraceProviderStat {
+    turns: i64
+    sum_tps: i64
+    sum_ms: i64
+    max_ms: i64
+}
+
+priv fn trace_analyze_i64(line: str, key: str, dflt: i64) -> i64 {
+    return match json_get_i64(line, key) {
+        Ok(v) => v
+        Err(_) => dflt
+    }
+}
+
+priv fn trace_analyze_str(line: str, key: str, dflt: str) -> str {
+    return match json_get_str(line, key) {
+        Ok(v) => v
+        Err(_) => dflt
+    }
+}
+
+priv fn trace_analyze_bool(line: str, key: str, dflt: bool) -> bool {
+    return match json_get_bool(line, key) {
+        Ok(v) => v
+        Err(_) => dflt
+    }
+}
+
+priv fn trace_analyze_pct(part: i64, total: i64) -> i64 {
+    if total <= 0 or part <= 0 {
+        return 0
+    }
+    return (part * 100) / total
+}
+
+fn analyze_trace_file(path: str) -> Result<str, str> needs { fs } {
+    let content = fs_read_text(path)?
+    return Ok(analyze_trace_jsonl(content))
+}
+
+fn analyze_trace_jsonl(content: str) -> str {
+    let mut turns: i64 = 0
+    let mut streamed_n: i64 = 0
+    let mut err_n: i64 = 0
+    let mut llm_ms: i64 = 0
+    let mut tool_ms: i64 = 0
+    let mut prompt_tok: i64 = 0
+    let mut cached_tok: i64 = 0
+    let mut output_tok: i64 = 0
+    let mut cost_micro: i64 = 0
+    let mut slow_cnt: i64 = 0
+    let mut slow_ms: i64 = 0
+    let mut big_out: i64 = 0
+    let mut prov: Map<str, TraceProviderStat> = {}
+    let mut rejects: Map<str, i64> = {}
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line.len() == 0 {
+            continue
+        }
+        let kind = trace_analyze_str(line, "event", "")
+        if kind == "llm_turn" {
+            let provider = trace_analyze_str(line, "provider", "").trim()
+            let pkey = if provider != "" { provider } else { "unknown" }
+            let total_ms = max(trace_analyze_i64(line, "total_ms", 0), 0)
+            let tps = max(trace_analyze_i64(line, "decode_tps", 0), 0)
+            let ptok = max(trace_analyze_i64(line, "prompt_tokens", 0), 0)
+            let ctok = max(trace_analyze_i64(line, "cached_tokens", 0), 0)
+            let otok = max(trace_analyze_i64(line, "output_tokens", 0), 0)
+            let outcome = trace_analyze_str(line, "outcome", "ok").trim()
+            let err = trace_analyze_str(line, "error", "")
+            let cost = trace_analyze_i64(line, "cost_micro_usd", 0)
+            let settled = trace_analyze_i64(line, "settled_micro_usd", 0)
+            turns = turns + 1
+            if trace_analyze_bool(line, "streamed", false) {
+                streamed_n = streamed_n + 1
+            }
+            if outcome == "error" or outcome == "failed" or err.len() > 0 {
+                err_n = err_n + 1
+            }
+            llm_ms = llm_ms + total_ms
+            prompt_tok = prompt_tok + ptok
+            cached_tok = cached_tok + ctok
+            output_tok = output_tok + otok
+            cost_micro = cost_micro + max(if cost > 0 { cost } else { settled }, 0)
+            if total_ms >= 30000 {
+                slow_cnt = slow_cnt + 1
+                slow_ms = slow_ms + total_ms
+            }
+            if otok >= 10000 {
+                big_out = big_out + 1
+            }
+            let mut st = match prov.get(pkey) {
+                Some(v) => v
+                None => TraceProviderStat(turns: 0, sum_tps: 0, sum_ms: 0, max_ms: 0)
+            }
+            st.turns = st.turns + 1
+            st.sum_tps = st.sum_tps + tps
+            st.sum_ms = st.sum_ms + total_ms
+            if total_ms > st.max_ms {
+                st.max_ms = total_ms
+            }
+            prov.set(pkey, st)
+        } else if kind == "tool_call" {
+            let dur = max(trace_analyze_i64(line, "duration_ms", 0), 0)
+            tool_ms = tool_ms + dur
+            let reason = trace_analyze_str(line, "rejection_reason", "").trim()
+            if reason.len() > 0 {
+                let cur = match rejects.get(reason) {
+                    Some(v) => v
+                    None => 0
+                }
+                rejects.set(reason, cur + 1)
+            }
+        }
+    }
+    let total_time = llm_ms + tool_ms
+    let hit_pct = trace_analyze_pct(cached_tok, prompt_tok)
+    let usd = f64(cost_micro) / 1000000.0
+    let mut out: [str] = []
+    out.push(f"LLM turns: {turns} (streamed: {streamed_n} / {trace_analyze_pct(streamed_n, turns)}%, errors: {err_n})")
+    out.push(f"Time split: LLM {llm_ms} ms ({trace_analyze_pct(llm_ms, total_time)}%) | Tools {tool_ms} ms ({trace_analyze_pct(tool_ms, total_time)}%)")
+    out.push(f"Tokens: prompt={prompt_tok} cached={cached_tok} ({hit_pct}% hit) output={output_tok} | cost=${fmt_f64(usd, 4)}")
+    out.push(f"Slow turns (>=30s): {slow_cnt} ({slow_ms} ms, {trace_analyze_pct(slow_ms, llm_ms)}% of LLM time) | >=10k out: {big_out}")
+    out.push("Providers:")
+    if prov.len() == 0 {
+        out.push("  (none)")
+    } else {
+        for pkey in prov.keys() {
+            let st = match prov.get(pkey) {
+                Some(v) => v
+                None => TraceProviderStat(turns: 0, sum_tps: 0, sum_ms: 0, max_ms: 0)
+            }
+            let avg_tps = if st.turns > 0 { st.sum_tps / st.turns } else { 0 }
+            let avg_ms = if st.turns > 0 { st.sum_ms / st.turns } else { 0 }
+            out.push(f"  {pkey}: turns={st.turns} avg_tps={avg_tps} avg_ms={avg_ms} max_ms={st.max_ms}")
+        }
+    }
+    out.push("Rejections:")
+    if rejects.len() == 0 {
+        out.push("  (none)")
+    } else {
+        for reason in rejects.keys() {
+            let cnt = match rejects.get(reason) {
+                Some(v) => v
+                None => 0
+            }
+            out.push(f"  {reason}: {cnt}")
+        }
+    }
+    return str_join(out, "\n")
 }
