@@ -388,7 +388,7 @@ test "Anthropic SSE streaming parser reassembles blocks and rejects truncated/er
     assert anthropic_stream_acc_feed(mut trunc_acc, "error", r#"{"type":"error","error":{"message":"boom"}}"#).is_err()
 }
 
-test "Coordinator permit pool, budget exhaustion, refund, forfeit, poison flag, and recipe parsing" with fake_clock(1000) {
+test "Coordinator permit pool, budget exhaustion, refund, forfeit, poison flag, and recipe parsing" with fake_clock(1000), async {
     let coord = coordinator_new(50000, 10, 4, 2, 2)?
     let (l1, _) = coord_acquire_provider_turn(coord, 5000)?
     let res2 = coord_acquire_provider_turn(coord, 5000)
@@ -876,7 +876,7 @@ test "inline magic check forwards fn, code, message, compiler hint, and source l
     assert diag2.contains("fn broken( {")
 }
 
-test "loop_guard normalizes artifact/spill_path and transport retry forfeit does not steal logical turns" with fake_clock(1000) {
+test "loop_guard normalizes artifact/spill_path and transport retry forfeit does not steal logical turns" with fake_clock(1000), async {
     let err1 = "exit_code=1 total_chars=50 truncated=false artifact=step_1_c0.log spill_path=/tmp/w/.mage/spill/step_1_c0.log\ncompile failed"
     let err2 = "exit_code=1 total_chars=50 truncated=false artifact=step_2_c3.log spill_path=/tmp/w/.mage/spill/step_2_c3.log\ncompile failed"
     assert normalize_error_sig(err1) == normalize_error_sig(err2)
@@ -1572,7 +1572,7 @@ test "worker loop appends 3-turns-left wrap-up nudge only at max_turns - 3 witho
     assert rep.contains("turn5=true")
 }
 
-test "coordinator allows zero hold for subscription and local_free while enforcing positive hold for metered" with fake_clock(1000) {
+test "coordinator allows zero hold for subscription and local_free while enforcing positive hold for metered" with fake_clock(1000), async {
     let coord = coordinator_new(0, 4, 1, 1, 1)?
     let mut metered_rejected = false
     match coord_acquire_provider_turn_for_mode(coord, BillingMode.ApiMetered, 0, 1000) {

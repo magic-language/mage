@@ -498,7 +498,7 @@ priv fn dispatch_mutating_tool(
     mut job_reg: JobRegistry,
     block_run: bool,
     block_run_msg: str
-) -> ToolExecOutcome needs { fs, exec, env, clock } {
+) -> ToolExecOutcome needs { fs, exec, env, clock, async } {
     let t0 = now_ms()
     if tc.name == "edit" or tc.name == "edit_file" {
         let path = parse_json_str_or(tc.input_json, "path", "")
@@ -1818,7 +1818,7 @@ fn run_peer_review_check_route(
     coord: Mutex<Coordinator>,
     wd: Mutex<WatchdogState>,
     trace_handle: TraceHandle
-) -> PeerReviewOutcome needs { fs, net, exec, env, clock } {
+) -> PeerReviewOutcome needs { fs, net, exec, env, clock, async } {
     let diff_args = if base_sha.trim() != "" { ["diff", base_sha] } else { ["diff"] }
     let (df_rc, df_tracked, df_err) = match git_exec(wt_path, diff_args, 15000) {
         Ok(t) => t
@@ -3590,7 +3590,7 @@ fn salvage_best_checkpoint_in_worktree(
     )
 }
 
-priv fn run_oracle_cmd(repo_dir: str, oracle_cmd: str, coord: Mutex<Coordinator>) -> Result<(OracleReport, i64), str> needs { exec, clock } {
+priv fn run_oracle_cmd(repo_dir: str, oracle_cmd: str, coord: Mutex<Coordinator>) -> Result<(OracleReport, i64), str> needs { exec, clock, async } {
     let _ = coord_acquire_build(coord)
     let t0 = now_ms()
     let env_map: Map<str, str> = {}
@@ -7030,7 +7030,7 @@ priv fn run_planner_phase_route(
     api_key_override: str,
     coord: Mutex<Coordinator>,
     wd: Mutex<WatchdogState>
-) -> Result<(str, i64, bool), str> needs { net, exec, fs, clock, env } {
+) -> Result<(str, i64, bool), str> needs { net, exec, fs, clock, env, async } {
     let proto = normalize_protocol(planner_route.protocol, planner_route.base_url)
     let bmode = parse_billing_mode(planner_route.billing_mode)
     let eff_max = clamp(if planner_route.max_tokens <= 0 { 2048 } else { min(planner_route.max_tokens, 4096) }, 1, 1000000)
@@ -7457,7 +7457,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
 }
 
 fn usage() needs { io } {
-    print("mage v0.3.7 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.3.8 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

@@ -90,6 +90,52 @@ fn release_refinery(mut p: PermitPool) {
     p.refinery_busy = false
 }
 
+struct FifoWaitQueue {
+    items: [chan<bool>]
+    head: i64
+}
+
+priv fn fifo_new() -> FifoWaitQueue {
+    return FifoWaitQueue(items: [], head: 0)
+}
+
+priv fn fifo_push(mut q: FifoWaitQueue, ch: chan<bool>) {
+    q.items.push(ch)
+}
+
+priv fn fifo_pop(mut q: FifoWaitQueue) -> Option<chan<bool>> {
+    if q.head >= q.items.len() {
+        if q.items.len() > 0 {
+            q.items = []
+            q.head = 0
+        }
+        return None
+    }
+    let ch = q.items[q.head]
+    q.head = q.head + 1
+    if q.head >= q.items.len() {
+        q.items = []
+        q.head = 0
+    } else if q.head >= 64 and q.head * 2 >= q.items.len() {
+        let mut rest: [chan<bool>] = []
+        let mut i = q.head
+        while i < q.items.len() {
+            rest.push(q.items[i])
+            i += 1
+        }
+        q.items = rest
+        q.head = 0
+    }
+    return Some(ch)
+}
+
+priv fn fifo_wake(wake: Option<chan<bool>>) needs { async } {
+    match wake {
+        Some(wch) { send(wch, true) }
+        None {}
+    }
+}
+
 struct Coordinator {
     budget: Budget
     permits: PermitPool
@@ -101,6 +147,13 @@ struct Coordinator {
     total_refunds: i64
     refinery_poisoned: bool
     poison_reason: str
+    active_os_io: i64
+    max_os_io: i64
+    worker_waiters: FifoWaitQueue
+    provider_waiters: FifoWaitQueue
+    build_waiters: FifoWaitQueue
+    refinery_waiters: FifoWaitQueue
+    os_io_waiters: FifoWaitQueue
 }
 
 struct CoordinatorSnapshot {
@@ -214,12 +267,27 @@ fn parse_team_recipe(raw_json: str) -> Result<TeamRecipe, str> {
     return Ok(recipe)
 }
 
-fn coordinator_new(
+fn default_max_os_io() -> i64 {
+    ensures result >= 1
+    ensures result == 16
+    return 16
+}
+
+fn clamp_max_os_io(limit: i64) -> i64 {
+    ensures result >= 1
+    if limit < 1 {
+        return 1
+    }
+    return limit
+}
+
+fn coordinator_new_with_os_io(
     budget_cap_units: i64,
     max_total_turns: i64,
     max_workers: i64,
     max_provider_inflight: i64,
-    max_build_permits: i64
+    max_build_permits: i64,
+    max_os_io_permits: i64
 ) -> Result<Mutex<Coordinator>, str> {
     let b = match budget_new(budget_cap_units, max_total_turns) {
         Ok(v) => v
@@ -236,38 +304,74 @@ fn coordinator_new(
         total_forfeited_units: 0,
         total_refunds: 0,
         refinery_poisoned: false,
-        poison_reason: ""
+        poison_reason: "",
+        active_os_io: 0,
+        max_os_io: clamp_max_os_io(max_os_io_permits),
+        worker_waiters: fifo_new(),
+        provider_waiters: fifo_new(),
+        build_waiters: fifo_new(),
+        refinery_waiters: fifo_new(),
+        os_io_waiters: fifo_new()
     )))
 }
 
-fn coord_acquire_worker(coord: Mutex<Coordinator>) -> i64 needs { clock } {
+fn coordinator_new(
+    budget_cap_units: i64,
+    max_total_turns: i64,
+    max_workers: i64,
+    max_provider_inflight: i64,
+    max_build_permits: i64
+) -> Result<Mutex<Coordinator>, str> {
+    return coordinator_new_with_os_io(
+        budget_cap_units,
+        max_total_turns,
+        max_workers,
+        max_provider_inflight,
+        max_build_permits,
+        default_max_os_io()
+    )
+}
+
+fn coord_acquire_worker(coord: Mutex<Coordinator>) -> i64 needs { clock, async } {
     let t0 = now_ms()
     while true {
         let mut got = false
+        let mut wait_ch: Option<chan<bool>> = None
         lock coord as mut c {
             got = try_acquire_worker(mut c.permits)
+            if not got {
+                let ch: chan<bool> = chan(1)
+                fifo_push(mut c.worker_waiters, ch)
+                wait_ch = Some(ch)
+            }
         }
         if got {
             return max(now_ms() - t0, 0)
         }
-        sleep_ms(5)
+        match wait_ch {
+            Some(ch) { let _ = recv(ch) }
+            None {}
+        }
     }
     return 0
 }
 
-fn coord_release_worker(coord: Mutex<Coordinator>) {
+fn coord_release_worker(coord: Mutex<Coordinator>) needs { async } {
+    let mut wake: Option<chan<bool>> = None
     lock coord as mut c {
         if c.permits.active_workers > 0 {
             release_worker(mut c.permits)
         }
+        wake = fifo_pop(mut c.worker_waiters)
     }
+    fifo_wake(wake)
 }
 
 fn coord_acquire_provider_turn_ex(
     coord: Mutex<Coordinator>,
     want_hold: i64,
     budget_wait_timeout_ms: i64
-) -> Result<(TurnLease, i64, i64), str> needs { clock } {
+) -> Result<(TurnLease, i64, i64), str> needs { clock, async } {
     if want_hold <= 0 {
         return Err("invalid_lease_hold")
     }
@@ -280,6 +384,7 @@ fn coord_acquire_provider_turn_ex(
         let mut err_msg = ""
         let mut sid: i64 = 0
         let mut hold: i64 = 0
+        let mut wait_ch: Option<chan<bool>> = None
         lock coord as mut c {
             if c.budget.turns_used >= c.budget.max_turns {
                 err_msg = "max_turns_reached"
@@ -288,6 +393,9 @@ fn coord_acquire_provider_turn_ex(
                     Err(code) {
                         if code == 6 {
                             waiting_inflight_budget = true
+                            let ch: chan<bool> = chan(1)
+                            fifo_push(mut c.provider_waiters, ch)
+                            wait_ch = Some(ch)
                         } else {
                             err_msg = budget_err_msg(code)
                         }
@@ -306,6 +414,10 @@ fn coord_acquire_provider_turn_ex(
                                     err_msg = budget_err_msg(code)
                                 }
                             }
+                        } else {
+                            let ch: chan<bool> = chan(1)
+                            fifo_push(mut c.provider_waiters, ch)
+                            wait_ch = Some(ch)
                         }
                     }
                 }
@@ -326,18 +438,27 @@ fn coord_acquire_provider_turn_ex(
             if budget_wait_start < 0 {
                 budget_wait_start = now
             }
-            if now - budget_wait_start >= eff_wait_limit {
+            let elapsed = now - budget_wait_start
+            if elapsed >= eff_wait_limit {
                 return Err("budget_exhausted")
+            }
+            let rem = max(eff_wait_limit - elapsed, 1)
+            match wait_ch {
+                Some(ch) { let _ = recv_timeout(ch, rem) }
+                None {}
             }
         } else {
             budget_wait_start = -1
+            match wait_ch {
+                Some(ch) { let _ = recv(ch) }
+                None {}
+            }
         }
-        sleep_ms(5)
     }
     return Err("coordinator: unreachable")
 }
 
-fn coord_acquire_provider_turn(coord: Mutex<Coordinator>, want_hold: i64) -> Result<(TurnLease, i64), str> needs { clock } {
+fn coord_acquire_provider_turn(coord: Mutex<Coordinator>, want_hold: i64) -> Result<(TurnLease, i64), str> needs { clock, async } {
     let (lease, wait_ms, _) = coord_acquire_provider_turn_ex(coord, want_hold, 30000)?
     return Ok((lease, wait_ms))
 }
@@ -347,7 +468,7 @@ fn coord_acquire_provider_turn_for_mode(
     mode: BillingMode,
     want_hold: i64,
     budget_wait_timeout_ms: i64
-) -> Result<(TurnLease, i64, i64), str> needs { clock } {
+) -> Result<(TurnLease, i64, i64), str> needs { clock, async } {
     if not allows_zero_hold(mode) {
         return coord_acquire_provider_turn_ex(coord, want_hold, budget_wait_timeout_ms)
     }
@@ -356,6 +477,7 @@ fn coord_acquire_provider_turn_for_mode(
         let mut acquired = false
         let mut err_msg = ""
         let mut sid: i64 = 0
+        let mut wait_ch: Option<chan<bool>> = None
         lock coord as mut c {
             if c.budget.turns_used >= c.budget.max_turns {
                 err_msg = "max_turns_reached"
@@ -371,6 +493,10 @@ fn coord_acquire_provider_turn_for_mode(
                         err_msg = budget_err_msg(code)
                     }
                 }
+            } else {
+                let ch: chan<bool> = chan(1)
+                fifo_push(mut c.provider_waiters, ch)
+                wait_ch = Some(ch)
             }
         }
         if err_msg != "" {
@@ -380,7 +506,10 @@ fn coord_acquire_provider_turn_for_mode(
             let wait_ms = max(now_ms() - t0, 0)
             return Ok((open_zero_turn_lease(sid), wait_ms, 0))
         }
-        sleep_ms(5)
+        match wait_ch {
+            Some(ch) { let _ = recv(ch) }
+            None {}
+        }
     }
     return Err("coordinator: unreachable")
 }
@@ -390,12 +519,13 @@ fn coord_settle_provider_turn_ex(
     move lease: TurnLease,
     actual_units: i64,
     ambiguous_failed_after_send: bool
-) -> Result<(i64, i64, i64), str> {
+) -> Result<(i64, i64, i64), str> needs { async } {
     let hold = lease.hold_cents
     let mut rem_out: i64 = 0
     let mut overrun_out: i64 = 0
     let mut forfeited_out: i64 = 0
     let mut err_code: i64 = 0
+    let mut wake: Option<chan<bool>> = None
     lock coord as mut c {
         if c.permits.provider_inflight > 0 {
             release_provider(mut c.permits)
@@ -418,7 +548,9 @@ fn coord_settle_provider_turn_ex(
                 Err(code) { err_code = code }
             }
         }
+        wake = fifo_pop(mut c.provider_waiters)
     }
+    fifo_wake(wake)
     if err_code != 0 {
         return Err(budget_err_msg(err_code))
     }
@@ -430,7 +562,7 @@ fn coord_settle_provider_turn(
     move lease: TurnLease,
     actual_units: i64,
     ambiguous_failed_after_send: bool
-) -> Result<i64, str> {
+) -> Result<i64, str> needs { async } {
     let (rem, _, _) = coord_settle_provider_turn_ex(coord, move lease, actual_units, ambiguous_failed_after_send)?
     return Ok(rem)
 }
@@ -438,10 +570,11 @@ fn coord_settle_provider_turn(
 fn coord_forfeit_provider_retry_ex(
     coord: Mutex<Coordinator>,
     move lease: TurnLease
-) -> Result<(i64, i64, i64), str> {
+) -> Result<(i64, i64, i64), str> needs { async } {
     let hold = lease.hold_cents
     let mut rem_out: i64 = 0
     let mut err_code: i64 = 0
+    let mut wake: Option<chan<bool>> = None
     lock coord as mut c {
         if c.permits.provider_inflight > 0 {
             release_provider(mut c.permits)
@@ -452,7 +585,9 @@ fn coord_forfeit_provider_retry_ex(
             Ok(rem) { rem_out = rem }
             Err(code) { err_code = code }
         }
+        wake = fifo_pop(mut c.provider_waiters)
     }
+    fifo_wake(wake)
     if err_code != 0 {
         return Err(budget_err_msg(err_code))
     }
@@ -462,60 +597,138 @@ fn coord_forfeit_provider_retry_ex(
 fn coord_refund_provider_turn(
     coord: Mutex<Coordinator>,
     move lease: TurnLease
-) -> Result<i64, str> {
+) -> Result<i64, str> needs { async } {
     let mut res: Result<i64, i64> = Ok(0)
+    let mut wake: Option<chan<bool>> = None
     lock coord as mut c {
         if c.permits.provider_inflight > 0 {
             release_provider(mut c.permits)
         }
         c.total_refunds = c.total_refunds + 1
         res = refund_turn_lease_pre_gen(move lease, mut c.budget)
+        wake = fifo_pop(mut c.provider_waiters)
     }
+    fifo_wake(wake)
     return match res {
         Ok(rem) => Ok(rem)
         Err(code) => Err(budget_err_msg(code))
     }
 }
 
-fn coord_acquire_build(coord: Mutex<Coordinator>) -> i64 needs { clock } {
+fn coord_acquire_build(coord: Mutex<Coordinator>) -> i64 needs { clock, async } {
     let t0 = now_ms()
     while true {
         let mut got = false
+        let mut wait_ch: Option<chan<bool>> = None
         lock coord as mut c {
             got = try_acquire_build(mut c.permits)
+            if not got {
+                let ch: chan<bool> = chan(1)
+                fifo_push(mut c.build_waiters, ch)
+                wait_ch = Some(ch)
+            }
         }
         if got {
             return max(now_ms() - t0, 0)
         }
-        sleep_ms(5)
+        match wait_ch {
+            Some(ch) { let _ = recv(ch) }
+            None {}
+        }
     }
     return 0
 }
 
-fn coord_release_build(coord: Mutex<Coordinator>) {
+fn coord_release_build(coord: Mutex<Coordinator>) needs { async } {
+    let mut wake: Option<chan<bool>> = None
     lock coord as mut c {
         if c.permits.build_inflight > 0 {
             release_build(mut c.permits)
         }
+        wake = fifo_pop(mut c.build_waiters)
     }
+    fifo_wake(wake)
 }
 
-fn coord_acquire_refinery(coord: Mutex<Coordinator>) -> i64 needs { clock } {
+fn coord_acquire_os_io(coord: Mutex<Coordinator>) -> i64 needs { clock, async } {
     let t0 = now_ms()
     while true {
         let mut got = false
+        let mut wait_ch: Option<chan<bool>> = None
         lock coord as mut c {
-            got = try_acquire_refinery(mut c.permits)
+            if c.active_os_io < c.max_os_io {
+                c.active_os_io = c.active_os_io + 1
+                got = true
+            } else {
+                let ch: chan<bool> = chan(1)
+                fifo_push(mut c.os_io_waiters, ch)
+                wait_ch = Some(ch)
+            }
         }
         if got {
             return max(now_ms() - t0, 0)
         }
-        sleep_ms(5)
+        match wait_ch {
+            Some(ch) { let _ = recv(ch) }
+            None {}
+        }
     }
     return 0
 }
 
-fn coord_release_refinery(coord: Mutex<Coordinator>, merge_ok: bool) {
+fn coord_release_os_io(coord: Mutex<Coordinator>) needs { async } {
+    let mut wake: Option<chan<bool>> = None
+    lock coord as mut c {
+        if c.active_os_io > 0 {
+            c.active_os_io = c.active_os_io - 1
+        }
+        wake = fifo_pop(mut c.os_io_waiters)
+    }
+    fifo_wake(wake)
+}
+
+fn coord_os_io_inflight(coord: Mutex<Coordinator>) -> i64 {
+    let mut n: i64 = 0
+    lock coord as c {
+        n = c.active_os_io
+    }
+    return n
+}
+
+fn coord_build_waiters_count(coord: Mutex<Coordinator>) -> i64 {
+    let mut n: i64 = 0
+    lock coord as c {
+        n = c.build_waiters.items.len() - c.build_waiters.head
+    }
+    return n
+}
+
+fn coord_acquire_refinery(coord: Mutex<Coordinator>) -> i64 needs { clock, async } {
+    let t0 = now_ms()
+    while true {
+        let mut got = false
+        let mut wait_ch: Option<chan<bool>> = None
+        lock coord as mut c {
+            got = try_acquire_refinery(mut c.permits)
+            if not got {
+                let ch: chan<bool> = chan(1)
+                fifo_push(mut c.refinery_waiters, ch)
+                wait_ch = Some(ch)
+            }
+        }
+        if got {
+            return max(now_ms() - t0, 0)
+        }
+        match wait_ch {
+            Some(ch) { let _ = recv(ch) }
+            None {}
+        }
+    }
+    return 0
+}
+
+fn coord_release_refinery(coord: Mutex<Coordinator>, merge_ok: bool) needs { async } {
+    let mut wake: Option<chan<bool>> = None
     lock coord as mut c {
         release_refinery(mut c.permits)
         if merge_ok {
@@ -523,7 +736,9 @@ fn coord_release_refinery(coord: Mutex<Coordinator>, merge_ok: bool) {
         } else {
             c.total_merges_failed = c.total_merges_failed + 1
         }
+        wake = fifo_pop(mut c.refinery_waiters)
     }
+    fifo_wake(wake)
 }
 
 fn coord_mark_refinery_poisoned(coord: Mutex<Coordinator>, reason: str) {

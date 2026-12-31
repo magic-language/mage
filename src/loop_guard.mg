@@ -289,6 +289,15 @@ fn is_verification_run_cmd(cmd: str, args: [str]) -> bool {
     if exe == "npm" or exe == "pnpm" or exe == "yarn" or exe == "bun" {
         return sub1 == "test"
     }
+    if exe == "node" {
+        return sub1 == "--test"
+    }
+    if exe.starts_with("verify") and exe.ends_with(".sh") {
+        return true
+    }
+    if (exe == "sh" or exe == "bash") and lg_basename(sub1).to_lower().starts_with("verify") {
+        return true
+    }
     return false
 }
 

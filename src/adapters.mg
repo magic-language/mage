@@ -391,11 +391,8 @@ priv fn adapter_ignore_json(provider_ignore: [str]) -> str {
     return f",\"provider\":{{\"ignore\":{join_json_arr(clean)}}}"
 }
 
-priv fn adapter_eff_tools(req: TurnRequest) -> [CanonicalToolSpec] {
-    if req.tools.len() > 0 {
-        return req.tools
-    }
-    return canonical_tool_specs()
+priv fn adapter_has_tools(req: TurnRequest) -> bool {
+    return req.tools.len() > 0
 }
 
 priv fn adapter_eff_max_tokens(route: ModelRoute, req: TurnRequest) -> i64 {
@@ -416,8 +413,10 @@ priv fn build_responses_body(route: ModelRoute, req: TurnRequest) -> str {
     sb.push(json_escape(req.system_prompt))
     sb.push(",\"input\":")
     sb.push(responses_input_json(req.messages))
-    sb.push(",\"tools\":")
-    sb.push(responses_tools_json(adapter_eff_tools(req)))
+    if adapter_has_tools(req) {
+        sb.push(",\"tools\":")
+        sb.push(responses_tools_json(req.tools))
+    }
     sb.push(",\"max_output_tokens\":")
     sb.push_i64(adapter_eff_max_tokens(route, req))
     if req.stream {
@@ -433,9 +432,12 @@ priv fn build_chat_body(route: ModelRoute, req: TurnRequest, with_ignore: bool) 
     sb.push(json_escape(route.model))
     sb.push(",\"messages\":")
     sb.push(openai_messages_json(req.system_prompt, req.messages))
-    sb.push(",\"tools\":")
-    sb.push(openai_tools_json(adapter_eff_tools(req)))
-    sb.push(",\"tool_choice\":\"auto\",\"max_tokens\":")
+    if adapter_has_tools(req) {
+        sb.push(",\"tools\":")
+        sb.push(openai_tools_json(req.tools))
+        sb.push(",\"tool_choice\":\"auto\"")
+    }
+    sb.push(",\"max_tokens\":")
     sb.push_i64(adapter_eff_max_tokens(route, req))
     if with_ignore {
         sb.push(adapter_ignore_json(req.provider_ignore))
@@ -452,8 +454,10 @@ priv fn build_anthropic_body(route: ModelRoute, req: TurnRequest) -> str {
     sb.push_i64(adapter_eff_max_tokens(route, req))
     sb.push(",\"system\":")
     sb.push(json_escape(req.system_prompt))
-    sb.push(",\"tools\":")
-    sb.push(anthropic_tools_json(adapter_eff_tools(req)))
+    if adapter_has_tools(req) {
+        sb.push(",\"tools\":")
+        sb.push(anthropic_tools_json(req.tools))
+    }
     sb.push(",\"messages\":")
     sb.push(anthropic_messages_json(req.messages))
     sb.push("}")
@@ -466,8 +470,10 @@ priv fn build_gemini_body(route: ModelRoute, req: TurnRequest) -> str {
     sb.push(json_escape(req.system_prompt))
     sb.push("}]},\"contents\":")
     sb.push(gemini_contents_json(req.messages))
-    sb.push(",\"tools\":")
-    sb.push(gemini_tools_json(adapter_eff_tools(req)))
+    if adapter_has_tools(req) {
+        sb.push(",\"tools\":")
+        sb.push(gemini_tools_json(req.tools))
+    }
     sb.push(",\"generationConfig\":{\"maxOutputTokens\":")
     sb.push_i64(adapter_eff_max_tokens(route, req))
     sb.push("}}")

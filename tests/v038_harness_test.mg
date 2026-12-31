@@ -1,0 +1,116 @@
+import "../src/adapters"
+import "../src/config"
+import "../src/coordinator"
+import "../src/loop_guard"
+
+priv fn make_test_route(proto: str, prov: str, model: str, url: str) -> ModelRoute {
+    return ModelRoute(
+        name: "r",
+        protocol: proto,
+        provider: prov,
+        model: model,
+        base_url: url,
+        api_key_env: "TEST_KEY",
+        billing_mode: "metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 30000
+    )
+}
+
+test "v038 adapters omit tools and tool_choice when req.tools is empty across all protocols" {
+    let empty_tools: [CanonicalToolSpec] = []
+    let empty_req = TurnRequest(
+        system_prompt: "Return JSON verdict only.",
+        messages: [CanonicalMessage(role: "user", content: "diff", tool_call_id: "", tool_calls: [], continuation: [])],
+        tools: empty_tools,
+        max_tokens: 2048,
+        timeout_ms: 30000,
+        stream: false,
+        provider_ignore: [],
+        workdir: "."
+    )
+    let r_or = make_test_route("openrouter", "openrouter", "deepseek/deepseek-v4.1-flash-1214", "https://openrouter.ai/api/v1/chat/completions")
+    let b_or = build_adapter_request_body(r_or, empty_req)?
+    assert not b_or.contains("\"tools\"")
+    assert not b_or.contains("\"tool_choice\"")
+
+    let r_oa = make_test_route("openai_chat", "openai", "gpt-5", "https://api.openai.com/v1/chat/completions")
+    let b_oa = build_adapter_request_body(r_oa, empty_req)?
+    assert not b_oa.contains("\"tools\"")
+    assert not b_oa.contains("\"tool_choice\"")
+
+    let r_resp = make_test_route("openai_responses", "openai", "gpt-5", "https://api.openai.com/v1/responses")
+    let b_resp = build_adapter_request_body(r_resp, empty_req)?
+    assert not b_resp.contains("\"tools\"")
+
+    let r_an = make_test_route("anthropic_messages", "anthropic", "claude-sonnet-4-5", "https://api.anthropic.com/v1/messages")
+    let b_an = build_adapter_request_body(r_an, empty_req)?
+    assert not b_an.contains("\"tools\"")
+
+    let r_gm = make_test_route("gemini", "google", "gemini-2.5-pro", "https://generativelanguage.googleapis.com/v1beta")
+    let b_gm = build_adapter_request_body(r_gm, empty_req)?
+    assert not b_gm.contains("\"tools\"")
+
+    let full_req = TurnRequest(
+        system_prompt: "Code.",
+        messages: [CanonicalMessage(role: "user", content: "hi", tool_call_id: "", tool_calls: [], continuation: [])],
+        tools: canonical_tool_specs(),
+        max_tokens: 2048,
+        timeout_ms: 30000,
+        stream: false,
+        provider_ignore: [],
+        workdir: "."
+    )
+    let b_full = build_adapter_request_body(r_or, full_req)?
+    assert b_full.contains("\"tools\"")
+    assert b_full.contains("\"tool_choice\":\"auto\"")
+}
+
+priv fn build_waiter_worker(coord: Mutex<Coordinator>, id: i64, started: chan<i64>, order: chan<i64>) needs { clock, async } {
+    send(started, id)
+    let _ = coord_acquire_build(coord)
+    send(order, id)
+    coord_release_build(coord)
+}
+
+test "v038 coordinator FIFO channel queues wake build waiters and isolate os_io lane" with fake_clock(1000), async {
+    let coord = coordinator_new_with_os_io(100000, 100, 4, 4, 1, 2)?
+    let _ = coord_acquire_build(coord)
+    let _ = coord_acquire_os_io(coord)
+    let _ = coord_acquire_os_io(coord)
+    assert coord_os_io_inflight(coord) == 2
+    coord_release_os_io(coord)
+    coord_release_os_io(coord)
+    assert coord_os_io_inflight(coord) == 0
+
+    let started: chan<i64> = chan(4)
+    let order: chan<i64> = chan(4)
+    scope {
+        spawn build_waiter_worker(coord, 1, started, order)
+        let _ = recv(started)
+        while coord_build_waiters_count(coord) < 1 {
+            sleep_ms(1)
+        }
+        spawn build_waiter_worker(coord, 2, started, order)
+        let _ = recv(started)
+        while coord_build_waiters_count(coord) < 2 {
+            sleep_ms(1)
+        }
+        coord_release_build(coord)
+    }
+    let first = recv(order)
+    let second = recv(order)
+    assert first == 1
+    assert second == 2
+}
+
+test "v038 progress_guard never blocks polyglot verification or verify scripts" {
+    assert is_verification_run_cmd("node", ["--test", "test/a.test.mjs"])
+    assert is_verification_run_cmd("/tmp/verify_stage2a.sh", [])
+    assert is_verification_run_cmd("bash", ["/tmp/verify_mage.sh"])
+    assert is_verification_run_cmd("cargo", ["test"])
+    assert is_verification_run_cmd("pytest", [])
+    assert is_verification_run_cmd("go", ["test", "./..."])
+    assert not is_verification_run_cmd("cat", ["src/main.mg"])
+}
