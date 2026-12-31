@@ -356,10 +356,13 @@ fn watchdog_record_provider_ok(
             let p = st.providers[idx]
             let new_att = p.attempts + 1
             let new_slow = p.slow_count + slow_delta
+            let healthy_ok = not severe_slow and slow_delta == 0
+            let next_mal = if healthy_ok { 0 } else { p.malformed_count }
+            let next_err = if healthy_ok { 0 } else { p.error_count }
             let mut now_ex = p.excluded
             let mut ex_ts = p.excluded_at_ms
             let mut ex_why = p.exclude_reason
-            if not now_ex and should_trip_circuit_breaker_ex(new_att, p.malformed_count, p.error_count, new_slow, severe_slow) {
+            if not now_ex and should_trip_circuit_breaker_ex(new_att, next_mal, next_err, new_slow, severe_slow) {
                 now_ex = true
                 ex_ts = now_ts_ms
                 if severe_slow {
@@ -372,8 +375,8 @@ fn watchdog_record_provider_ok(
             st.providers[idx] = ProviderTelemetry(
                 provider_name: p.provider_name,
                 attempts: new_att,
-                malformed_count: p.malformed_count,
-                error_count: p.error_count,
+                malformed_count: next_mal,
+                error_count: next_err,
                 slow_count: new_slow,
                 total_ttft_ms: p.total_ttft_ms + safe_ttft,
                 total_decode_tps: p.total_decode_tps + safe_tps,
@@ -697,11 +700,27 @@ fn watchdog_provider_telemetry_snapshot(wd: Mutex<WatchdogState>) -> [ProviderTe
     return out
 }
 
+priv fn route_part_clean(raw: str) -> str {
+    let t = raw.trim().to_lower()
+    return t
+}
+
+priv fn route_part_or_placeholder(raw: str) -> str {
+    let clean = route_part_clean(raw)
+    if clean == "" {
+        return "_"
+    }
+    return clean
+}
+
 fn watchdog_route_key(protocol: str, provider_name: str, model: str) -> str {
-    let p = protocol.trim().to_lower()
-    let prov = provider_name.trim()
-    let m = model.trim()
-    return f"{p}|{prov}|{m}"
+    let p = route_part_clean(protocol)
+    let prov = route_part_clean(provider_name)
+    let m = route_part_clean(model)
+    if p == "" and prov == "" and m == "" {
+        return ""
+    }
+    return f"{route_part_or_placeholder(protocol)}|{route_part_or_placeholder(provider_name)}|{route_part_or_placeholder(model)}"
 }
 
 fn watchdog_record_route_ok(
