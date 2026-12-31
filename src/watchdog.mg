@@ -6,6 +6,9 @@ struct ProviderTelemetry {
     slow_count: i64
     total_ttft_ms: i64
     total_decode_tps: i64
+    ema_tps: i64
+    ema_ttft_ms: i64
+    sample_count: i64
     excluded: bool
     excluded_at_ms: i64
     exclude_reason: str
@@ -58,6 +61,55 @@ struct WatchdogState {
     max_excluded: i64
     cooldown_ms: i64
     stall_threshold_ms: i64
+    ema_tps: Map<str, i64>
+    ema_ttft_ms: Map<str, i64>
+    ema_samples: Map<str, i64>
+}
+
+struct Watchdog {
+    state: Mutex<WatchdogState>
+}
+
+fn ewma_step_4k(old_ema: i64, sample: i64, sample_count: i64) -> i64 {
+    requires sample >= 0
+    requires sample_count >= 0
+    ensures result >= 0
+    let safe_sample = max(sample, 0)
+    if sample_count <= 0 {
+        return safe_sample
+    }
+    let safe_old = max(old_ema, 0)
+    if safe_old > 1000000000 {
+        return safe_old
+    }
+    if safe_sample > 1000000000 {
+        return safe_sample
+    }
+    return (safe_old * 3 + safe_sample) / 4
+}
+
+fn watchdog_fast_healthy_threshold(min_tps: i64) -> i64 {
+    let safe_min = max(min_tps, 0)
+    return (safe_min * 3) / 2
+}
+
+fn watchdog_should_deprioritize_provider(
+    ema_tps: i64,
+    sample_count: i64,
+    min_samples: i64,
+    min_tps: i64,
+    has_faster_healthy: bool
+) -> bool {
+    requires sample_count >= 0
+    requires min_samples >= 0
+    requires ema_tps >= 0
+    requires min_tps >= 0
+    ensures has_faster_healthy => result == (sample_count >= min_samples and ema_tps < min_tps)
+    ensures (not has_faster_healthy) => result == false
+    if not has_faster_healthy {
+        return false
+    }
+    return sample_count >= min_samples and ema_tps < min_tps
 }
 
 fn is_slow_provider_turn(output_tokens: i64, decode_tps: i64) -> bool {
@@ -201,6 +253,9 @@ priv fn expire_cooled_providers(mut st: WatchdogState, now_ts_ms: i64) {
                 slow_count: 0,
                 total_ttft_ms: p.total_ttft_ms,
                 total_decode_tps: p.total_decode_tps,
+                ema_tps: p.ema_tps,
+                ema_ttft_ms: p.ema_ttft_ms,
+                sample_count: p.sample_count,
                 excluded: false,
                 excluded_at_ms: 0,
                 exclude_reason: ""
@@ -242,6 +297,9 @@ priv fn enforce_excluded_cap_state(mut st: WatchdogState) {
             slow_count: 0,
             total_ttft_ms: op.total_ttft_ms,
             total_decode_tps: op.total_decode_tps,
+            ema_tps: op.ema_tps,
+            ema_ttft_ms: op.ema_ttft_ms,
+            sample_count: op.sample_count,
             excluded: false,
             excluded_at_ms: 0,
             exclude_reason: ""
@@ -293,7 +351,10 @@ fn watchdog_new(
         done: false,
         max_excluded: 4,
         cooldown_ms: eff_cool,
-        stall_threshold_ms: eff_stall
+        stall_threshold_ms: eff_stall,
+        ema_tps: {},
+        ema_ttft_ms: {},
+        ema_samples: {}
     ))
 }
 
@@ -345,10 +406,16 @@ fn watchdog_record_provider_ok(
                 slow_count: slow_delta,
                 total_ttft_ms: safe_ttft,
                 total_decode_tps: safe_tps,
+                ema_tps: safe_tps,
+                ema_ttft_ms: safe_ttft,
+                sample_count: 1,
                 excluded: now_ex,
                 excluded_at_ms: ex_ts,
                 exclude_reason: ex_why
             ))
+            st.ema_tps.set(clean, safe_tps)
+            st.ema_ttft_ms.set(clean, safe_ttft)
+            st.ema_samples.set(clean, 1)
             if now_ex {
                 enforce_excluded_cap_state(mut st)
             }
@@ -380,10 +447,16 @@ fn watchdog_record_provider_ok(
                 slow_count: new_slow,
                 total_ttft_ms: p.total_ttft_ms + safe_ttft,
                 total_decode_tps: p.total_decode_tps + safe_tps,
+                ema_tps: ewma_step_4k(p.ema_tps, safe_tps, p.sample_count),
+                ema_ttft_ms: ewma_step_4k(p.ema_ttft_ms, safe_ttft, p.sample_count),
+                sample_count: p.sample_count + 1,
                 excluded: now_ex,
                 excluded_at_ms: ex_ts,
                 exclude_reason: ex_why
             )
+            st.ema_tps.set(clean, ewma_step_4k(p.ema_tps, safe_tps, p.sample_count))
+            st.ema_ttft_ms.set(clean, ewma_step_4k(p.ema_ttft_ms, safe_ttft, p.sample_count))
+            st.ema_samples.set(clean, p.sample_count + 1)
             if now_ex {
                 enforce_excluded_cap_state(mut st)
             }
@@ -418,6 +491,9 @@ fn watchdog_record_provider_err(
                 slow_count: 0,
                 total_ttft_ms: 0,
                 total_decode_tps: 0,
+                ema_tps: 0,
+                ema_ttft_ms: 0,
+                sample_count: 0,
                 excluded: false,
                 excluded_at_ms: 0,
                 exclude_reason: ""
@@ -448,6 +524,9 @@ fn watchdog_record_provider_err(
                 slow_count: p.slow_count,
                 total_ttft_ms: p.total_ttft_ms,
                 total_decode_tps: p.total_decode_tps,
+                ema_tps: p.ema_tps,
+                ema_ttft_ms: p.ema_ttft_ms,
+                sample_count: p.sample_count,
                 excluded: now_ex,
                 excluded_at_ms: ex_ts,
                 exclude_reason: ex_why
@@ -780,4 +859,123 @@ fn watchdog_is_route_excluded(
         }
     }
     return false
+}
+
+fn sort_provider_names_by_ema(st: WatchdogState) -> [str] {
+    let mut names: [str] = []
+    for name in st.ema_tps.keys() {
+        let clean = name.trim()
+        if clean == "" or watchdog_is_composite_route_key(clean) {
+            continue
+        }
+        if not str_vec_has(names, clean) {
+            names.push(clean)
+        }
+    }
+    let mut i: i64 = 1
+    while i < names.len() {
+        let cur = names[i]
+        let cur_tps = match st.ema_tps.get(cur) {
+            Some(v) => v
+            None => 0
+        }
+        let mut j = i - 1
+        let mut moving = true
+        while j >= 0 and moving {
+            let other = names[j]
+            let other_tps = match st.ema_tps.get(other) {
+                Some(v) => v
+                None => 0
+            }
+            let other_first = other_tps > cur_tps or (other_tps == cur_tps and other < cur)
+            if other_first {
+                moving = false
+            } else {
+                names[j + 1] = other
+                j -= 1
+            }
+        }
+        names[j + 1] = cur
+        i += 1
+    }
+    return names
+}
+
+priv fn ema_has_faster_healthy_provider(st: WatchdogState, min_tps: i64) -> bool {
+    let fast_floor = watchdog_fast_healthy_threshold(min_tps)
+    for name in st.ema_tps.keys() {
+        if watchdog_is_composite_route_key(name) {
+            continue
+        }
+        let tps = match st.ema_tps.get(name) {
+            Some(v) => v
+            None => 0
+        }
+        let samples = match st.ema_samples.get(name) {
+            Some(v) => v
+            None => 0
+        }
+        if samples > 0 and tps >= fast_floor {
+            return true
+        }
+    }
+    return false
+}
+
+fn watchdog_compute_slow_providers(st: WatchdogState, min_samples: i64, min_tps: i64) -> [str] {
+    let mut out: [str] = []
+    let safe_min_samples = max(min_samples, 1)
+    let safe_min_tps = max(min_tps, 0)
+    let has_fast = ema_has_faster_healthy_provider(st, safe_min_tps)
+    let ordered = sort_provider_names_by_ema(st)
+    for name in ordered {
+        let tps = match st.ema_tps.get(name) {
+            Some(v) => v
+            None => 0
+        }
+        let samples = match st.ema_samples.get(name) {
+            Some(v) => v
+            None => 0
+        }
+        if watchdog_should_deprioritize_provider(tps, samples, safe_min_samples, safe_min_tps, has_fast) {
+            if not str_vec_has(out, name) {
+                out.push(name)
+            }
+        }
+    }
+    if ordered.len() <= 1 {
+        return []
+    }
+    if out.len() >= ordered.len() {
+        let mut trimmed: [str] = []
+        let mut k: i64 = 0
+        while k < ordered.len() - 1 {
+            trimmed.push(ordered[k])
+            k += 1
+        }
+        return trimmed
+    }
+    return out
+}
+
+fn watchdog_get_slow_providers(
+    wd: Mutex<WatchdogState>,
+    now_ms: i64,
+    min_samples: i64,
+    min_tps: i64
+) -> [str] {
+    let mut out: [str] = []
+    lock wd as mut st {
+        expire_cooled_providers(mut st, now_ms)
+        out = watchdog_compute_slow_providers(st, min_samples, min_tps)
+    }
+    return out
+}
+
+fn watchdog_get_preferred_provider_order(wd: Mutex<WatchdogState>) -> [str] {
+    let mut out: [str] = []
+    lock wd as st {
+        out = sort_provider_names_by_ema(st)
+    }
+    return out
 }
