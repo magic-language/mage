@@ -1,5 +1,5 @@
 import config
-
+import std/http as http
 enum BillingMode {
     ApiMetered
     Subscription
@@ -111,6 +111,7 @@ priv fn pricing_table() -> [ModelPrice] {
     rows.push(price_entry("anthropic", "claude-opus-4", 15000, 75000, 1500, 18750))
     rows.push(price_entry("anthropic", "claude-sonnet-4", 3000, 15000, 300, 3750))
     rows.push(price_entry("anthropic", "claude-haiku-4", 800, 4000, 80, 1000))
+    rows.push(price_entry("anthropic", "claude-haiku-5.5", 100, 500, 10, 125))
     rows.push(price_entry("google", "gemini-2.5-pro", 1250, 10000, 312, 0))
     rows.push(price_entry("google", "gemini-2.5-flash", 300, 2500, 75, 0))
     rows.push(price_entry("deepseek", "deepseek-v4.1-flash", 140, 280, 14, 0))
@@ -146,12 +147,11 @@ priv fn provider_tag_matches(provider_kind_low: str, provider_tag: str) -> bool 
     return provider_kind_low.starts_with(provider_tag)
 }
 
-priv fn best_price_index(provider_kind: str, model: str) -> i64 {
+priv fn best_price_index_in(rows: [ModelPrice], provider_kind: str, model: str) -> i64 {
     let norm = normalize_model_name(model)
     if norm == "" {
         return -1
     }
-    let rows = pricing_table()
     let prov_low = provider_kind.trim().to_lower()
     let mut best_idx: i64 = -1
     let mut best_len: i64 = -1
@@ -186,10 +186,289 @@ priv fn price_at(rows: [ModelPrice], idx: i64) -> Option<ModelPrice> {
     return Some(rows[idx])
 }
 
+priv fn best_price_index(provider_kind: str, model: str) -> i64 {
+    return best_price_index_in(pricing_table(), provider_kind, model)
+}
+
 fn lookup_model_price(provider_kind: str, model: str) -> Option<ModelPrice> {
     let rows = pricing_table()
-    let idx = best_price_index(provider_kind, model)
+    let idx = best_price_index_in(rows, provider_kind, model)
     return price_at(rows, idx)
+}
+
+fn lookup_model_price_in(rows: [ModelPrice], provider_kind: str, model: str) -> Option<ModelPrice> {
+    let idx = best_price_index_in(rows, provider_kind, model)
+    return price_at(rows, idx)
+}
+
+struct OpenRouterPriceRow {
+    id: str
+    prompt: str
+    completion: str
+    cache_read: str
+    cache_write: str
+}
+
+struct OpenRouterPriceCacheFile {
+    fetched_at_ms: i64
+    raw: str
+}
+
+priv fn openrouter_pricing_url() -> str {
+    return "https://openrouter.ai/api/v1/models"
+}
+
+priv fn openrouter_price_version_tag() -> str {
+    return "openrouter-live-v1"
+}
+
+priv fn openrouter_cache_ttl_ms() -> i64 {
+    return 86400000
+}
+
+priv fn billing_parent_dir(path: str) -> str {
+    let mut last_slash: i64 = -1
+    let mut i: i64 = 0
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            last_slash = i
+        }
+        i += 1
+    }
+    if last_slash <= 0 {
+        return ""
+    }
+    return path[..last_slash]
+}
+
+fn openrouter_cache_path() -> str needs { env } {
+    let mut home = ""
+    match env_get("HOME") {
+        Some(v) => {
+            home = v.trim()
+        }
+        None => {}
+    }
+    if home == "" {
+        return ""
+    }
+    return f"{home}/.cache/mage/openrouter_prices.json"
+}
+
+fn openrouter_usd_per_token_to_nano(raw: str) -> i64 {
+    let mut nano: i64 = 0
+    match raw.trim().parse_f64() {
+        Some(usd) => {
+            if usd > 0.0 {
+                let scaled = usd * 1000000000.0
+                if scaled >= 100000000.0 {
+                    nano = 100000000
+                } else {
+                    nano = i64(scaled + 0.5)
+                }
+            }
+        }
+        None => {}
+    }
+    return max(nano, 0)
+}
+
+priv fn openrouter_row_provider(id: str) -> str {
+    let pos = id.find("/")
+    if pos <= 0 {
+        return ""
+    }
+    return id.slice(0, pos).trim()
+}
+
+priv fn openrouter_row_to_price(row: OpenRouterPriceRow) -> Option<ModelPrice> {
+    let id = row.id.trim().to_lower()
+    if id == "" {
+        return None
+    }
+    let prefix = normalize_model_name(id)
+    if prefix == "" {
+        return None
+    }
+    let input_nano = openrouter_usd_per_token_to_nano(row.prompt)
+    let output_nano = openrouter_usd_per_token_to_nano(row.completion)
+    if input_nano <= 0 and output_nano <= 0 {
+        return None
+    }
+    let provider = openrouter_row_provider(id)
+    return Some(ModelPrice(
+        provider: if provider != "" { provider } else { "openrouter" },
+        model_prefix: prefix,
+        price_version: openrouter_price_version_tag(),
+        input_nano_per_tok: input_nano,
+        output_nano_per_tok: output_nano,
+        cache_read_nano_per_tok: openrouter_usd_per_token_to_nano(row.cache_read),
+        cache_write_nano_per_tok: openrouter_usd_per_token_to_nano(row.cache_write)
+    ))
+}
+
+fn parse_openrouter_pricing_json(raw: str) -> [ModelPrice] {
+    let mut rows: [ModelPrice] = []
+    if raw.trim() == "" {
+        return rows
+    }
+    let data_raw = match json_get_raw(raw, "data") {
+        Ok(v) => v
+        Err(_) => return rows
+    }
+    let items = match json_array_items(data_raw) {
+        Ok(v) => v
+        Err(_) => return rows
+    }
+    for item in items {
+        let id = match json_get_str(item, "id") { Ok(v) => v, Err(_) => "" }
+        if id.trim() == "" {
+            continue
+        }
+        let pricing_raw = match json_get_raw(item, "pricing") { Ok(v) => v, Err(_) => "" }
+        if pricing_raw.trim() == "" {
+            continue
+        }
+        let row = OpenRouterPriceRow(
+            id: id,
+            prompt: match json_get_str(pricing_raw, "prompt") { Ok(v) => v, Err(_) => "" },
+            completion: match json_get_str(pricing_raw, "completion") { Ok(v) => v, Err(_) => "" },
+            cache_read: match json_get_str(pricing_raw, "input_cache_read") { Ok(v) => v, Err(_) => "" },
+            cache_write: match json_get_str(pricing_raw, "input_cache_write") { Ok(v) => v, Err(_) => "" }
+        )
+        match openrouter_row_to_price(row) {
+            Some(p) => {
+                rows.push(p)
+            }
+            None => {}
+        }
+    }
+    return rows
+}
+
+fn openrouter_cache_encode(fetched_at_ms: i64, raw_models_json: str) -> str {
+    return json_encode(OpenRouterPriceCacheFile(fetched_at_ms: fetched_at_ms, raw: raw_models_json))
+}
+
+fn openrouter_cache_decode(raw_cache: str) -> (i64, str) {
+    match json_decode<OpenRouterPriceCacheFile>(raw_cache) {
+        Ok(v) => {
+            return (v.fetched_at_ms, v.raw)
+        }
+        Err(_) => {}
+    }
+    return (0, "")
+}
+
+fn openrouter_cache_is_fresh(fetched_at_ms: i64, now_ts_ms: i64) -> bool {
+    if fetched_at_ms <= 0 {
+        return false
+    }
+    let age = now_ts_ms - fetched_at_ms
+    if age < 0 {
+        return false
+    }
+    return age <= openrouter_cache_ttl_ms()
+}
+
+priv fn openrouter_cache_read(cache_path: str, now_ts_ms: i64) -> [ModelPrice] needs { fs } {
+    let mut rows: [ModelPrice] = []
+    if cache_path == "" {
+        return rows
+    }
+    match fs_read_text(cache_path) {
+        Ok(text) => {
+            let (fetched_at, raw) = openrouter_cache_decode(text)
+            if openrouter_cache_is_fresh(fetched_at, now_ts_ms) {
+                rows = parse_openrouter_pricing_json(raw)
+            }
+        }
+        Err(_) => {}
+    }
+    return rows
+}
+
+priv fn openrouter_cache_write(cache_path: str, now_ts_ms: i64, raw_models_json: str) needs { fs } {
+    if cache_path == "" {
+        return
+    }
+    let parent = billing_parent_dir(cache_path)
+    if parent != "" {
+        match fs_mkdir_all(parent) {
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    match fs_write_text(cache_path, openrouter_cache_encode(now_ts_ms, raw_models_json)) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+}
+
+fn load_or_fetch_openrouter_pricing() -> [ModelPrice] needs { fs, net, env, clock } {
+    let cache_path = openrouter_cache_path()
+    let now_ts = now_ms()
+    let cached = openrouter_cache_read(cache_path, now_ts)
+    if cached.len() > 0 {
+        return cached
+    }
+    let body = match http.get(openrouter_pricing_url()) {
+        Ok(resp) => {
+            if resp.status < 200 or resp.status >= 300 {
+                return []
+            }
+            resp.body
+        }
+        Err(_) => {
+            return []
+        }
+    }
+    let live = parse_openrouter_pricing_json(body)
+    if live.len() == 0 {
+        return []
+    }
+    openrouter_cache_write(cache_path, now_ts, body)
+    return live
+}
+
+fn lookup_model_price_live(provider_kind: str, model: str) -> Option<ModelPrice> needs { fs, net, env, clock } {
+    let live = load_or_fetch_openrouter_pricing()
+    if live.len() > 0 {
+        match lookup_model_price_in(live, provider_kind, model) {
+            Some(p) => {
+                return Some(p)
+            }
+            None => {}
+        }
+    }
+    return lookup_model_price(provider_kind, model)
+}
+
+fn resolve_usage_cost_micro_usd(usage_cost_micro_usd: i64, computed_cost_micro_usd: i64) -> i64 {
+    if usage_cost_micro_usd > 0 {
+        return usage_cost_micro_usd
+    }
+    return max(computed_cost_micro_usd, 0)
+}
+
+fn apply_reported_usage_cost(rec: ChargeRecord, usage_cost_micro_usd: i64) -> ChargeRecord {
+    let eff = resolve_usage_cost_micro_usd(usage_cost_micro_usd, rec.cost_micro_usd)
+    if eff == rec.cost_micro_usd {
+        return rec
+    }
+    return ChargeRecord(
+        billing_mode: rec.billing_mode,
+        provider: rec.provider,
+        model: rec.model,
+        price_version: rec.price_version,
+        pricing_known: true,
+        input_tokens: rec.input_tokens,
+        output_tokens: rec.output_tokens,
+        cache_read_tokens: rec.cache_read_tokens,
+        cache_write_tokens: rec.cache_write_tokens,
+        cost_micro_usd: eff,
+        note: "provider_reported_cost"
+    )
 }
 
 priv fn calc_charge_micro_usd(
