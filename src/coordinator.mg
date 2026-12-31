@@ -478,72 +478,68 @@ fn coord_acquire_provider_turn_ex(
     if want_hold <= 0 {
         return Err("invalid_lease_hold")
     }
-    let eff_wait_limit = if budget_wait_timeout_ms <= 0 { 30000 } else { budget_wait_timeout_ms }
     let t0 = now_ms()
-    let mut budget_wait_start: i64 = -1
+    let deadline = t0 + max(budget_wait_timeout_ms, 1)
+    let mut wait_id: i64 = 0
+    let mut wait_in_budget_q = false
     while true {
         let mut acquired = false
-        let mut waiting_inflight_budget = false
         let mut err_msg = ""
         let mut sid: i64 = 0
         let mut hold: i64 = 0
         let mut wait_ch: Option<chan<bool>> = None
-        let mut wait_id: i64 = 0
-        let mut wait_in_budget_q = false
         lock coord as mut c {
-            if c.budget.turns_used >= c.budget.max_turns {
-                err_msg = "max_turns_reached"
-            } else {
-                match compute_turn_hold(c.budget, want_hold) {
-                    Err(code) {
-                        if code == 6 {
-                            let now_chk = now_ms()
-                            if budget_wait_start >= 0 and now_chk - budget_wait_start >= eff_wait_limit {
-                                err_msg = "budget_exhausted"
-                            } else {
-                                waiting_inflight_budget = true
+            if wait_id > 0 {
+                if wait_in_budget_q {
+                    let _ = fifo_cancel(mut c.budget_waiters, wait_id)
+                } else {
+                    let _ = fifo_cancel(mut c.provider_waiters, wait_id)
+                }
+                if now_ms() >= deadline {
+                    err_msg = if wait_in_budget_q { "budget_exhausted" } else { "provider_permit_timeout" }
+                }
+            }
+            if err_msg == "" {
+                if c.budget.turns_used >= c.budget.max_turns {
+                    err_msg = "max_turns_reached"
+                } else {
+                    match compute_turn_hold(c.budget, want_hold) {
+                        Err(code) {
+                            if code == 6 {
                                 wait_in_budget_q = true
                                 let ch: chan<bool> = chan(1)
                                 wait_id = fifo_push_id(mut c.budget_waiters, ch)
                                 wait_ch = Some(ch)
+                            } else {
+                                err_msg = budget_err_msg(code)
                             }
-                        } else {
-                            err_msg = budget_err_msg(code)
                         }
-                    }
-                    Ok(h) {
-                        if try_acquire_provider(mut c.permits) {
-                            match reserve_turn(mut c.budget, h) {
-                                Ok(_) {
-                                    c.next_session_id = c.next_session_id + 1
-                                    sid = c.next_session_id
-                                    hold = h
-                                    acquired = true
+                        Ok(h) {
+                            if try_acquire_provider(mut c.permits) {
+                                match reserve_turn(mut c.budget, h) {
+                                    Ok(_) {
+                                        c.next_session_id = c.next_session_id + 1
+                                        sid = c.next_session_id
+                                        hold = h
+                                        acquired = true
+                                    }
+                                    Err(code) {
+                                        release_provider(mut c.permits)
+                                        err_msg = budget_err_msg(code)
+                                    }
                                 }
-                                Err(code) {
-                                    release_provider(mut c.permits)
-                                    err_msg = budget_err_msg(code)
-                                }
+                            } else {
+                                wait_in_budget_q = false
+                                let ch: chan<bool> = chan(1)
+                                wait_id = fifo_push_id(mut c.provider_waiters, ch)
+                                wait_ch = Some(ch)
                             }
-                        } else {
-                            let ch: chan<bool> = chan(1)
-                            wait_id = fifo_push_id(mut c.provider_waiters, ch)
-                            wait_ch = Some(ch)
                         }
                     }
                 }
             }
         }
         if err_msg != "" {
-            if wait_id > 0 {
-                lock coord as mut c {
-                    if wait_in_budget_q {
-                        let _ = fifo_cancel(mut c.budget_waiters, wait_id)
-                    } else {
-                        let _ = fifo_cancel(mut c.provider_waiters, wait_id)
-                    }
-                }
-            }
             return Err(err_msg)
         }
         if acquired {
@@ -561,35 +557,15 @@ fn coord_acquire_provider_turn_ex(
             }
             return Ok((open_turn_lease(sid, hold), wait_ms, hold))
         }
-        if waiting_inflight_budget {
-            let now = now_ms()
-            if budget_wait_start < 0 {
-                budget_wait_start = now
-            }
-            let elapsed = now - budget_wait_start
-            if elapsed >= eff_wait_limit {
-                if wait_id > 0 {
-                    lock coord as mut c {
-                        let _ = fifo_cancel(mut c.budget_waiters, wait_id)
-                    }
-                }
-                return Err("budget_exhausted")
-            }
-            let rem = max(eff_wait_limit - elapsed, 1)
-            match wait_ch {
-                Some(ch) {
+        match wait_ch {
+            Some(ch) {
+                let now = now_ms()
+                if now < deadline {
+                    let rem = max(deadline - now, 1)
                     let _ = recv_timeout(ch, rem)
                 }
-                None {}
             }
-        } else {
-            budget_wait_start = -1
-            match wait_ch {
-                Some(ch) {
-                    let _ = recv(ch)
-                }
-                None {}
-            }
+            None {}
         }
     }
     return Err("coordinator: unreachable")
@@ -610,14 +586,20 @@ fn coord_acquire_provider_turn_for_mode(
         return coord_acquire_provider_turn_ex(coord, want_hold, budget_wait_timeout_ms)
     }
     let t0 = now_ms()
+    let deadline = t0 + max(budget_wait_timeout_ms, 1)
+    let mut wait_id: i64 = 0
     while true {
         let mut acquired = false
         let mut err_msg = ""
         let mut sid: i64 = 0
         let mut wait_ch: Option<chan<bool>> = None
-        let mut wait_id: i64 = 0
         lock coord as mut c {
-            if c.budget.turns_used >= c.budget.max_turns {
+            if wait_id > 0 {
+                let _ = fifo_cancel(mut c.provider_waiters, wait_id)
+            }
+            if wait_id > 0 and now_ms() >= deadline {
+                err_msg = "provider_permit_timeout"
+            } else if c.budget.turns_used >= c.budget.max_turns {
                 err_msg = "max_turns_reached"
             } else if try_acquire_provider(mut c.permits) {
                 match reserve_turn_free(mut c.budget) {
@@ -638,11 +620,6 @@ fn coord_acquire_provider_turn_for_mode(
             }
         }
         if err_msg != "" {
-            if wait_id > 0 {
-                lock coord as mut c {
-                    let _ = fifo_cancel(mut c.provider_waiters, wait_id)
-                }
-            }
             return Err(err_msg)
         }
         if acquired {
@@ -651,7 +628,11 @@ fn coord_acquire_provider_turn_for_mode(
         }
         match wait_ch {
             Some(ch) {
-                let _ = recv(ch)
+                let now = now_ms()
+                if now < deadline {
+                    let rem = max(deadline - now, 1)
+                    let _ = recv_timeout(ch, rem)
+                }
             }
             None {}
         }
@@ -1005,38 +986,42 @@ fn coord_refinery_heartbeat(coord: Mutex<Coordinator>) needs { clock } {
 }
 
 fn coord_acquire_refinery_ex(coord: Mutex<Coordinator>, timeout_ms: i64) -> Result<i64, str> needs { clock, async } {
-    let eff_timeout = if timeout_ms <= 0 { 30000 } else { timeout_ms }
     let t0 = now_ms()
+    let deadline = t0 + max(timeout_ms, 1)
+    let mut wait_id: i64 = 0
     while true {
         let mut got = false
+        let mut expired = false
         let mut wait_ch: Option<chan<bool>> = None
-        let mut wait_id: i64 = 0
         lock coord as mut c {
-            got = try_acquire_refinery(mut c.permits)
-            if got {
-                c.refinery_heartbeat_ms = now_ms()
-            } else {
-                let ch: chan<bool> = chan(1)
-                wait_id = fifo_push_id(mut c.refinery_waiters, ch)
-                wait_ch = Some(ch)
+            if wait_id > 0 {
+                let _ = fifo_cancel(mut c.refinery_waiters, wait_id)
+                expired = now_ms() >= deadline
+            }
+            if not expired {
+                got = try_acquire_refinery(mut c.permits)
+                if got {
+                    c.refinery_heartbeat_ms = now_ms()
+                } else {
+                    let ch: chan<bool> = chan(1)
+                    wait_id = fifo_push_id(mut c.refinery_waiters, ch)
+                    wait_ch = Some(ch)
+                }
             }
         }
         if got {
             return Ok(max(now_ms() - t0, 0))
         }
-        let elapsed = now_ms() - t0
-        if elapsed >= eff_timeout {
-            if wait_id > 0 {
-                lock coord as mut c {
-                    let _ = fifo_cancel(mut c.refinery_waiters, wait_id)
-                }
-            }
+        if expired {
             return Err("refinery_permit_timeout")
         }
-        let rem = max(eff_timeout - elapsed, 1)
         match wait_ch {
             Some(ch) {
-                let _ = recv_timeout(ch, rem)
+                let now = now_ms()
+                if now < deadline {
+                    let rem = max(deadline - now, 1)
+                    let _ = recv_timeout(ch, rem)
+                }
             }
             None {}
         }

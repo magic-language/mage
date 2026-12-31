@@ -69,6 +69,28 @@ test "trace writer appends across sessions instead of truncating prior history" 
     let _ = fs_remove(path)
 }
 
+test "trace flush retries retained lines without carrying forward the error result" with fs, exec, rand, fake_clock(1000) {
+    let path = f"/tmp/mage_trace_retry_{rand_u64()}.jsonl"
+    let h = trace_new_with_run_id(path, "run_retry", 1000)?
+    tt_emit(h, 1, "openrouter", 500, 1000, 1200, 500)
+    tt_emit(h, 2, "openrouter", 600, 1200, 1400, 500)
+    assert fs_remove(path) == 0
+    fs_mkdir_all(path)?
+    assert trace_flush(h) == -1
+    assert trace_pending_count(h) == 2
+    assert trace_write_errors(h) == 1
+    let (exit_code, _, _) = exec_run("rmdir", [path], "/tmp", 1000)?
+    assert exit_code == 0
+    assert trace_flush(h) == 2
+    assert trace_pending_count(h) == 0
+    assert trace_flush(h) == 0
+    assert trace_write_errors(h) == 1
+    let lines = fs_read_text(path)?.lines()
+    assert lines.len() == 2
+    assert lines[0].contains("run_retry") and lines[1].contains("run_retry")
+    let _ = fs_remove(path)
+}
+
 test "trace summary computes weighted tps ignoring 1ms burst spikes" with fs, rand, fake_clock(2000) {
     let path = f"/tmp/mage_trace_weighted_tps_{rand_u64()}.jsonl"
     let h = trace_new_with_run_id(path, "run_tps", 2000)?
