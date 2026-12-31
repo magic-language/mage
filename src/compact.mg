@@ -62,13 +62,20 @@ fn compaction_threshold_tokens(cfg: CompactConfig) -> i64 {
 }
 
 fn needs_compaction(messages_json: [str], cfg: CompactConfig) -> bool {
-    if messages_json.len() <= cfg.keep_recent_messages + 1 {
+    if messages_json.len() <= 1 {
         return false
     }
     if cfg.context_limit_tokens > 100000000 {
         return false
     }
-    return estimate_messages_tokens(messages_json) >= compaction_threshold_tokens(cfg)
+    let est = estimate_messages_tokens(messages_json)
+    if est > cfg.context_limit_tokens {
+        return true
+    }
+    if messages_json.len() <= cfg.keep_recent_messages + 1 {
+        return false
+    }
+    return est >= compaction_threshold_tokens(cfg)
 }
 
 priv fn cmp_slice(t: str, start: i64, stop: i64) -> str {
@@ -250,6 +257,149 @@ priv fn cmp_build_summary(messages_json: [str], split_idx: i64, max_chars: i64) 
     return cmp_clip(body, max_chars)
 }
 
+priv fn cmp_truncate_tool_result_msg(msg_json: str, max_content_chars: i64) -> (str, bool) {
+    let raw = msg_json.trim()
+    let cap = if max_content_chars < 32 { 32 } else { max_content_chars }
+    if not json_valid(raw) {
+        return (msg_json, false)
+    }
+    let role = cmp_role_of(raw)
+    if role == "tool" {
+        let cid = match json_get_str(raw, "tool_call_id") {
+            Ok(s) => s
+            Err(_) => ""
+        }
+        let content = match json_get_str(raw, "content") {
+            Ok(s) => s
+            Err(_) => ""
+        }
+        if content.len() <= cap {
+            return (msg_json, false)
+        }
+        let clipped = cmp_clip(content, cap) + " [truncated_for_context_limit]"
+        return (f"{{\"role\":\"tool\",\"tool_call_id\":{json_escape(cid)},\"content\":{json_escape(clipped)}}}", true)
+    }
+    if raw.contains("\"type\":\"tool_result\"") {
+        match json_get_raw(raw, "content") {
+            Ok(arr_raw) {
+                match json_array_items(arr_raw) {
+                    Ok(items) {
+                        let mut changed = false
+                        let sb = StrBuf.new(256)
+                        sb.push("{\"role\":\"user\",\"content\":[")
+                        let mut i: i64 = 0
+                        while i < items.len() {
+                            if i > 0 {
+                                sb.push(",")
+                            }
+                            let it = items[i]
+                            let kind = match json_get_str(it, "type") {
+                                Ok(s) => s
+                                Err(_) => ""
+                            }
+                            if kind == "tool_result" {
+                                let tid = match json_get_str(it, "tool_use_id") {
+                                    Ok(s) => s
+                                    Err(_) => ""
+                                }
+                                let c = match json_get_str(it, "content") {
+                                    Ok(s) => s
+                                    Err(_) => ""
+                                }
+                                if c.len() > cap {
+                                    let clipped = cmp_clip(c, cap) + " [truncated_for_context_limit]"
+                                    sb.push(f"{{\"type\":\"tool_result\",\"tool_use_id\":{json_escape(tid)},\"content\":{json_escape(clipped)}}}")
+                                    changed = true
+                                } else {
+                                    sb.push(it)
+                                }
+                            } else {
+                                sb.push(it)
+                            }
+                            i += 1
+                        }
+                        sb.push("]}")
+                        if changed {
+                            return (sb.to_str(), true)
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return (msg_json, false)
+}
+
+priv fn cmp_truncate_generic_msg(msg_json: str, max_content_chars: i64) -> (str, bool) {
+    let raw = msg_json.trim()
+    let cap = if max_content_chars < 32 { 32 } else { max_content_chars }
+    if not json_valid(raw) {
+        return (msg_json, false)
+    }
+    if cmp_has_tool_call(raw) or cmp_has_tool_result(raw) {
+        return (msg_json, false)
+    }
+    let role = cmp_role_of(raw)
+    let content = match json_get_str(raw, "content") {
+        Ok(s) => s
+        Err(_) => return (msg_json, false)
+    }
+    if content.len() <= cap {
+        return (msg_json, false)
+    }
+    let clipped = cmp_clip(content, cap) + " [truncated_for_context_limit]"
+    return (f"{{\"role\":{json_escape(role)},\"content\":{json_escape(clipped)}}}", true)
+}
+
+priv fn cmp_enforce_upper_bound(msgs: [str], cfg: CompactConfig) -> ([str], bool) {
+    let mut cur: [str] = []
+    for m in msgs {
+        cur.push(m)
+    }
+    let mut changed = false
+    if estimate_messages_tokens(cur) <= cfg.context_limit_tokens {
+        return (cur, false)
+    }
+    let mut caps: [i64] = [2048, 512, 128, 48]
+    for cap in caps {
+        if estimate_messages_tokens(cur) <= cfg.context_limit_tokens {
+            break
+        }
+        let mut i: i64 = 1
+        while i < cur.len() {
+            if estimate_messages_tokens(cur) <= cfg.context_limit_tokens {
+                break
+            }
+            let (nm, did) = cmp_truncate_tool_result_msg(cur[i], cap)
+            if did {
+                cur[i] = nm
+                changed = true
+            }
+            i += 1
+        }
+    }
+    for cap in caps {
+        if estimate_messages_tokens(cur) <= cfg.context_limit_tokens {
+            break
+        }
+        let mut i: i64 = 1
+        while i < cur.len() {
+            if estimate_messages_tokens(cur) <= cfg.context_limit_tokens {
+                break
+            }
+            let (nm, did) = cmp_truncate_generic_msg(cur[i], cap)
+            if did {
+                cur[i] = nm
+                changed = true
+            }
+            i += 1
+        }
+    }
+    return (cur, changed)
+}
+
 fn compact_messages(messages_json: [str], cfg: CompactConfig) -> CompactResult {
     let tok_before = estimate_messages_tokens(messages_json)
     let orig_len = messages_json.len()
@@ -274,35 +424,42 @@ fn compact_messages(messages_json: [str], cfg: CompactConfig) -> CompactResult {
         split_idx -= 1
     }
     let dropped = split_idx - 1
-    if dropped <= 0 {
-        return CompactResult(
-            compacted: false,
-            messages_json: messages_json,
-            original_count: orig_len,
-            compacted_count: orig_len,
-            dropped_count: 0,
-            tokens_before: tok_before,
-            tokens_after: tok_before,
-            summary_text: ""
-        )
-    }
-    let summary_text = cmp_build_summary(messages_json, split_idx, cfg.max_summary_chars)
-    let summary_msg = f"{{\"role\":\"user\",\"content\":{json_escape(summary_text)}}}"
     let mut out: [str] = []
-    out.push(messages_json[0])
-    out.push(summary_msg)
-    let mut j = split_idx
-    while j < orig_len {
-        out.push(messages_json[j])
-        j += 1
+    let mut summary_text = ""
+    let mut did_compact = false
+    if dropped > 0 {
+        summary_text = cmp_build_summary(messages_json, split_idx, cfg.max_summary_chars)
+        let summary_msg = f"{{\"role\":\"user\",\"content\":{json_escape(summary_text)}}}"
+        out.push(messages_json[0])
+        out.push(summary_msg)
+        let mut j = split_idx
+        while j < orig_len {
+            out.push(messages_json[j])
+            j += 1
+        }
+        did_compact = true
+    } else {
+        for m in messages_json {
+            out.push(m)
+        }
+    }
+    if estimate_messages_tokens(out) > cfg.context_limit_tokens {
+        let (bounded, did_trunc) = cmp_enforce_upper_bound(out, cfg)
+        if did_trunc {
+            out = bounded
+            did_compact = true
+            if summary_text == "" {
+                summary_text = "[compacted_history]\nTruncated oversized messages to enforce context limit."
+            }
+        }
     }
     let tok_after = estimate_messages_tokens(out)
     return CompactResult(
-        compacted: true,
+        compacted: did_compact,
         messages_json: out,
         original_count: orig_len,
         compacted_count: out.len(),
-        dropped_count: dropped,
+        dropped_count: if dropped > 0 { dropped } else { 0 },
         tokens_before: tok_before,
         tokens_after: tok_after,
         summary_text: summary_text

@@ -6,6 +6,7 @@ struct CanonicalMessage {
     content: str
     tool_call_id: str
     tool_calls: [ToolCall]
+    continuation: [str]
 }
 
 struct CanonicalToolSpec {
@@ -32,6 +33,7 @@ struct TurnResult {
     stop_reason: str
     assistant_text: str
     tool_calls: [ToolCall]
+    continuation: [str]
     usage: TokenUsage
     ttft_ms: i64
     total_ms: i64
@@ -117,10 +119,10 @@ fn normalize_protocol(protocol: str, base_url: str) -> str {
         return p
     }
     let u = base_url.trim().to_lower()
-    if u.contains("anthropic") {
+    if u.contains("anthropic") or u.ends_with("/messages") {
         return "anthropic_messages"
     }
-    if u.contains("generativelanguage.googleapis.com") {
+    if u.contains("generativelanguage.googleapis.com") or u.contains(":generatecontent") or u.contains("/v1beta/models") {
         return "gemini"
     }
     if u.contains("/responses") {
@@ -254,6 +256,12 @@ priv fn responses_input_json(messages: [CanonicalMessage]) -> str {
         if r == "tool" {
             parts.push(f"{{\"type\":\"function_call_output\",\"call_id\":{json_escape(m.tool_call_id)},\"output\":{json_escape(m.content)}}}")
         } else if r == "assistant" {
+            for citem in m.continuation {
+                let ct = citem.trim()
+                if ct != "" and json_valid(ct) {
+                    parts.push(ct)
+                }
+            }
             if m.content.trim() != "" {
                 parts.push(f"{{\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{json_escape(m.content)}}}]}}")
             }
@@ -270,10 +278,18 @@ priv fn responses_input_json(messages: [CanonicalMessage]) -> str {
 
 priv fn anthropic_messages_json(messages: [CanonicalMessage]) -> str {
     let mut parts: [str] = []
-    for m in messages {
+    let mut i: i64 = 0
+    while i < messages.len() {
+        let m = messages[i]
         let r = m.role.trim().to_lower()
         if r == "tool" {
-            parts.push(f"{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":{json_escape(m.tool_call_id)},\"content\":{json_escape(m.content)}}}]}}")
+            let mut tr_blocks: [str] = []
+            while i < messages.len() and messages[i].role.trim().to_lower() == "tool" {
+                let tm = messages[i]
+                tr_blocks.push(f"{{\"type\":\"tool_result\",\"tool_use_id\":{json_escape(tm.tool_call_id)},\"content\":{json_escape(tm.content)}}}")
+                i += 1
+            }
+            parts.push(f"{{\"role\":\"user\",\"content\":{join_json_arr(tr_blocks)}}}")
         } else if r == "assistant" {
             let sb = StrBuf.new(256)
             sb.push("{\"role\":\"assistant\",\"content\":[")
@@ -295,8 +311,10 @@ priv fn anthropic_messages_json(messages: [CanonicalMessage]) -> str {
             }
             sb.push("]}")
             parts.push(sb.to_str())
+            i += 1
         } else {
             parts.push(f"{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":{json_escape(m.content)}}}]}}")
+            i += 1
         }
     }
     return join_json_arr(parts)
@@ -308,11 +326,24 @@ priv fn gemini_parts_for_user(content: str) -> str {
 
 priv fn gemini_contents_json(messages: [CanonicalMessage]) -> str {
     let mut parts: [str] = []
-    for m in messages {
+    let mut id_to_name: Map<str, str> = {}
+    let mut i: i64 = 0
+    while i < messages.len() {
+        let m = messages[i]
         let r = m.role.trim().to_lower()
         if r == "tool" {
-            let nm = if m.tool_call_id.trim() != "" { m.tool_call_id.trim() } else { "tool" }
-            parts.push(f"{{\"role\":\"user\",\"parts\":[{{\"functionResponse\":{{\"name\":{json_escape(nm)},\"response\":{{\"content\":{json_escape(m.content)}}}}}}}]}}")
+            let mut resp_parts: [str] = []
+            while i < messages.len() and messages[i].role.trim().to_lower() == "tool" {
+                let tm = messages[i]
+                let cid = tm.tool_call_id.trim()
+                let nm = match id_to_name.get(cid) {
+                    Some(mapped) => mapped
+                    None => if cid != "" { cid } else { "tool" }
+                }
+                resp_parts.push(f"{{\"functionResponse\":{{\"name\":{json_escape(nm)},\"response\":{{\"content\":{json_escape(tm.content)}}}}}}}")
+                i += 1
+            }
+            parts.push(f"{{\"role\":\"user\",\"parts\":{join_json_arr(resp_parts)}}}")
         } else if r == "assistant" {
             let sb = StrBuf.new(256)
             sb.push("{\"role\":\"model\",\"parts\":[")
@@ -322,6 +353,9 @@ priv fn gemini_contents_json(messages: [CanonicalMessage]) -> str {
                 first = false
             }
             for tc in m.tool_calls {
+                if tc.id.trim() != "" and tc.name.trim() != "" {
+                    id_to_name.set(tc.id.trim(), tc.name.trim())
+                }
                 if not first {
                     sb.push(",")
                 }
@@ -334,8 +368,10 @@ priv fn gemini_contents_json(messages: [CanonicalMessage]) -> str {
             }
             sb.push("]}")
             parts.push(sb.to_str())
+            i += 1
         } else {
             parts.push(f"{{\"role\":\"user\",\"parts\":{gemini_parts_for_user(m.content)}}}")
+            i += 1
         }
     }
     return join_json_arr(parts)
@@ -345,7 +381,7 @@ priv fn adapter_ignore_json(provider_ignore: [str]) -> str {
     let mut clean: [str] = []
     for p in provider_ignore {
         let tr = p.trim()
-        if tr != "" {
+        if tr != "" and not tr.contains("|") and not tr.contains("::") {
             clean.push(json_escape(tr))
         }
     }
@@ -465,6 +501,40 @@ priv fn clamp_usage(v: i64) -> i64 {
     return clamp(v, 0, 100000000)
 }
 
+priv fn make_turn_result_ex(
+    protocol: str,
+    provider_name: str,
+    model: str,
+    stop_reason: str,
+    assistant_text: str,
+    tool_calls: [ToolCall],
+    continuation: [str],
+    usage: TokenUsage,
+    cache_hit_pct: i64,
+    elapsed_ms: i64,
+    http_status: i64,
+    was_streamed: bool
+) -> TurnResult {
+    let total_ms = max(elapsed_ms, 1)
+    let decode_ms = max(total_ms, 1)
+    return TurnResult(
+        protocol: protocol,
+        provider_name: provider_name,
+        model: model,
+        stop_reason: stop_reason,
+        assistant_text: assistant_text,
+        tool_calls: tool_calls,
+        continuation: continuation,
+        usage: usage,
+        ttft_ms: total_ms,
+        total_ms: total_ms,
+        decode_tps: compute_decode_tps(usage.output_tokens, decode_ms),
+        cache_hit_pct: clamp(cache_hit_pct, 0, 100),
+        http_status: http_status,
+        was_streamed: was_streamed
+    )
+}
+
 priv fn make_turn_result(
     protocol: str,
     provider_name: str,
@@ -477,23 +547,66 @@ priv fn make_turn_result(
     elapsed_ms: i64,
     http_status: i64
 ) -> TurnResult {
-    let total_ms = max(elapsed_ms, 1)
-    let decode_ms = max(total_ms, 1)
-    return TurnResult(
-        protocol: protocol,
-        provider_name: provider_name,
-        model: model,
-        stop_reason: stop_reason,
-        assistant_text: assistant_text,
-        tool_calls: tool_calls,
-        usage: usage,
-        ttft_ms: total_ms,
-        total_ms: total_ms,
-        decode_tps: compute_decode_tps(usage.output_tokens, decode_ms),
-        cache_hit_pct: clamp(cache_hit_pct, 0, 100),
-        http_status: http_status,
-        was_streamed: false
+    return make_turn_result_ex(
+        protocol,
+        provider_name,
+        model,
+        stop_reason,
+        assistant_text,
+        tool_calls,
+        [],
+        usage,
+        cache_hit_pct,
+        elapsed_ms,
+        http_status,
+        false
     )
+}
+
+priv fn parse_responses_sse_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    let mut completed_resp = ""
+    let mut output_items: [str] = []
+    let mut stop_reason = "stop"
+    for raw_line in body.lines() {
+        let line = raw_line.trim()
+        if not line.starts_with("data:") {
+            continue
+        }
+        let payload = line[5..].trim()
+        if payload == "" or payload == "[DONE]" {
+            continue
+        }
+        if not json_valid(payload) {
+            return Err("adapters: responses sse malformed json event")
+        }
+        let ev_type = j_str_or(payload, "type", "")
+        if ev_type == "response.completed" or ev_type == "response.incomplete" {
+            let resp_obj = j_raw_or(payload, "response", "")
+            if resp_obj != "" and json_valid(resp_obj) {
+                completed_resp = resp_obj
+            }
+            if ev_type == "response.incomplete" {
+                stop_reason = "length"
+            }
+        } else if ev_type == "response.output_item.done" {
+            let item_obj = j_raw_or(payload, "item", "")
+            if item_obj != "" and json_valid(item_obj) {
+                output_items.push(item_obj)
+            }
+        }
+    }
+    if completed_resp != "" {
+        let mut r = parse_responses_result(provider_name, model, completed_resp, elapsed_ms)?
+        r.was_streamed = true
+        return Ok(r)
+    }
+    if output_items.len() == 0 {
+        return Err("adapters: responses sse stream contained no output items")
+    }
+    let synthetic = f"{{\"status\":{json_escape(if stop_reason == "length" { "incomplete" } else { "completed" })},\"output\":{join_json_arr(output_items)},\"usage\":{{}}}}"
+    let mut r2 = parse_responses_result(provider_name, model, synthetic, elapsed_ms)?
+    r2.was_streamed = true
+    return Ok(r2)
 }
 
 priv fn parse_responses_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
@@ -504,9 +617,14 @@ priv fn parse_responses_result(provider_name: str, model: str, body: str, elapse
     }
     let text_buf = StrBuf.new(256)
     let mut calls: [ToolCall] = []
+    let mut continuation: [str] = []
     for it in items {
         let kind = j_str_or(it, "type", "")
-        if kind == "message" {
+        if kind == "reasoning" {
+            if json_valid(it) {
+                continuation.push(it)
+            }
+        } else if kind == "message" {
             let content_raw = j_raw_or(it, "content", "[]")
             match json_array_items(content_raw) {
                 Ok(parts) {
@@ -538,6 +656,8 @@ priv fn parse_responses_result(provider_name: str, model: str, body: str, elapse
                 text_buf.push("\n")
             }
             text_buf.push(t)
+        } else if kind != "" and json_valid(it) {
+            continuation.push(it)
         }
     }
     let mut stop_reason = j_str_or(body, "status", "completed")
@@ -557,17 +677,19 @@ priv fn parse_responses_result(provider_name: str, model: str, body: str, elapse
         Err(_) {}
     }
     let hit_pct = compute_openai_cache_hit_pct(inp, cached)
-    return Ok(make_turn_result(
+    return Ok(make_turn_result_ex(
         "openai_responses",
         provider_name,
         model,
         stop_reason,
         text_buf.to_str(),
         calls,
+        continuation,
         TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: cached, cache_write_tokens: 0),
         hit_pct,
         elapsed_ms,
-        200
+        200,
+        false
     ))
 }
 
@@ -620,9 +742,16 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
         Err(_) {}
     }
     let hit_pct = compute_openai_cache_hit_pct(inp, cached)
+    let mut eff_provider = provider_name
+    if protocol == "openrouter" {
+        let up = j_str_or(body, "provider", "").trim()
+        if up != "" {
+            eff_provider = up
+        }
+    }
     return Ok(make_turn_result(
         protocol,
-        provider_name,
+        eff_provider,
         model,
         stop_reason,
         text,
@@ -754,6 +883,12 @@ fn parse_adapter_response_body(
     if trimmed == "" {
         return Err("adapters: empty response body")
     }
+    if proto == "openai_responses" and (trimmed.starts_with("event:") or trimmed.starts_with("data:")) {
+        return parse_responses_sse_result(provider_name, model, trimmed, elapsed_ms)
+    }
+    if proto == "cli_bridge" {
+        return parse_cli_result_ex("cli_bridge", provider_name, model, trimmed, elapsed_ms, true)
+    }
     if not json_valid(trimmed) {
         let clip = if trimmed.len() > 200 { trimmed[..200] } else { trimmed }
         return Err(f"adapters: invalid json response: {clip}")
@@ -778,15 +913,146 @@ fn parse_adapter_response_body(
     if proto == "openai_chat" or proto == "openrouter" or proto == "local" {
         return parse_chat_result(proto, provider_name, model, trimmed, elapsed_ms)
     }
-    if proto == "cli_bridge" {
-        return parse_cli_result("cli_bridge", provider_name, model, trimmed, elapsed_ms)
-    }
     return Err(f"adapters: unknown protocol `{proto}`")
 }
 
-priv fn parse_cli_result(protocol: str, provider_name: str, model: str, raw: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+priv fn extract_item_agent_text(item_obj: str) -> str {
+    let direct = j_str_or(item_obj, "text", "").trim()
+    if direct != "" {
+        return direct
+    }
+    let msg = j_str_or(item_obj, "message", "").trim()
+    if msg != "" {
+        return msg
+    }
+    let content_raw = j_raw_or(item_obj, "content", "")
+    if content_raw.trim().starts_with("[") {
+        match json_array_items(content_raw) {
+            Ok(parts) {
+                let sb = StrBuf.new(128)
+                for p in parts {
+                    let pt = j_str_or(p, "text", "").trim()
+                    if pt != "" {
+                        if sb.len() > 0 {
+                            sb.push("\n")
+                        }
+                        sb.push(pt)
+                    }
+                }
+                return sb.to_str()
+            }
+            Err(_) {}
+        }
+    }
+    return j_str_or(item_obj, "content", "").trim()
+}
+
+fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms: i64) -> Result<TurnResult, str> {
     let trimmed = raw.trim()
-    if trimmed != "" and json_valid(trimmed) {
+    if trimmed == "" {
+        return Err("adapters: codex cli jsonl output is empty")
+    }
+    let mut final_text = ""
+    let mut found_agent_msg = false
+    let mut parsed_lines: i64 = 0
+    let mut inp: i64 = 0
+    let mut outp: i64 = 0
+    let mut cached: i64 = 0
+    let mut stop_reason = "stop"
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim()
+        if line == "" {
+            continue
+        }
+        if not json_valid(line) {
+            let clip = if line.len() > 160 { line[..160] } else { line }
+            return Err(f"adapters: unparseable codex jsonl line: {clip}")
+        }
+        parsed_lines += 1
+        let ev_type = j_str_or(line, "type", "")
+        if ev_type == "error" or ev_type == "turn.failed" {
+            let err_obj = j_raw_or(line, "error", "")
+            let err_msg = if err_obj != "" and json_valid(err_obj) {
+                j_str_or(err_obj, "message", err_obj)
+            } else {
+                j_str_or(line, "message", line)
+            }
+            return Err(f"adapters: codex jsonl error event: {err_msg}")
+        }
+        if ev_type == "item.completed" or ev_type == "item.updated" {
+            let item_obj = j_raw_or(line, "item", "")
+            if item_obj != "" and json_valid(item_obj) {
+                let itype = j_str_or(item_obj, "type", "")
+                if itype == "agent_message" or itype == "message" or itype == "assistant_message" {
+                    let txt = extract_item_agent_text(item_obj)
+                    if txt != "" {
+                        final_text = txt
+                        found_agent_msg = true
+                    }
+                }
+            }
+        } else if ev_type == "turn.completed" or ev_type == "response.completed" {
+            let usage_obj = j_raw_or(line, "usage", "{}")
+            if usage_obj != "" and json_valid(usage_obj) {
+                inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", inp))
+                outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", outp))
+                cached = clamp_usage(j_i64_or(usage_obj, "cached_input_tokens", j_i64_or(usage_obj, "cached_tokens", cached)))
+            }
+            let st = j_str_or(line, "status", "")
+            if st == "incomplete" {
+                stop_reason = "length"
+            }
+        } else if ev_type == "agent_message" {
+            let txt = extract_item_agent_text(line)
+            if txt != "" {
+                final_text = txt
+                found_agent_msg = true
+            }
+        }
+    }
+    if parsed_lines == 0 or not found_agent_msg {
+        return Err("adapters: codex jsonl stream contained no agent_message item")
+    }
+    let hit_pct = compute_openai_cache_hit_pct(inp, cached)
+    return Ok(make_turn_result(
+        "cli_bridge",
+        provider_name,
+        model,
+        stop_reason,
+        final_text,
+        [],
+        TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: cached, cache_write_tokens: 0),
+        hit_pct,
+        elapsed_ms,
+        200
+    ))
+}
+
+priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: str, elapsed_ms: i64, strict_json: bool) -> Result<TurnResult, str> {
+    let trimmed = raw.trim()
+    if trimmed == "" {
+        return Err("adapters: empty cli_bridge output")
+    }
+    if trimmed.contains("\n") {
+        let mut has_json_lines = false
+        for ln in trimmed.lines() {
+            let t = ln.trim()
+            if t != "" {
+                if t.starts_with("{") {
+                    has_json_lines = true
+                }
+                break
+            }
+        }
+        if has_json_lines {
+            return parse_codex_jsonl_result(provider_name, model, trimmed, elapsed_ms)
+        }
+    }
+    if json_valid(trimmed) {
+        let ev_type = j_str_or(trimmed, "type", "")
+        if ev_type == "item.completed" or ev_type == "turn.completed" or ev_type == "turn.failed" or ev_type == "error" or ev_type == "agent_message" {
+            return parse_codex_jsonl_result(provider_name, model, trimmed, elapsed_ms)
+        }
         if json_valid(j_raw_or(trimmed, "output", "notjson")) {
             let inner = j_raw_or(trimmed, "output", "")
             if inner != "" and inner != "notjson" {
@@ -817,7 +1083,11 @@ priv fn parse_cli_result(protocol: str, provider_name: str, model: str, raw: str
             }
         }
         match parse_any_json_result(protocol, provider_name, model, trimmed, elapsed_ms) {
-            Ok(r) => return Ok(r)
+            Ok(r) {
+                if r.assistant_text != "" or r.tool_calls.len() > 0 {
+                    return Ok(r)
+                }
+            }
             Err(_) {}
         }
         let text = j_str_or(trimmed, "summary", j_str_or(trimmed, "text", j_str_or(trimmed, "result", j_str_or(trimmed, "response", ""))))
@@ -835,6 +1105,12 @@ priv fn parse_cli_result(protocol: str, provider_name: str, model: str, raw: str
                 200
             ))
         }
+        if strict_json {
+            return Err("adapters: cli_bridge json output missing recognizable text or tool calls")
+        }
+    } else if strict_json {
+        let clip = if trimmed.len() > 160 { trimmed[..160] } else { trimmed }
+        return Err(f"adapters: expected json cli_bridge output, got non-json: {clip}")
     }
     let outp = clamp_usage(i64(trimmed.len() / 4))
     return Ok(make_turn_result(
@@ -849,6 +1125,10 @@ priv fn parse_cli_result(protocol: str, provider_name: str, model: str, raw: str
         elapsed_ms,
         200
     ))
+}
+
+priv fn parse_cli_result(protocol: str, provider_name: str, model: str, raw: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    return parse_cli_result_ex(protocol, provider_name, model, raw, elapsed_ms, false)
 }
 
 priv fn parse_any_json_result(protocol: str, provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
@@ -949,6 +1229,10 @@ fn cli_bridge_argv(route: ModelRoute, req: TurnRequest) -> (str, [str]) {
     if base == "codex" {
         args.push("exec")
         args.push("--json")
+        if route.model.trim() != "" {
+            args.push("--model")
+            args.push(route.model.trim())
+        }
         args.push(prompt)
     } else if base == "claude" or base == "gemini" {
         args.push("-p")
@@ -964,6 +1248,7 @@ fn cli_bridge_argv(route: ModelRoute, req: TurnRequest) -> (str, [str]) {
 fn run_cli_bridge(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, ProviderError> needs { exec, fs, clock, env } {
     let t0 = now_ms()
     let (bin, args) = cli_bridge_argv(route, req)
+    let base = cli_bin_base(bin).to_lower()
     let prompt = cli_prompt_text(req)
     let workdir = if req.workdir.trim() != "" { req.workdir.trim() } else { "." }
     let eff_timeout = if req.timeout_ms <= 0 { 60000 } else { clamp(req.timeout_ms, 100, 600000) }
@@ -1012,7 +1297,14 @@ fn run_cli_bridge(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, Pro
                 ))
             }
             let elapsed = max(t1 - t0, 1)
-            match parse_cli_result("cli_bridge", route.provider, route.model, stdout, elapsed) {
+            let parsed = if base == "codex" {
+                parse_codex_jsonl_result(route.provider, route.model, stdout, elapsed)
+            } else if base == "claude" or base == "gemini" {
+                parse_cli_result_ex("cli_bridge", route.provider, route.model, stdout, elapsed, true)
+            } else {
+                parse_cli_result_ex("cli_bridge", route.provider, route.model, stdout, elapsed, false)
+            }
+            match parsed {
                 Ok(r) => return Ok(r)
                 Err(e) => return Err(ProviderError(
                     kind: "ambiguous_transport",

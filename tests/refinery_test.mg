@@ -35,6 +35,7 @@ test "refinery scaffold compiles" {
         tree_sha: "tree123",
         head_sha: "head123",
         verify_cmd: "true",
+        verify_status: "passed",
         verify_passed: true,
         verify_exit_code: 0,
         checked_at_ms: 1000
@@ -47,11 +48,23 @@ test "refinery scaffold compiles" {
         tree_sha: "tree123",
         head_sha: "head123",
         verify_cmd: "false",
+        verify_status: "failed",
         verify_passed: false,
         verify_exit_code: 1,
         checked_at_ms: 1000
     )
     assert not evidence_matches_rev(ev_bad, "head123", "tree123")
+    let ev_unverified = RevisionEvidence(
+        task_id: "t1",
+        tree_sha: "tree123",
+        head_sha: "head123",
+        verify_cmd: "",
+        verify_status: "unverified",
+        verify_passed: false,
+        verify_exit_code: -1,
+        checked_at_ms: 1000
+    )
+    assert not evidence_matches_rev(ev_unverified, "head123", "tree123")
 }
 
 test "isolated merge succeeds, verifies, advances base branch and cleans up" with fs, exec, rand, fake_clock(2000) {

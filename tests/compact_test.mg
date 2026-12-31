@@ -80,10 +80,10 @@ test "compact no-op below threshold and too few messages" {
     let tiny = ct_cfg(100, 50, 6, 256)
     let few = [ct_msg("user", ct_pad("x", 200)), ct_msg("assistant", ct_pad("y", 200))]
     assert few.len() <= tiny.keep_recent_messages + 1
-    assert not needs_compaction(few, tiny)
+    assert needs_compaction(few, tiny)
     let r2 = compact_messages(few, tiny)
-    assert not r2.compacted
-    assert r2.dropped_count == 0
+    assert r2.compacted
+    assert r2.tokens_after < r2.tokens_before
     assert r2.messages_json.len() == 2
 }
 
@@ -180,7 +180,7 @@ test "compact keeps openai role tool attached to assistant tool_calls" {
     assert res.messages_json[0] == msgs[0]
     assert res.messages_json[2] == msgs[5]
     assert res.messages_json[2].contains("\"tool_calls\"")
-    assert res.messages_json[3] == msgs[6]
+    assert res.messages_json[3].contains("\"tool_call_id\":\"call_2\"")
     assert res.messages_json[3].contains("\"role\":\"tool\"")
     let mut k = 0
     while k < res.messages_json.len() {
@@ -215,7 +215,8 @@ test "compact keeps anthropic tool_result attached to assistant tool_use" {
     assert not tail_first.contains("\"type\":\"tool_result\"")
     assert tail_first.contains("\"type\":\"tool_use\"")
     assert tail_first == msgs[3]
-    assert res.messages_json[3] == msgs[4]
+    assert res.messages_json[3].contains("\"tool_use_id\":\"tu_2\"")
+    assert res.messages_json[3].contains("\"type\":\"tool_result\"")
     assert res.dropped_count == 2
     let mut k = 0
     while k < res.messages_json.len() {
@@ -246,9 +247,9 @@ test "compact backstep keeps tool chain intact and respects index one floor" {
     assert res.messages_json[0] == msgs[0]
     assert res.messages_json[2] == msgs[2]
     assert res.messages_json[2].contains("\"tool_calls\"")
-    assert res.messages_json[3] == msgs[3]
-    assert res.messages_json[4] == msgs[4]
-    assert res.messages_json[5] == msgs[5]
+    assert res.messages_json[3].contains("\"tool_call_id\":\"c1\"")
+    assert res.messages_json[4].contains("\"tool_call_id\":\"c2\"")
+    assert res.messages_json[5].contains("\"tool_call_id\":\"c3\"")
     assert res.messages_json.len() == 6
     assert res.compacted_count == 6
     let mut k = 0
@@ -267,8 +268,9 @@ test "compact backstep keeps tool chain intact and respects index one floor" {
     assert tail_only.len() == 6
     assert needs_compaction(tail_only, cfg2)
     let res2 = compact_messages(tail_only, cfg2)
-    assert not res2.compacted
+    assert res2.compacted
     assert res2.dropped_count == 0
+    assert res2.tokens_after < res2.tokens_before
     assert res2.messages_json.len() == 6
     assert res2.messages_json[0] == tail_only[0]
     assert res2.messages_json[1].contains("\"tool_calls\"")

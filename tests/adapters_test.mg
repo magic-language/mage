@@ -4,14 +4,15 @@ import ../src/adapters
 
 priv fn sample_messages() -> [CanonicalMessage] {
     return [
-        CanonicalMessage(role: "user", content: "Inspect main.mg", tool_call_id: "", tool_calls: []),
+        CanonicalMessage(role: "user", content: "Inspect main.mg", tool_call_id: "", tool_calls: [], continuation: []),
         CanonicalMessage(
             role: "assistant",
             content: "Reading file",
             tool_call_id: "",
-            tool_calls: [ToolCall(id: "call_1", name: "read", input_json: "{\"path\":\"src/main.mg\"}")]
+            tool_calls: [ToolCall(id: "call_1", name: "read", input_json: "{\"path\":\"src/main.mg\"}")],
+            continuation: []
         ),
-        CanonicalMessage(role: "tool", content: "1:ab|fn main() {}", tool_call_id: "call_1", tool_calls: [])
+        CanonicalMessage(role: "tool", content: "1:ab|fn main() {}", tool_call_id: "call_1", tool_calls: [], continuation: [])
     ]
 }
 
@@ -240,10 +241,12 @@ test "adapters cli_bridge argv construction and output parsing" {
     )
     let (cx_bin, cx_args) = cli_bridge_argv(codex_route, req)
     assert cx_bin == "/usr/local/bin/codex"
-    assert cx_args.len() == 3
+    assert cx_args.len() == 5
     assert cx_args[0] == "exec"
     assert cx_args[1] == "--json"
-    assert cx_args[2].contains("Inspect main.mg")
+    assert cx_args[2] == "--model"
+    assert cx_args[3] == "gpt-5"
+    assert cx_args[4].contains("Inspect main.mg")
 
     let claude_route = ModelRoute(
         name: "cl",
@@ -302,7 +305,7 @@ test "adapters run_cli_bridge executes a subprocess and parses json output" with
     )
     let req = TurnRequest(
         system_prompt: "",
-        messages: [CanonicalMessage(role: "user", content: "hello-bridge", tool_call_id: "", tool_calls: [])],
+        messages: [CanonicalMessage(role: "user", content: "hello-bridge", tool_call_id: "", tool_calls: [], continuation: [])],
         tools: [],
         max_tokens: 1024,
         timeout_ms: 5000,

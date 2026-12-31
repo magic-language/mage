@@ -889,11 +889,12 @@ test "loop_guard normalizes artifact/spill_path and transport retry forfeit does
     assert record_failure(mut hist, k2) == 1
     assert record_failure(mut hist, k2) == 2
 
-    assert not should_block_run_for_progress(true, false, 0, 2)
-    assert should_block_run_for_progress(true, false, 0, 3)
-    assert not should_block_run_for_progress(true, false, 1, 3)
-    assert not should_block_run_for_progress(true, true, 0, 5)
-    assert not should_block_run_for_progress(false, false, 0, 5)
+    assert not should_block_run_for_progress(true, false, 0, 4)
+    assert should_block_run_for_progress(true, false, 0, 5)
+    assert not should_block_run_for_progress(true, false, 1, 5)
+    assert not should_block_run_for_progress(true, true, 0, 6)
+    assert not should_block_run_for_progress(false, false, 0, 9)
+    assert should_block_run_for_progress(false, false, 0, 10)
 
     let coord = coordinator_new(50000, 2, 2, 2, 2)?
     let (l_retry, _) = coord_acquire_provider_turn(coord, 3000)?
@@ -917,10 +918,11 @@ test "loop_guard normalizes artifact/spill_path and transport retry forfeit does
 
 priv fn mock_progress_guard_server(srv: i64, report_ch: chan<str>) needs { net, async } {
     let mut saw_preload = false
-    let mut saw_progress_guard = false
+    let mut saw_progress_warn = false
+    let mut saw_progress_block = false
     let mut saw_write_ok = false
     let mut turn: i64 = 1
-    while turn <= 6 {
+    while turn <= 8 {
         let conn = match http_accept(srv) {
             Ok(c) => c
             Err(_) => break
@@ -934,27 +936,30 @@ priv fn mock_progress_guard_server(srv: i64, report_ch: chan<str>) needs { net, 
         if turn == 1 and body.contains("=== FILE: owned.mg rev=") {
             saw_preload = true
         }
-        if turn == 5 and body.contains("progress_guard_warn:") {
-            saw_progress_guard = true
+        if turn == 6 and body.contains("progress_guard_warn:") {
+            saw_progress_warn = true
         }
-        if turn == 6 and body.contains("ok path=owned.mg rev=") and body.contains("check_status=ok") {
+        if turn == 7 and body.contains("Start editing your owned files now; run unlocks after your first edit") {
+            saw_progress_block = true
+        }
+        if turn == 8 and body.contains("ok path=owned.mg rev=") and body.contains("check_status=ok") {
             saw_write_ok = true
         }
         let mut resp = ""
-        if turn <= 4 {
+        if turn <= 6 {
             resp = f"{{\"provider\":\"DeepSeek\",\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"call_r{turn}\",\"type\":\"function\",\"function\":{{\"name\":\"run\",\"arguments\":\"{{\\\"cmd\\\":\\\"echo probe_{turn}\\\"}}\"}}}}]}}}}],\"usage\":{{\"prompt_tokens\":300,\"completion_tokens\":20,\"prompt_tokens_details\":{{\"cached_tokens\":100}}}}}}"
-        } else if turn == 5 {
-            resp = "{\"provider\":\"DeepSeek\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_w5\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"owned.mg\\\",\\\"content\\\":\\\"fn answer() -> i64 {\\\\n    return 42\\\\n}\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":350,\"completion_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":200}}}"
+        } else if turn == 7 {
+            resp = "{\"provider\":\"DeepSeek\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_w7\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"owned.mg\\\",\\\"content\\\":\\\"fn answer() -> i64 {\\\\n    return 42\\\\n}\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":350,\"completion_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":200}}}"
         } else {
-            resp = "{\"provider\":\"DeepSeek\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_s6\",\"type\":\"function\",\"function\":{\"name\":\"submit\",\"arguments\":\"{\\\"summary\\\":\\\"Updated owned.mg to return 42.\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":250}}}"
+            resp = "{\"provider\":\"DeepSeek\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_s8\",\"type\":\"function\",\"function\":{\"name\":\"submit\",\"arguments\":\"{\\\"summary\\\":\\\"Updated owned.mg to return 42.\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":250}}}"
         }
         let _ = http_respond(conn, 200, "application/json", resp)
         turn += 1
     }
-    send(report_ch, f"preload={saw_preload} guard={saw_progress_guard} write_ok={saw_write_ok}")
+    send(report_ch, f"preload={saw_preload} warn={saw_progress_warn} block={saw_progress_block} write_ok={saw_write_ok}")
 }
 
-test "progress_guard soft-warns run after 3 zero-mutation turns without blocking, and preloaded write succeeds without expected_rev" with fs, net, exec, env, fake_clock(1000), async, rand {
+test "progress_guard allows turns 1-5 with warn on 5, hard-blocks run on turn 6 until first edit, and preloaded write succeeds without expected_rev" with fs, net, exec, env, fake_clock(1000), async, rand {
     let dir = f"/tmp/mage_test_pg_{rand_u64()}"
     fs_mkdir_all(dir)?
     fs_write_text(f"{dir}/owned.mg", "fn answer() -> i64 {\n    return 1\n}\n")?
@@ -992,7 +997,7 @@ test "progress_guard soft-warns run after 3 zero-mutation turns without blocking
             false,
             true,
             "Update owned.mg to return 42.",
-            8,
+            10,
             16384,
             true,
             coord,
@@ -1000,7 +1005,7 @@ test "progress_guard soft-warns run after 3 zero-mutation turns without blocking
         )
         match run_res {
             Ok(r) {
-                if r.turns < 6 {
+                if r.turns < 8 {
                     let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
                 }
             }
@@ -1012,14 +1017,15 @@ test "progress_guard soft-warns run after 3 zero-mutation turns without blocking
     let rep = recv(ch)
     let r = run_res?
     assert r.status == "submitted"
-    assert r.turns == 6
-    assert r.first_mutation_turn == 5
+    assert r.turns == 8
+    assert r.first_mutation_turn == 7
     assert r.accepted_mutations == 1
     assert rep.contains("preload=true")
-    assert rep.contains("guard=true")
+    assert rep.contains("warn=true")
+    assert rep.contains("block=true")
     assert rep.contains("write_ok=true")
     let tr = fs_read_text(trace_path)?
-    assert not tr.contains("\"rejection_reason\":\"progress_guard\"")
+    assert tr.contains("\"rejection_reason\":\"progress_guard\"")
     assert fs_read_text(f"{dir}/owned.mg")?.contains("return 42")
 }
 

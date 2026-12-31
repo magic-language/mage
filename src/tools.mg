@@ -604,9 +604,9 @@ fn tool_read(workdir: str, rel_path: str, start_line: i64, max_lines: i64) -> Re
     let all_lines = content.lines()
     let total_lines = all_lines.len()
     let start = if start_line < 1 { 1 } else { start_line }
-    let req_max = if max_lines <= 0 { 200 } else { max_lines }
-    let limit = clamp(req_max, 1, 200)
-    let max_chars: i64 = 8000
+    let req_max = if max_lines <= 0 { 400 } else { max_lines }
+    let limit = clamp(req_max, 1, 400)
+    let max_chars: i64 = 24576
 
     let body = StrBuf.new(2048)
     let mut shown: i64 = 0

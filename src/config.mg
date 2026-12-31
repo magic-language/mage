@@ -30,20 +30,7 @@ struct MageConfig {
 }
 
 fn default_single_route(api_url: str, api_key_env: str, model: str) -> ModelRoute {
-    let low_url = api_url.to_lower()
-    let proto = if low_url.contains("anthropic") {
-        "anthropic_messages"
-    } else if low_url.contains("generativelanguage.googleapis.com") {
-        "gemini"
-    } else if low_url.contains("/responses") {
-        "openai_responses"
-    } else if low_url.contains("openrouter.ai") {
-        "openrouter"
-    } else if low_url.contains("127.0.0.1") or low_url.contains("localhost") {
-        "local"
-    } else {
-        "openai_chat"
-    }
+    let proto = cfg_proto_for_url(api_url)
     let prov = cfg_provider_for_protocol(proto)
     let bmode = cfg_billing_for_protocol(proto)
     return ModelRoute(
@@ -581,18 +568,8 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
         if proto == "" {
             if cur.cli_bin != "" {
                 proto = "cli_bridge"
-            } else if cur.base_url.to_lower().contains("anthropic") {
-                proto = "anthropic_messages"
-            } else if cur.base_url.to_lower().contains("generativelanguage.googleapis.com") {
-                proto = "gemini"
-            } else if cur.base_url.to_lower().contains("/responses") {
-                proto = "openai_responses"
-            } else if cur.base_url.to_lower().contains("openrouter.ai") {
-                proto = "openrouter"
-            } else if cur.base_url.to_lower().contains("127.0.0.1") or cur.base_url.to_lower().contains("localhost") {
-                proto = "local"
             } else {
-                proto = "openai_chat"
+                proto = cfg_proto_for_url(cur.base_url)
             }
         }
         let mut prov = cur.provider
@@ -771,10 +748,10 @@ fn load_mage_config(repo_dir: str) -> Result<MageConfig, str> needs { fs, env } 
 
 priv fn cfg_proto_for_url(api_url: str) -> str {
     let low_url = api_url.to_lower()
-    if low_url.contains("anthropic") {
+    if low_url.contains("anthropic") or low_url.ends_with("/messages") {
         return "anthropic_messages"
     }
-    if low_url.contains("generativelanguage.googleapis.com") {
+    if low_url.contains("generativelanguage.googleapis.com") or low_url.contains(":generatecontent") or low_url.contains("/v1beta/models") {
         return "gemini"
     }
     if low_url.contains("/responses") {

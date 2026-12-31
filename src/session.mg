@@ -19,8 +19,11 @@ struct CliIntent {
     oracle_cmd: str
     verify_cmd: str
     max_workers: i64
+    workers_explicit: bool
     max_turns: i64
+    max_turns_explicit: bool
     budget_micro_usd: i64
+    budget_explicit: bool
     json_output: bool
     help_requested: bool
 }
@@ -33,6 +36,8 @@ struct SessionSummary {
     tasks_total: i64
     tasks_merged: i64
     cost_micro_usd: i64
+    pricing_known: bool
+    unknown_cost_turns: i64
     verify_status: str
     summary: str
 }
@@ -154,8 +159,11 @@ fn parse_cli_intent(args: [str]) -> Result<CliIntent, str> {
     let mut oracle_cmd = ""
     let mut verify_cmd = ""
     let mut max_workers: i64 = 1
-    let mut max_turns: i64 = 20
+    let mut workers_explicit = false
+    let mut max_turns: i64 = 45
+    let mut max_turns_explicit = false
     let mut budget_micro_usd: i64 = 500000
+    let mut budget_explicit = false
     let mut json_output = false
     let mut help_requested = false
     let mut i: i64 = 0
@@ -205,7 +213,7 @@ fn parse_cli_intent(args: [str]) -> Result<CliIntent, str> {
             }
             continue
         }
-        if arg == "--recipe" or arg == "--oracle" or arg == "--verify" {
+        if arg == "--recipe" or arg == "--oracle" or arg == "--oracle-cmd" or arg == "--verify" or arg == "--verify-cmd" {
             let mut val = inline_val
             if has_inline {
                 i += 1
@@ -221,7 +229,7 @@ fn parse_cli_intent(args: [str]) -> Result<CliIntent, str> {
             }
             if arg == "--recipe" {
                 recipe_path = val
-            } else if arg == "--oracle" {
+            } else if arg == "--oracle" or arg == "--oracle-cmd" {
                 oracle_cmd = val
             } else {
                 verify_cmd = val
@@ -245,14 +253,17 @@ fn parse_cli_intent(args: [str]) -> Result<CliIntent, str> {
                     return Err("invalid --workers value: must be >= 1")
                 }
                 max_workers = n
+                workers_explicit = true
             } else if arg == "--max-turns" {
                 let n = session_parse_i64(val, "--max-turns")?
                 if n < 1 {
                     return Err("invalid --max-turns value: must be >= 1")
                 }
                 max_turns = n
+                max_turns_explicit = true
             } else {
                 budget_micro_usd = session_parse_budget(val)?
+                budget_explicit = true
             }
             continue
         }
@@ -286,8 +297,11 @@ fn parse_cli_intent(args: [str]) -> Result<CliIntent, str> {
         oracle_cmd: oracle_cmd,
         verify_cmd: verify_cmd,
         max_workers: max_workers,
+        workers_explicit: workers_explicit,
         max_turns: max_turns,
+        max_turns_explicit: max_turns_explicit,
         budget_micro_usd: budget_micro_usd,
+        budget_explicit: budget_explicit,
         json_output: json_output,
         help_requested: help_requested
     ))
@@ -296,7 +310,11 @@ fn parse_cli_intent(args: [str]) -> Result<CliIntent, str> {
 fn format_session_status(s: SessionSummary) -> str {
     let mode_s = session_mode_str(s.mode)
     let out_s = session_outcome_str(s.outcome)
-    let cost_s = session_format_usd(s.cost_micro_usd)
+    let cost_s = if not s.pricing_known or s.unknown_cost_turns > 0 {
+        f"{session_format_usd(s.cost_micro_usd)}(unpriced:{s.unknown_cost_turns})"
+    } else {
+        session_format_usd(s.cost_micro_usd)
+    }
     let note_s = session_truncate(s.summary, 60)
     let verify_s = if s.verify_status == "" { "unknown" } else { s.verify_status }
     return f"[mage] session={s.session_id} mode={mode_s} outcome={out_s} turns={s.turns_used} merged={s.tasks_merged}/{s.tasks_total} cost={cost_s} verify={verify_s} summary={note_s}"

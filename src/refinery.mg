@@ -11,6 +11,7 @@ struct RevisionEvidence {
     tree_sha: str
     head_sha: str
     verify_cmd: str
+    verify_status: str
     verify_passed: bool
     verify_exit_code: i64
     checked_at_ms: i64
@@ -22,6 +23,7 @@ struct IsolatedMergeResult {
     tree_sha: str
     failure_phase: str
     conflicts: i64
+    verify_status: str
     verify_exit_code: i64
     verify_output: str
     error_msg: str
@@ -30,6 +32,9 @@ struct IsolatedMergeResult {
 
 fn evidence_matches_rev(ev: RevisionEvidence, current_head_sha: str, current_tree_sha: str) -> bool {
     if not ev.verify_passed {
+        return false
+    }
+    if ev.verify_cmd.trim() == "" or ev.verify_status != "passed" {
         return false
     }
     let ch = current_head_sha.trim()
@@ -126,7 +131,43 @@ priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str) -> Resu
     if u_rc != 0 {
         return Err(f"base_update_ref_failed: {u_err.trim()}")
     }
+    let (v_rc, v_out, v_err) = rf_git(iw.repo_dir, ["rev-parse", "--verify", f"refs/heads/{bb}"], 10000)?
+    if v_rc != 0 {
+        return Err(f"base_verify_failed: {v_err.trim()}")
+    }
+    if v_out.trim() != merged_sha {
+        return Err(f"base_verify_mismatch: expected={merged_sha} actual={v_out.trim()}")
+    }
     return Ok()
+}
+
+fn promote_integration_commit(
+    iw: IntegrationWorktree,
+    evaluated_sha: str,
+    evaluated_tree: str
+) -> Result<void, str> needs { exec } {
+    let want_sha = evaluated_sha.trim()
+    let want_tree = evaluated_tree.trim()
+    if want_sha == "" or want_tree == "" {
+        return Err("promote_invalid_rev: evaluated sha or tree is empty")
+    }
+    let (h_rc, h_out, h_err) = rf_git(iw.worktree_path, ["rev-parse", "HEAD"], 10000)?
+    if h_rc != 0 {
+        return Err(f"promote_rev_parse_failed: {h_err.trim()}")
+    }
+    let cur_head = h_out.trim()
+    if cur_head != want_sha {
+        return Err(f"promote_head_mismatch: expected={want_sha} actual={cur_head}")
+    }
+    let (t_rc, t_out, t_err) = rf_git(iw.worktree_path, ["rev-parse", "HEAD^{tree}"], 10000)?
+    if t_rc != 0 {
+        return Err(f"promote_tree_parse_failed: {t_err.trim()}")
+    }
+    let cur_tree = t_out.trim()
+    if cur_tree != want_tree {
+        return Err(f"promote_tree_mismatch: expected={want_tree} actual={cur_tree}")
+    }
+    return rf_advance_base_branch(iw, want_sha)
 }
 
 fn create_integration_worktree(
@@ -219,6 +260,7 @@ priv fn rf_integrate_in_worktree(
         tree_sha: "",
         head_sha: "",
         verify_cmd: verify_cmd.trim(),
+        verify_status: "unverified",
         verify_passed: false,
         verify_exit_code: -1,
         checked_at_ms: now_ms()
@@ -231,6 +273,7 @@ priv fn rf_integrate_in_worktree(
             tree_sha: "",
             failure_phase: "bad_input",
             conflicts: 0,
+            verify_status: "unverified",
             verify_exit_code: -1,
             verify_output: "",
             error_msg: "worker_branch is empty",
@@ -269,6 +312,7 @@ priv fn rf_integrate_in_worktree(
             tree_sha: "",
             failure_phase: "merge_conflict",
             conflicts: conflicts,
+            verify_status: "unverified",
             verify_exit_code: 0,
             verify_output: "",
             error_msg: f"merge_conflict: {rf_clip(detail, 500)}",
@@ -284,6 +328,7 @@ priv fn rf_integrate_in_worktree(
             tree_sha: "",
             failure_phase: "rev_parse",
             conflicts: 0,
+            verify_status: "unverified",
             verify_exit_code: -1,
             verify_output: "",
             error_msg: f"rev-parse HEAD failed (rc={h_rc}): {rf_clip(h_err.trim(), 300)}",
@@ -299,6 +344,7 @@ priv fn rf_integrate_in_worktree(
             tree_sha: "",
             failure_phase: "rev_parse",
             conflicts: 0,
+            verify_status: "unverified",
             verify_exit_code: -1,
             verify_output: "",
             error_msg: f"rev-parse tree failed (rc={t_rc}): {rf_clip(t_err.trim(), 300)}",
@@ -307,8 +353,9 @@ priv fn rf_integrate_in_worktree(
     }
     let tree_sha = t_out.trim()
 
-    let mut verify_passed = true
-    let mut verify_rc: i64 = 0
+    let mut verify_passed = false
+    let mut verify_status = "unverified"
+    let mut verify_rc: i64 = -1
     let mut verify_output = ""
     let vcmd = verify_cmd.trim()
     if vcmd != "" {
@@ -323,12 +370,17 @@ priv fn rf_integrate_in_worktree(
                     out.trim()
                 }
                 verify_output = rf_clip(detail, 2000)
-                if rc != 0 {
+                if rc == 0 {
+                    verify_passed = true
+                    verify_status = "passed"
+                } else {
                     verify_passed = false
+                    verify_status = "failed"
                 }
             }
             Err(e) {
                 verify_passed = false
+                verify_status = "failed"
                 verify_rc = -1
                 verify_output = rf_clip(e, 2000)
             }
@@ -340,37 +392,90 @@ priv fn rf_integrate_in_worktree(
         tree_sha: tree_sha,
         head_sha: merged_sha,
         verify_cmd: vcmd,
+        verify_status: verify_status,
         verify_passed: verify_passed,
         verify_exit_code: verify_rc,
         checked_at_ms: now_ms()
     )
-    if not verify_passed {
+    if vcmd != "" and not verify_passed {
         return Ok(IsolatedMergeResult(
             ok: false,
             merged_sha: merged_sha,
             tree_sha: tree_sha,
             failure_phase: "verify_failed",
             conflicts: 0,
+            verify_status: verify_status,
             verify_exit_code: verify_rc,
             verify_output: verify_output,
             error_msg: f"verify_failed (rc={verify_rc}): {verify_output}",
             evidence: ev
         ))
     }
-    if not evidence_matches_rev(ev, merged_sha, tree_sha) {
+
+    let (ph_rc, ph_out, ph_err) = rf_git(wp, ["rev-parse", "HEAD"], 10000)?
+    if ph_rc != 0 {
         return Ok(IsolatedMergeResult(
             ok: false,
             merged_sha: merged_sha,
             tree_sha: tree_sha,
             failure_phase: "evidence_mismatch",
             conflicts: 0,
+            verify_status: verify_status,
             verify_exit_code: verify_rc,
             verify_output: verify_output,
-            error_msg: "evidence does not match merged revision",
+            error_msg: f"post-verify rev-parse HEAD failed (rc={ph_rc}): {rf_clip(ph_err.trim(), 300)}",
             evidence: ev
         ))
     }
-    match rf_advance_base_branch(iw, merged_sha) {
+    let post_head_sha = ph_out.trim()
+    let (pt_rc, pt_out, pt_err) = rf_git(wp, ["rev-parse", "HEAD^{tree}"], 10000)?
+    if pt_rc != 0 {
+        return Ok(IsolatedMergeResult(
+            ok: false,
+            merged_sha: merged_sha,
+            tree_sha: tree_sha,
+            failure_phase: "evidence_mismatch",
+            conflicts: 0,
+            verify_status: verify_status,
+            verify_exit_code: verify_rc,
+            verify_output: verify_output,
+            error_msg: f"post-verify rev-parse tree failed (rc={pt_rc}): {rf_clip(pt_err.trim(), 300)}",
+            evidence: ev
+        ))
+    }
+    let post_tree_sha = pt_out.trim()
+
+    if vcmd != "" {
+        if not evidence_matches_rev(ev, post_head_sha, post_tree_sha) {
+            return Ok(IsolatedMergeResult(
+                ok: false,
+                merged_sha: merged_sha,
+                tree_sha: tree_sha,
+                failure_phase: "evidence_mismatch",
+                conflicts: 0,
+                verify_status: verify_status,
+                verify_exit_code: verify_rc,
+                verify_output: verify_output,
+                error_msg: f"evidence mismatch after verify: head {merged_sha}->{post_head_sha} tree {tree_sha}->{post_tree_sha}",
+                evidence: ev
+            ))
+        }
+    } else if post_head_sha != merged_sha or post_tree_sha != tree_sha {
+        return Ok(IsolatedMergeResult(
+            ok: false,
+            merged_sha: merged_sha,
+            tree_sha: tree_sha,
+            failure_phase: "evidence_mismatch",
+            conflicts: 0,
+            verify_status: verify_status,
+            verify_exit_code: verify_rc,
+            verify_output: verify_output,
+            error_msg: f"revision drifted before promotion: head {merged_sha}->{post_head_sha} tree {tree_sha}->{post_tree_sha}",
+            evidence: ev
+        ))
+    }
+
+    match promote_integration_commit(iw, merged_sha, tree_sha) {
         Ok(_) {
             return Ok(IsolatedMergeResult(
                 ok: true,
@@ -378,6 +483,7 @@ priv fn rf_integrate_in_worktree(
                 tree_sha: tree_sha,
                 failure_phase: "",
                 conflicts: 0,
+                verify_status: verify_status,
                 verify_exit_code: verify_rc,
                 verify_output: verify_output,
                 error_msg: "",
@@ -397,6 +503,7 @@ priv fn rf_integrate_in_worktree(
                 tree_sha: tree_sha,
                 failure_phase: phase,
                 conflicts: 0,
+                verify_status: verify_status,
                 verify_exit_code: verify_rc,
                 verify_output: verify_output,
                 error_msg: e,

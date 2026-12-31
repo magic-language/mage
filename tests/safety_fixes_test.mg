@@ -236,25 +236,33 @@ test "build_peer_review_user_prompt_ex uses 48KB cap and warns on partial review
 }
 
 test "progress guard distinguishes soft_warn, hard_block, and none" {
-    assert progress_guard_action(false, false, 0, 9, false) == "none"
-    assert progress_guard_action(false, false, 0, 9, true) == "none"
+    assert progress_guard_action(false, false, 0, 8, false) == "none"
+    assert progress_guard_action(false, false, 0, 9, false) == "soft_warn"
+    assert progress_guard_action(false, false, 0, 9, true) == "soft_warn"
+    assert progress_guard_action(false, false, 0, 10, false) == "hard_block"
+    assert progress_guard_action(false, false, 0, 10, true) == "soft_warn"
     assert progress_guard_action(true, true, 0, 9, false) == "none"
     assert progress_guard_action(true, true, 0, 9, true) == "none"
     assert progress_guard_action(true, false, 3, 9, false) == "none"
     assert progress_guard_action(true, false, 0, 0, true) == "none"
-    assert progress_guard_action(true, false, 0, 2, false) == "none"
-    assert progress_guard_action(true, false, 0, 3, true) == "soft_warn"
-    assert progress_guard_action(true, false, 0, 3, false) == "hard_block"
+    assert progress_guard_action(true, false, 0, 3, false) == "none"
+    assert progress_guard_action(true, false, 0, 4, false) == "soft_warn"
+    assert progress_guard_action(true, false, 0, 4, true) == "soft_warn"
+    assert progress_guard_action(true, false, 0, 5, false) == "hard_block"
+    assert progress_guard_action(true, false, 0, 5, true) == "soft_warn"
     assert progress_guard_action(true, false, 0, 8, true) == "soft_warn"
     assert progress_guard_action(true, false, 0, 8, false) == "hard_block"
 
-    assert should_soft_warn_progress(true, false, 0, 3)
-    assert not should_soft_warn_progress(true, false, 0, 2)
-    assert not should_soft_warn_progress(true, true, 0, 5)
-    assert not should_soft_warn_progress(false, false, 0, 5)
-    assert not should_soft_warn_progress(true, false, 1, 5)
-    assert should_soft_warn_progress(true, false, 0, 4) == should_block_run_for_progress(true, false, 0, 4)
-    assert should_soft_warn_progress(false, false, 0, 4) == should_block_run_for_progress(false, false, 0, 4)
+    assert should_soft_warn_progress(true, false, 0, 4)
+    assert not should_soft_warn_progress(true, false, 0, 3)
+    assert not should_soft_warn_progress(true, false, 0, 5)
+    assert should_block_run_for_progress(true, false, 0, 5)
+    assert not should_block_run_for_progress(true, false, 0, 4)
+    assert should_soft_warn_progress(false, false, 0, 9)
+    assert should_block_run_for_progress(false, false, 0, 10)
+    assert not should_block_run_for_progress(false, false, 0, 9)
+    assert not should_soft_warn_progress(true, true, 0, 4)
+    assert not should_soft_warn_progress(true, false, 1, 4)
 
     let warn = soft_progress_warn_message(4)
     assert warn.contains("progress_guard_warn")
@@ -262,4 +270,5 @@ test "progress guard distinguishes soft_warn, hard_block, and none" {
     assert warn.contains("advisory")
     assert warn.contains("not a block")
     assert progress_guard_message().contains("progress_guard:")
+    assert progress_guard_message().contains("Start editing your owned files now; run unlocks after your first edit")
 }

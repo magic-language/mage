@@ -132,7 +132,7 @@ test "compute_turn_charge metered math is exact micro-USD with cache tokens" {
     assert r2.pricing_known
     assert r2.note == "metered"
     assert r2.price_version == "2026-04-v1"
-    assert r2.cost_micro_usd == 9450
+    assert r2.cost_micro_usd == 12150
 
     let r3 = compute_turn_charge(BillingMode.ApiMetered, "deepseek", "deepseek-v4.1-flash", 10000, 1000, 0, 0)
     assert r3.cost_micro_usd == 1680
@@ -321,12 +321,12 @@ test "metered charge math scales linearly and rounds up to whole micro-USD" {
     assert seven.cost_micro_usd == 2
 
     let big = compute_turn_charge(BillingMode.ApiMetered, "anthropic", "claude-opus-4", 100000, 20000, 50000, 10000)
-    assert big.cost_micro_usd == 2362500
+    assert big.cost_micro_usd == 3262500
     assert big.pricing_known
     assert big.price_version == "2026-04-v1"
 
     let all_cache = compute_turn_charge(BillingMode.ApiMetered, "anthropic", "claude-sonnet-4", 900, 0, 900, 0)
-    assert all_cache.cost_micro_usd == 270
+    assert all_cache.cost_micro_usd == 2970
     assert all_cache.pricing_known
 
     let cache_only = compute_turn_charge(BillingMode.ApiMetered, "anthropic", "claude-sonnet-4", 0, 0, 1000, 1000)

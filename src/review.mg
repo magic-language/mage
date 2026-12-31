@@ -1,6 +1,7 @@
 struct PeerReviewVerdict {
     verdict: str
     approve: bool
+    partial_review: bool
     reason: str
     issues: [str]
 }
@@ -137,6 +138,13 @@ fn parse_peer_review_verdict(raw_text: str) -> Result<PeerReviewVerdict, str> {
         let clip = if raw_text.len() > 200 { raw_text[..200] } else { raw_text }
         return Err(f"peer_review: invalid JSON response: {clip}")
     }
+    let raw_v_tok = match json_get_raw(obj, "verdict") {
+        Ok(tok) => tok.trim()
+        Err(_) => return Err("peer_review: missing required `verdict` field (expected approve or reject)")
+    }
+    if not raw_v_tok.starts_with("\"") {
+        return Err(f"peer_review: `verdict` must be a string (got `{raw_v_tok}`)")
+    }
     let raw_verdict = json_get_str(obj, "verdict")?.trim().to_lower()
     if raw_verdict != "approve" and raw_verdict != "reject" {
         return Err(f"peer_review: invalid verdict `{raw_verdict}` (expected approve or reject)")
@@ -171,9 +179,40 @@ fn parse_peer_review_verdict(raw_text: str) -> Result<PeerReviewVerdict, str> {
     return Ok(PeerReviewVerdict(
         verdict: raw_verdict,
         approve: raw_verdict == "approve",
+        partial_review: false,
         reason: reason,
         issues: issues
     ))
+}
+
+fn apply_partial_review_policy(v: PeerReviewVerdict, is_partial: bool) -> PeerReviewVerdict {
+    if not is_partial {
+        return v
+    }
+    let warn = "diff exceeded 48KB review cap (partial_review=true); cannot silently treat truncated diff review as full approval"
+    let mut next_issues: [str] = []
+    for iss in v.issues {
+        next_issues.push(iss)
+    }
+    next_issues.push(warn)
+    let next_reason = if v.reason.trim() != "" {
+        f"{v.reason.trim()} [partial_review: {warn}]"
+    } else {
+        f"[partial_review] {warn}"
+    }
+    let next_verdict = if v.verdict == "reject" { "reject" } else { "partial_review" }
+    return PeerReviewVerdict(
+        verdict: next_verdict,
+        approve: false,
+        partial_review: true,
+        reason: next_reason,
+        issues: next_issues
+    )
+}
+
+fn parse_peer_review_verdict_ex(raw_text: str, is_partial: bool) -> Result<PeerReviewVerdict, str> {
+    let base = parse_peer_review_verdict(raw_text)?
+    return Ok(apply_partial_review_policy(base, is_partial))
 }
 
 fn format_review_feedback_prompt(cycle: i64, v: PeerReviewVerdict) -> str {

@@ -50,12 +50,26 @@ fn should_block_run_for_progress(
 ) -> bool {
     requires accepted_mutations >= 0
     requires turns_since_mutation >= 0
-    ensures result == (is_team_mode and not allow_noop and accepted_mutations == 0 and turns_since_mutation >= 3)
-    return is_team_mode and not allow_noop and accepted_mutations == 0 and turns_since_mutation >= 3
+    ensures allow_noop => not result
+    ensures accepted_mutations > 0 => not result
+    if allow_noop or accepted_mutations > 0 {
+        return false
+    }
+    if is_team_mode {
+        return turns_since_mutation >= 5
+    }
+    return turns_since_mutation >= 10
 }
 
 fn progress_guard_message() -> str {
-    return "progress_guard: you have made 0 edits to your owned files in 3 turns. Stop running exploratory probes and immediately write/edit your owned file (inline magic check runs automatically in ~10ms)."
+    return "progress_guard: Start editing your owned files now; run unlocks after your first edit"
+}
+
+fn progress_guard_message_for_mode(is_team_mode: bool) -> str {
+    if is_team_mode {
+        return "progress_guard: Start editing your owned files now; run unlocks after your first edit"
+    }
+    return "progress_guard: Start editing your target files now; run unlocks after your first edit"
 }
 
 fn should_soft_warn_progress(
@@ -66,11 +80,44 @@ fn should_soft_warn_progress(
 ) -> bool {
     requires accepted_mutations >= 0
     requires turns_since_mutation >= 0
-    ensures result == (is_team_mode and not allow_noop and accepted_mutations == 0 and turns_since_mutation >= 3)
     ensures allow_noop => not result
     ensures accepted_mutations > 0 => not result
-    ensures turns_since_mutation < 3 => not result
-    return is_team_mode and not allow_noop and accepted_mutations == 0 and turns_since_mutation >= 3
+    if allow_noop or accepted_mutations > 0 {
+        return false
+    }
+    if is_team_mode {
+        return turns_since_mutation == 4
+    }
+    return turns_since_mutation == 9
+}
+
+fn progress_guard_calibrated_action(
+    is_team_mode: bool,
+    allow_noop: bool,
+    accepted_mutations: i64,
+    turns_since_mutation: i64
+) -> str {
+    requires accepted_mutations >= 0
+    requires turns_since_mutation >= 0
+    if allow_noop or accepted_mutations > 0 {
+        return "none"
+    }
+    if is_team_mode {
+        if turns_since_mutation >= 5 {
+            return "hard_block"
+        }
+        if turns_since_mutation == 4 {
+            return "soft_warn"
+        }
+        return "none"
+    }
+    if turns_since_mutation >= 10 {
+        return "hard_block"
+    }
+    if turns_since_mutation == 9 {
+        return "soft_warn"
+    }
+    return "none"
 }
 
 fn progress_guard_action(
@@ -82,18 +129,21 @@ fn progress_guard_action(
 ) -> str {
     requires accepted_mutations >= 0
     requires turns_since_mutation >= 0
-    if not should_soft_warn_progress(is_team_mode, allow_noop, accepted_mutations, turns_since_mutation) {
-        return "none"
+    if should_block_run_for_progress(is_team_mode, allow_noop, accepted_mutations, turns_since_mutation) {
+        if soft_warn_only {
+            return "soft_warn"
+        }
+        return "hard_block"
     }
-    if soft_warn_only {
+    if should_soft_warn_progress(is_team_mode, allow_noop, accepted_mutations, turns_since_mutation) {
         return "soft_warn"
     }
-    return "hard_block"
+    return "none"
 }
 
 fn soft_progress_warn_message(turns_since_mutation: i64) -> str {
     requires turns_since_mutation >= 0
-    return f"progress_guard_warn: {turns_since_mutation} turns without an edit to owned files. This is an advisory warning only, not a block: if you are exploring to locate the exact code, continue, but prioritize landing a concrete edit to your owned files soon."
+    return f"progress_guard_warn: {turns_since_mutation} turns without an edit to owned files. This is an advisory warning only, not a block: next zero-mutation turn will block `run` until your first edit, so land a concrete edit soon."
 }
 
 fn classify_repeat_count(prior_matches: i64) -> i64 {

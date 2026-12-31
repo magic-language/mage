@@ -749,6 +749,22 @@ fn watchdog_record_route_err(
     return watchdog_record_provider_err(wd, key, err_msg, now_ts_ms)
 }
 
+fn watchdog_is_composite_route_key(name: str) -> bool {
+    return name.contains("|") or name.contains("::")
+}
+
+fn watchdog_get_openrouter_ignored_providers(wd: Mutex<WatchdogState>, now_ts_ms: i64) -> [str] {
+    let all = watchdog_get_ignored_providers(wd, now_ts_ms)
+    let mut out: [str] = []
+    for item in all {
+        let tr = item.trim()
+        if tr != "" and not watchdog_is_composite_route_key(tr) and not str_vec_has(out, tr) {
+            out.push(tr)
+        }
+    }
+    return out
+}
+
 fn watchdog_is_route_excluded(
     wd: Mutex<WatchdogState>,
     protocol: str,

@@ -1,3 +1,5 @@
+import config
+
 enum BillingMode {
     ApiMetered
     Subscription
@@ -292,6 +294,49 @@ priv fn metered_charge_record(
     )
 }
 
+priv fn is_anthropic_provider_kind(provider_kind: str) -> bool {
+    let p = provider_kind.trim().to_lower()
+    return p == "anthropic" or p == "anthropic_messages"
+}
+
+fn estimate_worst_case_route_micro_usd(route: ModelRoute, ctx_chars: i64, max_output: i64) -> (i64, bool) {
+    let bmode = parse_billing_mode(route.billing_mode)
+    if allows_zero_hold(bmode) {
+        return (0, true)
+    }
+    let safe_chars = clamp(ctx_chars, 0, 100000000)
+    let safe_out = clamp(if max_output <= 0 { 4096 } else { max_output }, 1, 1000000)
+    let est_in = (safe_chars + 2) / 3 + 256
+    match lookup_model_price(route.provider, route.model) {
+        Some(price) {
+            let cost = calc_charge_micro_usd(
+                est_in,
+                safe_out,
+                0,
+                0,
+                price.input_nano_per_tok,
+                price.output_nano_per_tok,
+                0,
+                0
+            )
+            return (max(cost, 1), true)
+        }
+        None {
+            let fallback_cost = calc_charge_micro_usd(
+                est_in,
+                safe_out,
+                0,
+                0,
+                3000,
+                15000,
+                0,
+                0
+            )
+            return (max(fallback_cost, 1), false)
+        }
+    }
+}
+
 fn compute_turn_charge(
     mode: BillingMode,
     provider_kind: str,
@@ -305,7 +350,11 @@ fn compute_turn_charge(
     let safe_out = max(output_tokens, 0)
     let safe_cr = max(cache_read_tokens, 0)
     let safe_cw = max(cache_write_tokens, 0)
-    let uncached_in = max(safe_in - safe_cr - safe_cw, 0)
+    let uncached_in = if is_anthropic_provider_kind(provider_kind) {
+        safe_in
+    } else {
+        max(safe_in - safe_cr, 0)
+    }
     let rec = match mode {
         BillingMode.Subscription => zero_cost_record(mode, provider_kind, model, "subscription", true, safe_in, safe_out, safe_cr, safe_cw, "subscription_included")
         BillingMode.LocalFree => zero_cost_record(mode, provider_kind, model, "local", true, safe_in, safe_out, safe_cr, safe_cw, "local_free")

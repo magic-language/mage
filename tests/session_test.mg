@@ -13,6 +13,8 @@ test "session scaffold compiles" {
         tasks_total: 1,
         tasks_merged: 1,
         cost_micro_usd: 0,
+        pricing_known: true,
+        unknown_cost_turns: 0,
         verify_status: "passed",
         summary: "ok"
     )
@@ -217,8 +219,11 @@ test "parse_cli_intent prompt-first defaults" {
     assert it.oracle_cmd == ""
     assert it.verify_cmd == ""
     assert it.max_workers == 1
-    assert it.max_turns == 20
+    assert it.workers_explicit == false
+    assert it.max_turns == 45
+    assert it.max_turns_explicit == false
     assert it.budget_micro_usd == 500000
+    assert it.budget_explicit == false
     assert it.json_output == false
     assert it.help_requested == false
 }
@@ -421,6 +426,8 @@ test "format_session_status includes every field" {
         tasks_total: 4,
         tasks_merged: 3,
         cost_micro_usd: 1250000,
+        pricing_known: true,
+        unknown_cost_turns: 0,
         verify_status: "passed",
         summary: "merged three of four worker tasks"
     )
@@ -445,6 +452,8 @@ test "format_session_status truncates long summaries and formats small cost" {
         tasks_total: 2,
         tasks_merged: 1,
         cost_micro_usd: 50000,
+        pricing_known: true,
+        unknown_cost_turns: 0,
         verify_status: "",
         summary: "this is a very long summary string that definitely exceeds the sixty character limit imposed by the status formatter"
     )

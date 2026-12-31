@@ -152,6 +152,67 @@ priv fn job_parse_rc(raw: str) -> i64 {
     return acc
 }
 
+priv fn job_bytes_to_tail_str(raw: [u8]) -> str {
+    let n = raw.len()
+    if n == 0 {
+        return ""
+    }
+    let mut skip: i64 = 0
+    while skip < n and skip < 4 {
+        let b = i64(raw[skip])
+        if b >= 128 and b < 192 {
+            skip += 1
+        } else {
+            break
+        }
+    }
+    let slice_bytes = if skip > 0 { raw[skip..] } else { raw }
+    match bytes_to_str(slice_bytes) {
+        Ok(s) => return s
+        Err(_) {}
+    }
+    let sb = StrBuf.new(slice_bytes.len())
+    for bv in slice_bytes {
+        let bi = i64(bv)
+        if bi == 10 or bi == 13 or bi == 9 or (bi >= 32 and bi <= 126) {
+            let one: [u8] = [bv]
+            match bytes_to_str(one) {
+                Ok(ch) => sb.push(ch)
+                Err(_) => sb.push("?")
+            }
+        } else {
+            sb.push("?")
+        }
+    }
+    return sb.to_str()
+}
+
+priv fn job_read_bounded_tail(path: str, limit: i64) -> Result<str, str> needs { fs } {
+    let total_size = fs_stat_size(path)?
+    if total_size <= 0 {
+        return Ok("")
+    }
+    let scaled = limit * 4
+    let mut read_cap = if scaled > 65536 { scaled } else { 65536 }
+    if read_cap > 262144 {
+        read_cap = 262144
+    }
+    let offset = if total_size > read_cap { total_size - read_cap } else { 0 }
+    let to_read = total_size - offset
+    let f = fs_open_read(path)
+    let chunk_res = fs_pread(f, offset, to_read)
+    let _ = fs_close(f)
+    let chunk = chunk_res?
+    let mut text = job_bytes_to_tail_str(chunk)
+    if offset > 0 {
+        let nl = text.find("\n")
+        if nl >= 0 and nl + 1 < text.len() {
+            text = text[nl + 1..]
+        }
+    }
+    return Ok(text)
+}
+
 priv fn job_refresh(mut reg: JobRegistry, idx: i64) -> void needs { fs, exec, clock } {
     let cur = reg.jobs[idx]
     if not job_is_running(cur.status) {
@@ -167,7 +228,10 @@ priv fn job_refresh(mut reg: JobRegistry, idx: i64) -> void needs { fs, exec, cl
             Ok(txt) => job_parse_rc(txt)
             Err(_) => 0
         }
-        let _ = exec_wait(cur.handle, 1000, 1024)
+        match exec_wait(cur.handle, 1000, 1024) {
+            Ok(_) {}
+            Err(_) {}
+        }
         reg.jobs[idx].status = JobStatus.Exited
         reg.jobs[idx].exit_code = rc
         reg.jobs[idx].finished_at_ms = now_ms()
@@ -175,8 +239,23 @@ priv fn job_refresh(mut reg: JobRegistry, idx: i64) -> void needs { fs, exec, cl
     }
     let t = now_ms()
     if t - cur.started_at_ms >= cur.timeout_ms {
-        let _ = exec_kill(cur.handle)
-        let _ = exec_wait(cur.handle, 1000, 1024)
+        let kill_ok = exec_kill(cur.handle)
+        let wait_res = exec_wait(cur.handle, 1000, 1024)
+        let late_done = match fs_exists(rc_path) {
+            Ok(b) => b
+            Err(_) => false
+        }
+        if not kill_ok and late_done {
+            let rc = match fs_read_text(rc_path) {
+                Ok(txt) => job_parse_rc(txt)
+                Err(_) => 0
+            }
+            reg.jobs[idx].status = JobStatus.Exited
+            reg.jobs[idx].exit_code = rc
+            reg.jobs[idx].finished_at_ms = t
+            return
+        }
+        let _ = wait_res
         reg.jobs[idx].status = JobStatus.TimedOut
         reg.jobs[idx].exit_code = -9
         reg.jobs[idx].finished_at_ms = t
@@ -249,19 +328,42 @@ fn job_logs(reg: JobRegistry, job_id: str, tail_lines: i64, max_bytes: i64) -> R
     if not exists {
         return Ok("")
     }
-    let text = fs_read_text(path)?
+    let text = job_read_bounded_tail(path, limit)?
     let tailed = job_tail_lines_text(text, keep)
     return Ok(job_bound_bytes_tail(tailed, limit))
 }
 
-fn job_kill(mut reg: JobRegistry, job_id: str) -> Result<BgJob, str> needs { exec, clock } {
+fn job_kill(mut reg: JobRegistry, job_id: str) -> Result<BgJob, str> needs { fs, exec, clock } {
     let idx = job_find_index(reg, job_id)
     if idx < 0 {
         return Err(f"jobs: unknown job_id `{job_id}`")
     }
+    job_refresh(mut reg, idx)
     if job_is_running(reg.jobs[idx].status) {
-        let _ = exec_kill(reg.jobs[idx].handle)
-        let _ = exec_wait(reg.jobs[idx].handle, 1000, 1024)
+        let cur = reg.jobs[idx]
+        let kill_ok = exec_kill(cur.handle)
+        let wait_res = exec_wait(cur.handle, 1000, 1024)
+        let rc_path = f"{cur.log_path}.rc"
+        let late_done = match fs_exists(rc_path) {
+            Ok(b) => b
+            Err(_) => false
+        }
+        if not kill_ok and late_done {
+            let rc = match fs_read_text(rc_path) {
+                Ok(txt) => job_parse_rc(txt)
+                Err(_) => 0
+            }
+            reg.jobs[idx].status = JobStatus.Exited
+            reg.jobs[idx].exit_code = rc
+            reg.jobs[idx].finished_at_ms = now_ms()
+            return Ok(reg.jobs[idx])
+        }
+        if not kill_ok {
+            match wait_res {
+                Err(we) => return Err(f"jobs: kill/wait failed for `{job_id}`: {we}")
+                Ok(_) {}
+            }
+        }
         reg.jobs[idx].status = JobStatus.Killed
         reg.jobs[idx].exit_code = -9
         reg.jobs[idx].finished_at_ms = now_ms()
