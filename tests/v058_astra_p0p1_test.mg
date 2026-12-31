@@ -15,6 +15,19 @@ test "v058 P0-1 explicit metered api_key_override keeps api_metered billing even
     assert r_oauth.billing_mode == "subscription"
 }
 
+test "v058 P0-1 a metered key overrides configured Anthropic subscription billing" with fs, env, fake_clock(1000) {
+    let cfg = parse_config_toml(r#"
+[routes.claude_sub]
+protocol = "anthropic_messages"
+model = "claude-sonnet-4-6"
+billing_mode = "subscription"
+"#)?
+    let metered = resolve_session_route(cfg, "claude_sub", "", "", "sk-ant-api03-test-key")
+    assert metered.billing_mode == "api_metered"
+    let oauth = resolve_session_route(cfg, "claude_sub", "", "", "sk-ant-oat01-test-token")
+    assert oauth.billing_mode == "subscription"
+}
+
 test "v058 P0-3 refinery promotion refuses to overwrite ignored local file in base checkout" with fs, exec, fake_clock(1000), rand {
     let tag = f"{rand_u64()}"
     let repo = f"/tmp/mage_p03_ignored_{tag}"
