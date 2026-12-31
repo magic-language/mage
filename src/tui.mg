@@ -193,14 +193,20 @@ fn tui_render_status_bar(st: TuiStatus, color: bool) -> str {
     return s
 }
 
+struct TuiDiffLine {
+    text: str
+    has_nl: bool
+}
+
 fn tui_split_lines(text: str) -> [str] {
     let mut out: [str] = []
     if text.len() == 0 {
         return out
     }
     let parts = text.split("\n")
+    let ends_nl = text.ends_with("\n")
     let mut n = parts.len()
-    if text.ends_with("\n") and n > 0 {
+    if ends_nl and n > 0 {
         n = n - 1
     }
     let mut i = 0
@@ -211,20 +217,61 @@ fn tui_split_lines(text: str) -> [str] {
     return out
 }
 
+fn tui_split_diff_lines(text: str) -> [TuiDiffLine] {
+    let mut out: [TuiDiffLine] = []
+    if text.len() == 0 {
+        return out
+    }
+    let parts = text.split("\n")
+    let ends_nl = text.ends_with("\n")
+    let mut n = parts.len()
+    if ends_nl and n > 0 {
+        n = n - 1
+    }
+    let mut i = 0
+    while i < n {
+        let last_no_nl = (i == n - 1) and (not ends_nl)
+        out.push(TuiDiffLine(text: parts[i], has_nl: not last_no_nl))
+        i = i + 1
+    }
+    return out
+}
+
+fn tui_diff_line_eq(x: TuiDiffLine, y: TuiDiffLine) -> bool {
+    if x.has_nl != y.has_nl {
+        return false
+    }
+    return x.text == y.text
+}
+
+fn tui_diff_no_nl_marker() -> str {
+    return "\\ No newline at end of file"
+}
+
+fn tui_diff_marker_line(removed: bool, color: bool) -> str {
+    if removed {
+        return tui_color_line(tui_diff_no_nl_marker(), "[31m", color)
+    }
+    return tui_color_line(tui_diff_no_nl_marker(), "[32m", color)
+}
+
 fn tui_render_diff(path: str, old_text: str, new_text: str, max_lines: i64, color: bool) -> str {
-    let a = tui_split_lines(old_text)
-    let b = tui_split_lines(new_text)
+    let a = tui_split_diff_lines(old_text)
+    let b = tui_split_diff_lines(new_text)
     let la = a.len()
     let lb = b.len()
     let mut lines: [str] = []
     lines.push(tui_color_line(f"--- a/{path}", "[36m", color))
     lines.push(tui_color_line(f"+++ b/{path}", "[36m", color))
     if old_text != new_text {
+        let old_nl = old_text.ends_with("\n")
+        let new_nl = new_text.ends_with("\n")
+        let nl_diff = old_nl != new_nl
         let mut pre = 0
         let lim = if la < lb { la } else { lb }
         let mut scanning = true
         while pre < lim and scanning {
-            if a[pre] == b[pre] {
+            if tui_diff_line_eq(a[pre], b[pre]) {
                 pre = pre + 1
             } else {
                 scanning = false
@@ -234,7 +281,7 @@ fn tui_render_diff(path: str, old_text: str, new_text: str, max_lines: i64, colo
         let rem = lim - pre
         let mut scanning2 = true
         while suf < rem and scanning2 {
-            if a[la - 1 - suf] == b[lb - 1 - suf] {
+            if tui_diff_line_eq(a[la - 1 - suf], b[lb - 1 - suf]) {
                 suf = suf + 1
             } else {
                 scanning2 = false
@@ -265,12 +312,15 @@ fn tui_render_diff(path: str, old_text: str, new_text: str, max_lines: i64, colo
         lines.push(tui_color_line(f"@@ -{a_start},{a_count} +{a_start},{b_count} @@", "[36m", color))
         let mut i = pre - ctx_before
         while i < pre {
-            lines.push(f" {a[i]}")
+            lines.push(f" {a[i].text}")
             i = i + 1
         }
         let mut k = 0
         while k < a_emit {
-            lines.push(tui_color_line(f"-{a[pre + k]}", "[31m", color))
+            lines.push(tui_color_line(f"-{a[pre + k].text}", "[31m", color))
+            if nl_diff and not a[pre + k].has_nl {
+                lines.push(tui_diff_marker_line(true, color))
+            }
             k = k + 1
         }
         if a_emit < a_len {
@@ -278,7 +328,10 @@ fn tui_render_diff(path: str, old_text: str, new_text: str, max_lines: i64, colo
         }
         let mut m = 0
         while m < b_emit {
-            lines.push(tui_color_line(f"+{b[pre + m]}", "[32m", color))
+            lines.push(tui_color_line(f"+{b[pre + m].text}", "[32m", color))
+            if nl_diff and not b[pre + m].has_nl {
+                lines.push(tui_diff_marker_line(false, color))
+            }
             m = m + 1
         }
         if b_emit < b_len {
@@ -286,7 +339,7 @@ fn tui_render_diff(path: str, old_text: str, new_text: str, max_lines: i64, colo
         }
         let mut t = 0
         while t < ctx_after {
-            lines.push(f" {b[lb - suf + t]}")
+            lines.push(f" {b[lb - suf + t].text}")
             t = t + 1
         }
     }

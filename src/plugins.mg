@@ -30,10 +30,11 @@ struct HookOutcome {
 struct PluginRegistry {
     tools: [PluginToolDef]
     hooks: [HookDef]
+    errors: [str]
 }
 
 fn plugin_registry_empty() -> PluginRegistry {
-    return PluginRegistry(tools: [], hooks: [])
+    return PluginRegistry(tools: [], hooks: [], errors: [])
 }
 
 fn plugins_clamp_timeout(v: i64) -> i64 {
@@ -430,11 +431,25 @@ fn plugins_has_tool(tools: [PluginToolDef], name: str) -> bool {
     return false
 }
 
+fn plugins_join_errors(errors: [str]) -> str {
+    let sb = StrBuf.new(256)
+    let mut i = 0
+    while i < errors.len() {
+        if i > 0 {
+            sb.push("; ")
+        }
+        sb.push(errors[i])
+        i = i + 1
+    }
+    return sb.to_str()
+}
+
 fn plugins_load_dir(repo_dir: str) -> Result<PluginRegistry, str> needs { fs } {
     let tools_dir = repo_dir + "/.mage/tools"
     let hooks_dir = repo_dir + "/.mage/hooks"
     let mut tools: [PluginToolDef] = []
     let mut hooks: [HookDef] = []
+    let mut errors: [str] = []
     if fs_is_dir(tools_dir) {
         let names = match plugins_sorted_json_names(tools_dir) {
             Ok(v) => {
@@ -447,26 +462,24 @@ fn plugins_load_dir(repo_dir: str) -> Result<PluginRegistry, str> needs { fs } {
         let mut i = 0
         while i < names.len() {
             let p = tools_dir + "/" + names[i]
-            let text = match fs_read_text(p) {
-                Ok(v) => {
-                    v
+            match fs_read_text(p) {
+                Ok(text) => {
+                    match plugins_parse_tool(text, p) {
+                        Ok(def) => {
+                            if plugins_has_tool(tools, def.name) {
+                                return Err("plugins: duplicate tool name `" + def.name + "` in " + p)
+                            }
+                            tools.push(def)
+                        }
+                        Err(e) => {
+                            errors.push(e)
+                        }
+                    }
                 }
                 Err(e) => {
-                    return Err("plugins: cannot read " + p + ": " + e)
+                    errors.push("plugins: cannot read " + p + ": " + e)
                 }
             }
-            let def = match plugins_parse_tool(text, p) {
-                Ok(v) => {
-                    v
-                }
-                Err(e) => {
-                    return Err(e)
-                }
-            }
-            if plugins_has_tool(tools, def.name) {
-                return Err("plugins: duplicate tool name `" + def.name + "` in " + p)
-            }
-            tools.push(def)
             i = i + 1
         }
     }
@@ -482,27 +495,40 @@ fn plugins_load_dir(repo_dir: str) -> Result<PluginRegistry, str> needs { fs } {
         let mut i = 0
         while i < names.len() {
             let p = hooks_dir + "/" + names[i]
-            let text = match fs_read_text(p) {
-                Ok(v) => {
-                    v
+            match fs_read_text(p) {
+                Ok(text) => {
+                    match plugins_parse_hook(text, p) {
+                        Ok(def) => {
+                            hooks.push(def)
+                        }
+                        Err(e) => {
+                            errors.push(e)
+                        }
+                    }
                 }
                 Err(e) => {
-                    return Err("plugins: cannot read " + p + ": " + e)
+                    errors.push("plugins: cannot read " + p + ": " + e)
                 }
             }
-            let def = match plugins_parse_hook(text, p) {
-                Ok(v) => {
-                    v
-                }
-                Err(e) => {
-                    return Err(e)
-                }
-            }
-            hooks.push(def)
             i = i + 1
         }
     }
-    return Ok(PluginRegistry(tools: tools, hooks: hooks))
+    if errors.len() > 0 and tools.len() == 0 and hooks.len() == 0 {
+        return Err(plugins_join_errors(errors))
+    }
+    return Ok(PluginRegistry(tools: tools, hooks: hooks, errors: errors))
+}
+
+fn plugins_load_dir_strict(repo_dir: str) -> Result<PluginRegistry, str> needs { fs } {
+    let reg = plugins_load_dir(repo_dir)?
+    if reg.errors.len() > 0 {
+        return Err(plugins_join_errors(reg.errors))
+    }
+    return Ok(reg)
+}
+
+fn plugins_registry_errors(reg: PluginRegistry) -> [str] {
+    return reg.errors
 }
 
 fn plugins_find_tool(reg: PluginRegistry, name: str) -> Result<PluginToolDef, str> {
