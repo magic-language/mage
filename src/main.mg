@@ -25,6 +25,7 @@ import plugins
 
 struct RunResult {
     status: str
+    hard_deadline_ms: i64
     turns: i64
     cost_cents: i64
     cost_micro_usd: i64
@@ -704,7 +705,22 @@ priv fn find_mcp_server_cfg(servers: [McpServerConfig], name: str) -> Option<Mcp
     return None
 }
 
-priv fn dispatch_mcp_tool_call(mcp_servers: [McpServerConfig], tc: ToolCall) -> ToolExecOutcome needs { exec, net, clock } {
+priv fn dispatch_mcp_with_hooks(mcp_servers: [McpServerConfig], plug_reg: PluginRegistry, workdir: str, tc: ToolCall, deadline_ms: i64) -> ToolExecOutcome needs { exec, net, clock } {
+    if deadline_expired(deadline_ms) {
+        return hard_timeout_tool_outcome(tc.name)
+    }
+    let ht0 = now_ms()
+    let (blocked, reason) = run_pre_tool_hooks(plug_reg, workdir, tc.name, tc.input_json)
+    if blocked {
+        let mut out = empty_outcome("exec", ht0, now_ms())
+        out.output = reason
+        out.exit_code = 1
+        return out
+    }
+    return dispatch_mcp_tool_call(mcp_servers, tc, deadline_ms)
+}
+
+priv fn dispatch_mcp_tool_call(mcp_servers: [McpServerConfig], tc: ToolCall, deadline_ms: i64) -> ToolExecOutcome needs { exec, net, clock } {
     let t0 = now_ms()
     match mcp_parse_qualified_name(tc.name) {
         Err(e) {
@@ -725,7 +741,16 @@ priv fn dispatch_mcp_tool_call(mcp_servers: [McpServerConfig], tc: ToolCall) -> 
                     return oc
                 }
                 Some(cfg) {
-                    let res = mcp_call_tool(cfg, tool_name, tc.input_json)
+                    if deadline_expired(deadline_ms) {
+                        return hard_timeout_tool_outcome(tc.name)
+                    }
+                    let timeout_ms = deadline_timeout(mcp_clamp_timeout(cfg.timeout_ms), deadline_ms)
+                    if timeout_ms < 100 {
+                        return hard_timeout_tool_outcome(tc.name)
+                    }
+                    let bounded = McpServerConfig(name: cfg.name, transport: cfg.transport, cmd: cfg.cmd,
+                        args: cfg.args, url: cfg.url, env: cfg.env, timeout_ms: timeout_ms)
+                    let res = mcp_call_tool(bounded, tool_name, tc.input_json)
                     let t1 = now_ms()
                     match res {
                         Ok(cr) {
@@ -1125,9 +1150,13 @@ priv fn dispatch_mutating_tool(
     mut job_reg: JobRegistry,
     block_run: bool,
     block_run_msg: str,
-    plug_reg: PluginRegistry
+    plug_reg: PluginRegistry,
+    hard_deadline_ms: i64
 ) -> ToolExecOutcome needs { fs, exec, env, clock, async } {
     let t0 = now_ms()
+    if deadline_expired(hard_deadline_ms) {
+        return hard_timeout_tool_outcome(tc.name)
+    }
     if tc.name == "edit" or tc.name == "edit_file" {
         let path = parse_json_str_or(tc.input_json, "path", "")
         if not is_path_owned_strict(path, owned_files, allow_unrestricted) {
@@ -1488,7 +1517,7 @@ priv fn dispatch_mutating_tool(
                 check_queue_wait_ms: 0
             )
         }
-        let timeout_ms = parse_json_i64_or(tc.input_json, "timeout_ms", 30000)
+        let requested_timeout_ms = parse_json_i64_or(tc.input_json, "timeout_ms", 30000)
         let soft_arg = parse_json_i64_or(tc.input_json, "soft_timeout_ms", 0)
         let mut soft_ms = soft_arg
         if soft_ms <= 0 and cmd_args.len() == 0 {
@@ -1508,7 +1537,13 @@ priv fn dispatch_mutating_tool(
         }
         let wait_ms = coord_acquire_build(coord)
         let t_exec0 = now_ms()
-        if soft_ms > 0 and cmd_args.len() == 0 {
+        if deadline_expired(hard_deadline_ms) {
+            coord_release_build(coord)
+            return hard_timeout_tool_outcome(tc.name)
+        }
+        let defaulted_timeout = if requested_timeout_ms > 0 { requested_timeout_ms } else { 30000 }
+        let timeout_ms = deadline_timeout(defaulted_timeout, hard_deadline_ms)
+        if hard_deadline_ms <= 0 and soft_ms > 0 and cmd_args.len() == 0 {
             let hard_ms = max(timeout_ms, soft_ms * 4)
             let sres = run_command_soft(mut job_reg, workdir, cmd, soft_ms, hard_ms)
             let t_exec1 = now_ms()
@@ -1564,7 +1599,7 @@ priv fn dispatch_mutating_tool(
                 )
             }
         }
-        let res = tool_run_ex(workdir, spill_dir, step_id, call_idx, cmd, cmd_args, timeout_ms)
+        let res = run_tool_command_before_deadline(workdir, spill_dir, step_id, call_idx, cmd, cmd_args, timeout_ms, hard_deadline_ms)
         let t_exec1 = now_ms()
         coord_release_build(coord)
         let exec_dur = max(t_exec1 - t_exec0, 0)
@@ -1656,7 +1691,14 @@ priv fn dispatch_mutating_tool(
                 }
             }
         }
-        let jres = job_start(mut job_reg, cmd, eff_cwd, timeout_ms)
+        if deadline_expired(hard_deadline_ms) {
+            return hard_timeout_tool_outcome(tc.name)
+        }
+        let job_timeout = deadline_timeout(job_effective_timeout_ms(timeout_ms), hard_deadline_ms)
+        if job_timeout < 1000 {
+            return hard_timeout_tool_outcome(tc.name)
+        }
+        let jres = job_start(mut job_reg, cmd, eff_cwd, job_timeout)
         let t1 = now_ms()
         return match jres {
             Ok(j) => ToolExecOutcome(
@@ -1952,7 +1994,7 @@ priv fn dispatch_mutating_tool(
 
     match plugins_find_tool(plug_reg, tc.name) {
         Ok(ptdef) {
-            let pres = plugins_exec_tool(ptdef, tc.input_json, workdir)
+            let pres = run_plugin_tool_before_deadline(ptdef, tc.input_json, workdir, hard_deadline_ms)
             let t1 = now_ms()
             let dur = max(t1 - t0, 0)
             return match pres {
@@ -2068,8 +2110,55 @@ fn execute_tool_batch_with_jobs_ext(
         turns_since_mutation,
         plug_reg,
         none_roots,
-        mut g
+        mut g,
+        0
     )
+}
+
+priv fn hard_timeout_tool_outcome(name: str) -> ToolExecOutcome needs { clock } {
+    let t = now_ms()
+    let mut out = empty_outcome(tool_category(name), t, t)
+    out.output = "hard_timeout"
+    out.exit_code = -1
+    return out
+}
+
+priv fn run_plugin_tool_before_deadline(ptdef: PluginToolDef, input_json: str, workdir: str, deadline_ms: i64) -> Result<(bool, str), str> needs { exec, clock } {
+    if deadline_ms <= 0 {
+        return plugins_exec_tool(ptdef, input_json, workdir)
+    }
+    if deadline_expired(deadline_ms) {
+        return Err("hard_timeout")
+    }
+    let envm: Map<str, str> = {}
+    envm.set("MAGE_TOOL_NAME", ptdef.name)
+    envm.set("MAGE_REPO_DIR", workdir)
+    let cap = deadline_timeout(plugins_clamp_timeout(ptdef.timeout_ms), deadline_ms)
+    let (rc, out, err) = exec_run_ex(ptdef.command, ptdef.args, workdir, envm, input_json, cap)?
+    return Ok((rc == 0, plugins_bound_combined(out, err, 16384)))
+}
+priv fn run_tool_command_before_deadline(workdir: str, spill_dir: str, step_id: i64, call_idx: i64, cmd: str, args: [str], timeout_ms: i64, deadline_ms: i64) -> Result<(i64, str), str> needs { clock, fs, exec } {
+    if deadline_expired(deadline_ms) {
+        return Err("hard_timeout")
+    }
+    let cap = deadline_timeout(timeout_ms, deadline_ms)
+    if deadline_ms <= 0 or cap >= 100 {
+        return tool_run_ex(workdir, spill_dir, step_id, call_idx, cmd, args, cap)
+    }
+    let clean_cmd = cmd.trim()
+    if clean_cmd == "" {
+        return Err("run: cmd must not be empty")
+    }
+    let mut timed_args = ["--signal=KILL", "--", f"{cap}e-3"]
+    if args.len() == 0 and needs_shell_fallback(clean_cmd) {
+        timed_args.push("/bin/sh")
+        timed_args.push("-c")
+    }
+    timed_args.push(clean_cmd)
+    for arg in args {
+        timed_args.push(arg)
+    }
+    return tool_run_ex(workdir, spill_dir, step_id, call_idx, "timeout", timed_args, cap)
 }
 
 fn execute_tool_batch_with_jobs_ext2(
@@ -2088,19 +2177,23 @@ fn execute_tool_batch_with_jobs_ext2(
     turns_since_mutation: i64,
     plug_reg: PluginRegistry,
     read_roots: [str],
-    mut guard: RepeatCallGuard
+    mut guard: RepeatCallGuard,
+    hard_deadline_ms: i64
 ) -> [ToolExecOutcome] needs { fs, exec, env, clock, async } {
     let n = calls.len()
     let mut outcomes: [ToolExecOutcome] = []
     let mut init_i: i64 = 0
     while init_i < n {
-        outcomes.push(empty_outcome("read", 0, 0))
+        outcomes.push(hard_timeout_tool_outcome(calls[init_i].name))
         init_i += 1
     }
 
     let mut batch_mutations: i64 = 0
     let mut i: i64 = 0
     while i < n {
+        if deadline_expired(hard_deadline_ms) {
+            break
+        }
         if is_read_only_tool(calls[i].name) {
             let start = i
             while i < n and is_read_only_tool(calls[i].name) {
@@ -2108,7 +2201,7 @@ fn execute_tool_batch_with_jobs_ext2(
             }
             let mut runnable: [i64] = []
             let mut h_idx = start
-            while h_idx < i {
+            while h_idx < i and not deadline_expired(hard_deadline_ms) {
                 let ht0 = now_ms()
                 let (h_blocked, h_reason) = run_pre_tool_hooks(plug_reg, workdir, calls[h_idx].name, calls[h_idx].input_json)
                 if h_blocked {
@@ -2146,7 +2239,14 @@ fn execute_tool_batch_with_jobs_ext2(
                 }
             }
             let count2 = live_runnable.len()
-            if count2 >= 2 {
+            if hard_deadline_ms > 0 {
+                for read_idx in live_runnable {
+                    if deadline_expired(hard_deadline_ms) {
+                        break
+                    }
+                    outcomes[read_idx] = dispatch_read_only_tool_ex(coord, workdir, spill_dir, calls[read_idx], read_roots)
+                }
+            } else if count2 >= 2 {
                 let ch: Channel<(i64, ToolExecOutcome)> = chan(count2)
                 let roots_joined = read_roots_join(read_roots)
                 scope {
@@ -2193,7 +2293,7 @@ fn execute_tool_batch_with_jobs_ext2(
             let pg_action = progress_guard_calibrated_action(is_team_mode, allow_noop, cur_muts, safe_tsm)
             let block_run = pg_action == "hard_block"
             let block_msg = progress_guard_message_for_state(is_team_mode, cur_muts)
-            let mut oc = dispatch_mutating_tool(workdir, spill_dir, step_id, i, calls[i], owned_files, allow_unrestricted, coord, mut known_revs, mut job_reg, block_run, block_msg, plug_reg)
+            let mut oc = dispatch_mutating_tool(workdir, spill_dir, step_id, i, calls[i], owned_files, allow_unrestricted, coord, mut known_revs, mut job_reg, block_run, block_msg, plug_reg, hard_deadline_ms)
             let cname = calls[i].name
             if pg_action == "soft_warn" and cname == "run" {
                 let rcmd = parse_json_str_or(calls[i].input_json, "cmd", "")
@@ -2286,7 +2386,8 @@ fn execute_tool_batch_with_state(
         turns_since_mutation,
         plug_reg,
         roots,
-        mut guard
+        mut guard,
+        0
     )
     let _ = job_cleanup_all(mut tmp_jobs)
     return res
@@ -2329,7 +2430,10 @@ priv fn verify_branch_owned_files(repo_dir: str, base_sha: str, commit_sha: str,
     return Ok()
 }
 
-priv fn can_remove_worker_worktree(wt_path: str) -> bool needs { exec } {
+fn can_remove_worker_worktree(wt_path: str, owned: bool, resumed: bool) -> bool needs { exec } {
+    if not owned or resumed {
+        return false
+    }
     return match git_exec(wt_path, ["-c", "core.quotePath=false", "status", "--ignored", "--porcelain", "--untracked-files=all"], 10000) {
         Err(_) => false
         Ok(st) {
@@ -2616,29 +2720,8 @@ fn perform_soft_timeout_supervisor_check(
         }
         hard_deadline_ms = now_ms() + rem_hard_ms
     }
-    let mut eff_chk_req = chk_req
-    if hard_timeout_ms > 0 {
-        rem_hard_ms = hard_deadline_ms - now_ms()
-        if rem_hard_ms <= 0 {
-            let _ = trace_flush(trace_handle)
-            return Err("hard_timeout")
-        }
-        let chk_cap = min(chk_req.timeout_ms, max(rem_hard_ms, 100))
-        if chk_cap > 0 and chk_cap < chk_req.timeout_ms {
-            eff_chk_req = TurnRequest(
-                system_prompt: chk_req.system_prompt,
-                messages: chk_req.messages,
-                tools: chk_req.tools,
-                max_tokens: chk_req.max_tokens,
-                timeout_ms: chk_cap,
-                stream: chk_req.stream,
-                provider_ignore: chk_req.provider_ignore,
-                workdir: chk_req.workdir
-            )
-        }
-    }
-    let chk_payload_res = build_adapter_request_body(route, eff_chk_req)
-    let chk_chars = preflight_ctx_chars(route, chk_payload_res, eff_chk_req)
+    let chk_payload_res = build_adapter_request_body(route, chk_req)
+    let chk_chars = preflight_ctx_chars(route, chk_payload_res, chk_req)
     let chk_payload = match chk_payload_res {
         Ok(p) => p
         Err(_) => ""
@@ -2663,7 +2746,8 @@ fn perform_soft_timeout_supervisor_check(
             return Err(reason)
         }
     }
-    if hard_timeout_ms > 0 and now_ms() >= hard_deadline_ms {
+    let rem_after_wait = hard_deadline_ms - now_ms()
+    if hard_timeout_ms > 0 and rem_after_wait <= 0 {
         let _ = coord_refund_provider_turn(coord, move chk_lease)
         trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "soft_timeout_check_denied", f"turn={turn} reason=hard_timeout_after_wait")
         let _ = trace_flush(trace_handle)
@@ -2681,7 +2765,7 @@ fn perform_soft_timeout_supervisor_check(
     let mut chk_pricing_known = true
     let mut chk_start_ms: i64 = now_ms()
     let mut chk_end_ms: i64 = chk_start_ms
-    let chk_res = complete_route_with_payload(route, api_key_override, eff_chk_req, chk_payload)
+    let chk_res = complete_route_before_deadline(route, api_key_override, chk_req, chk_payload, hard_deadline_ms)
     match chk_res {
         Ok(cr) {
             let cu = cr.usage
@@ -2761,6 +2845,9 @@ fn perform_soft_timeout_supervisor_check(
         if chk_ok { "ok" } else { "error" },
         if chk_ok { "" } else { "soft_timeout_check_failed" }
     )
+    if deadline_expired(hard_deadline_ms) {
+        return Err("hard_timeout")
+    }
     return Ok(SoftTimeoutCheckOutcome(
         decision: dec.decision,
         reason: dec.reason,
@@ -2776,6 +2863,117 @@ fn perform_soft_timeout_supervisor_check(
         pricing_known: chk_pricing_known,
         ctx_chars: chk_chars
     ))
+}
+
+priv fn deadline_expired(deadline_ms: i64) -> bool needs { clock } {
+    return deadline_ms > 0 and now_ms() >= deadline_ms
+}
+
+priv fn deadline_timeout(timeout_ms: i64, deadline_ms: i64) -> i64 needs { clock } {
+    return if deadline_ms > 0 { min(timeout_ms, max(deadline_ms - now_ms(), 1)) } else { timeout_ms }
+}
+
+priv fn deadline_request(req: TurnRequest, timeout_ms: i64) -> TurnRequest {
+    return TurnRequest(
+        system_prompt: req.system_prompt,
+        messages: req.messages,
+        tools: req.tools,
+        max_tokens: req.max_tokens,
+        timeout_ms: timeout_ms,
+        stream: req.stream,
+        provider_ignore: req.provider_ignore,
+        workdir: req.workdir
+    )
+}
+
+priv fn provider_deadline_error(route: ModelRoute, t0: i64) -> ProviderError needs { clock } {
+    return ProviderError(kind: "hard_timeout", http_status: 0, retry_after_ms: 0, confirmed_pre_gen: true,
+        request_bytes: 0, start_ms: t0, end_ms: now_ms(), provider_name: route.provider, message: "hard_timeout")
+}
+
+priv fn complete_route_before_deadline(route: ModelRoute, api_key_override: str, req: TurnRequest, payload: str, deadline_ms: i64) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
+    if deadline_ms <= 0 {
+        return complete_route_with_payload(route, api_key_override, req, payload)
+    }
+    let proto = normalize_protocol(route.protocol, route.base_url)
+    let route_timeout = if route.timeout_ms > 0 { route.timeout_ms } else { 60000 }
+    let req_timeout = if req.timeout_ms > 0 { min(req.timeout_ms, route_timeout) } else { route_timeout }
+    let cap = min(req_timeout, 600000)
+    let t0 = now_ms()
+    if t0 >= deadline_ms {
+        return Err(provider_deadline_error(route, t0))
+    }
+    if proto == "cli_bridge" {
+        let timeout_ms = min(cap, deadline_ms - t0)
+        if timeout_ms < 100 {
+            return Err(provider_deadline_error(route, t0))
+        }
+        return run_cli_bridge(route, deadline_request(req, timeout_ms))
+    }
+    let mut api_key = api_key_override.trim()
+    let mut account_id = ""
+    if api_key == "" and route.api_key_env.trim() != "" {
+        match env_get(route.api_key_env.trim()) {
+            Some(v) => api_key = v.trim()
+            None {}
+        }
+    }
+    let mut oauth_expired_src = ""
+    if api_key == "" and (proto == "anthropic_messages" or proto == "openai_codex" or proto == "github_copilot") {
+        let cred = discover_oauth_for_protocol(proto)
+        if cred.token != "" {
+            api_key = cred.token
+            account_id = cred.account_id
+        } else if cred.expired {
+            oauth_expired_src = cred.source
+        }
+    } else if proto == "openai_codex" {
+        match env_get("OPENAI_CODEX_ACCOUNT_ID") {
+            Some(v) => account_id = v.trim()
+            None {}
+        }
+        if account_id == "" {
+            let cred = discover_oauth_for_protocol("openai_codex")
+            account_id = cred.account_id
+        }
+    }
+    let low_base = route.base_url.trim().to_lower()
+    let is_local_url = low_base.contains("127.0.0.1") or low_base.contains("localhost")
+    if api_key == "" and proto != "local" and not (is_local_url and route.api_key_env.trim() == "") {
+        let err_msg = if oauth_expired_src != "" {
+            f"oauth_token_expired ({oauth_expired_src}): re-authenticate via CLI login or set {route.api_key_env}"
+        } else {
+            f"missing_api_key_env: {route.api_key_env}"
+        }
+        return Err(ProviderError(
+            kind: "auth_fatal",
+            http_status: 0,
+            retry_after_ms: 0,
+            confirmed_pre_gen: true,
+            request_bytes: payload.len(),
+            start_ms: t0,
+            end_ms: now_ms(),
+            provider_name: route.provider,
+            message: err_msg
+        ))
+    }
+    let send_t0 = now_ms()
+    let rem = deadline_ms - send_t0
+    if rem <= 0 {
+        return Err(provider_deadline_error(route, t0))
+    }
+    return call_http_adapter_with_account(route, req, api_key, account_id, payload, min(cap, rem), send_t0)
+}
+
+priv fn complete_route_with_reasoning_before_deadline(route: ModelRoute, api_key_override: str, req: TurnRequest, effort: str, deadline_ms: i64) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
+    if deadline_ms <= 0 {
+        return complete_route_with_key_and_reasoning(route, api_key_override, req, effort)
+    }
+    let payload = match build_adapter_request_body_with_reasoning(route, req, effort) {
+        Ok(body) => body
+        Err(_) => ""
+    }
+    return complete_route_before_deadline(route, api_key_override, req, payload, deadline_ms)
 }
 
 fn complete_route_with_payload(
@@ -3857,11 +4055,12 @@ fn run_agent_worker_wd(
     let mut wd_call_guard = repeat_call_guard_new()
 
     let worker_t0 = now_ms()
+    let hard_deadline_ms = if hard_timeout_wd_ms > 0 { worker_t0 + hard_timeout_wd_ms } else { 0 }
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
-            if hard_timeout_wd_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_wd_ms {
+            if deadline_expired(hard_deadline_ms) {
                 let _ = trace_flush(trace_handle)
                 status = "hard_timeout"
                 break
@@ -3877,15 +4076,20 @@ fn run_agent_worker_wd(
             } else {
                 max((sup_hold_micro + 9999) / 10000, 1)
             }
-            let sup_acq = coord_acquire_provider_turn_for_mode(coord, worker_bmode, sup_want_hold, eff_budget_wait)
+            let sup_acq = coord_acquire_provider_turn_for_mode(coord, worker_bmode, sup_want_hold, deadline_timeout(eff_budget_wait, hard_deadline_ms))
             let (sup_lease, sup_wait_ms, sup_hold_units) = match sup_acq {
                 Ok(tup) => tup
                 Err(reason) {
                     trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin_denied", f"turn={turns_done} reason={reason}")
                     let _ = trace_flush(trace_handle)
-                    status = reason
+                    status = if deadline_expired(hard_deadline_ms) { "hard_timeout" } else { reason }
                     break
                 }
+            }
+            if deadline_expired(hard_deadline_ms) {
+                let _ = coord_refund_provider_turn(coord, move sup_lease)
+                status = "hard_timeout"
+                break
             }
             let sup_hold_micro_eff = if use_micro_usd { sup_hold_units } else { sup_hold_units * 10000 }
             let sup_ign = watchdog_get_openrouter_ignored_providers(wd, now_ms())
@@ -3899,7 +4103,7 @@ fn run_agent_worker_wd(
             let mut sup_out_tok: i64 = 0
             let mut sup_start_ms: i64 = now_ms()
             let mut sup_end_ms: i64 = sup_start_ms
-            let sup_res = call_provider_raw_chat(api_url, api_key, model, sup_sys, sup_prompt, 256, 30000, sup_ign)
+            let sup_res = call_provider_raw_chat(api_url, api_key, model, sup_sys, sup_prompt, 256, deadline_timeout(min(30000, worker_route.timeout_ms), hard_deadline_ms), sup_ign)
             match sup_res {
                 Ok(sr) {
                     let u = sr.usage
@@ -3989,6 +4193,10 @@ fn run_agent_worker_wd(
             )
             trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin", f"turn={turns_done} action={sup_action} guidance={sup_guidance} cost_micro_usd={sup_turn_micro}")
             let _ = trace_flush(trace_handle)
+            if deadline_expired(hard_deadline_ms) {
+                status = "hard_timeout"
+                break
+            }
             if sup_action == "stop" {
                 status = "supervisor_stopped"
                 break
@@ -4037,15 +4245,13 @@ fn run_agent_worker_wd(
 
         while attempt <= max_retries + 1 {
             let mut eff_acq_wait = eff_budget_wait
-            let mut eff_req_to: i64 = 90000
             if hard_timeout_wd_ms > 0 {
-                let rem_wd = hard_timeout_wd_ms - max(now_ms() - worker_t0, 0)
+                let rem_wd = hard_deadline_ms - now_ms()
                 if rem_wd <= 0 {
                     fatal_turn_status = "hard_timeout"
                     break
                 }
                 eff_acq_wait = min(eff_acq_wait, max(rem_wd, 1))
-                eff_req_to = min(eff_req_to, max(rem_wd, 100))
             }
             let acq = if use_micro_usd and allows_zero_hold(worker_bmode) {
                 coord_acquire_provider_turn_for_mode(coord, worker_bmode, 0, eff_acq_wait)
@@ -4055,7 +4261,7 @@ fn run_agent_worker_wd(
             let (lease, prov_wait_ms, hold_units) = match acq {
                 Ok(tup) => tup
                 Err(reason) {
-                    if hard_timeout_wd_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_wd_ms {
+                    if deadline_expired(hard_deadline_ms) {
                         fatal_turn_status = "hard_timeout"
                     } else {
                         fatal_turn_status = reason
@@ -4063,14 +4269,14 @@ fn run_agent_worker_wd(
                     break
                 }
             }
-            if hard_timeout_wd_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_wd_ms {
-                let _ = coord_settle_provider_turn_ex(coord, move lease, 0, false)
+            if deadline_expired(hard_deadline_ms) {
+                let _ = coord_refund_provider_turn(coord, move lease)
                 fatal_turn_status = "hard_timeout"
                 break
             }
             let hold_micro = if use_micro_usd { hold_units } else { hold_units * 10000 }
             let ignored_providers = watchdog_get_openrouter_ignored_providers(wd, now_ms())
-            let call_res = call_provider_with_ignore(api_url, api_key, model, messages, eff_max_tokens, eff_req_to, ignored_providers)
+            let call_res = call_provider_with_ignore(api_url, api_key, model, messages, eff_max_tokens, deadline_timeout(90000, hard_deadline_ms), ignored_providers)
 
             match call_res {
                 Ok(r) {
@@ -4329,7 +4535,7 @@ fn run_agent_worker_wd(
             }
         }
 
-        if hard_timeout_wd_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_wd_ms {
+        if deadline_expired(hard_deadline_ms) {
             let _ = trace_flush(trace_handle)
             status = "hard_timeout"
             break
@@ -4418,16 +4624,9 @@ fn run_agent_worker_wd(
         }
 
         let mut batch_has_run = false
-        let mut batch_has_mcp = false
-        let mut regular_wd_calls: [ToolCall] = []
         for tc_chk in resp.tool_calls {
-            if tc_chk.name.starts_with("mcp__") {
-                batch_has_mcp = true
-            } else {
-                if tc_chk.name == "run" {
-                    batch_has_run = true
-                }
-                regular_wd_calls.push(tc_chk)
+            if tc_chk.name == "run" {
+                batch_has_run = true
             }
         }
         let pre_batch_rev = if batch_has_run {
@@ -4437,67 +4636,38 @@ fn run_agent_worker_wd(
         }
 
         let mut outcomes: [ToolExecOutcome] = []
-        if not batch_has_mcp {
-            outcomes = execute_tool_batch_with_jobs_ext2(
-                workdir,
-                spill_dir,
-                turns_done,
-                resp.tool_calls,
-                owned_files,
-                allow_unrestricted,
-                coord,
-                mut known_revs,
-                mut job_reg,
-                is_team_mode,
-                allow_noop,
-                accepted_mutations,
-                turns_since_mutation,
-                plug_reg,
-                wd_read_roots,
-                mut wd_call_guard
+        let mut call_idx: i64 = 0
+        let mut batch_mutations: i64 = 0
+        while call_idx < resp.tool_calls.len() and not deadline_expired(hard_deadline_ms) {
+            let call = resp.tool_calls[call_idx]
+            if call.name.starts_with("mcp__") {
+                outcomes.push(dispatch_mcp_with_hooks(mcp_servers, plug_reg, workdir, call, hard_deadline_ms))
+                call_idx += 1
+                continue
+            }
+            let mut span: [ToolCall] = []
+            while call_idx < resp.tool_calls.len() and not resp.tool_calls[call_idx].name.starts_with("mcp__") {
+                span.push(resp.tool_calls[call_idx])
+                call_idx += 1
+            }
+            let span_out = execute_tool_batch_with_jobs_ext2(
+                workdir, spill_dir, turns_done, span, owned_files, allow_unrestricted, coord,
+                mut known_revs, mut job_reg, is_team_mode, allow_noop, accepted_mutations + batch_mutations,
+                turns_since_mutation, plug_reg, wd_read_roots, mut wd_call_guard, hard_deadline_ms
             )
-        } else {
-            let reg_out = if regular_wd_calls.len() > 0 {
-                execute_tool_batch_with_jobs_ext2(
-                    workdir,
-                    spill_dir,
-                    turns_done,
-                    regular_wd_calls,
-                    owned_files,
-                    allow_unrestricted,
-                    coord,
-                    mut known_revs,
-                    mut job_reg,
-                    is_team_mode,
-                    allow_noop,
-                    accepted_mutations,
-                    turns_since_mutation,
-                    plug_reg,
-                    wd_read_roots,
-                    mut wd_call_guard
-                )
-            } else {
-                []
-            }
-            let mut r_idx: i64 = 0
-            for tc_w in resp.tool_calls {
-                if tc_w.name.starts_with("mcp__") {
-                    let ht0 = now_ms()
-                    let (h_blk, h_why) = run_pre_tool_hooks(plug_reg, workdir, tc_w.name, tc_w.input_json)
-                    if h_blk {
-                        let ht1 = now_ms()
-                        let mut boc = empty_outcome("exec", ht0, ht1)
-                        boc.output = h_why
-                        boc.exit_code = 1
-                        outcomes.push(boc)
-                    } else {
-                        outcomes.push(dispatch_mcp_tool_call(mcp_servers, tc_w))
-                    }
-                } else {
-                    outcomes.push(reg_out[r_idx])
-                    r_idx += 1
+            let mut span_idx: i64 = 0
+            for out in span_out {
+                let name = span[span_idx].name
+                if out.ok and (name == "write" or name == "write_file" or name == "edit" or name == "edit_file") and not is_noop_mutation_output(out.output) {
+                    batch_mutations += 1
                 }
+                outcomes.push(out)
+                span_idx += 1
             }
+        }
+        if deadline_expired(hard_deadline_ms) {
+            status = "hard_timeout"
+            break
         }
         let mut tool_result_blocks: [str] = []
         let mut openai_tool_msgs: [str] = []
@@ -4879,6 +5049,7 @@ fn run_agent_worker_wd(
 
     return Ok(RunResult(
         status: status,
+        hard_deadline_ms: hard_deadline_ms,
         turns: turns_done,
         cost_cents: spent_cents_report,
         cost_micro_usd: total_cost_micro,
@@ -5089,6 +5260,21 @@ priv fn configure_repo_magic_merge(repo_dir: str) -> Result<(str, str), str> nee
     }
 
     return Ok((base_branch, base_sha))
+}
+
+priv fn remove_empty_worktree_root(path: str) needs { exec } {
+    let _ = exec_run("rmdir", ["--", path], "/tmp", 15000)
+}
+
+fn finish_worktree_root(path: str, preserved_count: i64) -> str needs { fs, exec } {
+    if preserved_count > 0 {
+        return path
+    }
+    remove_empty_worktree_root(path)
+    return match fs_exists(path) {
+        Ok(exists) => if exists { path } else { "" }
+        _ => path
+    }
 }
 
 priv fn remove_dir_recursive(path: str) needs { exec } {
@@ -5891,12 +6077,14 @@ priv fn team_worker_loop(
 
         let mut ready_to_merge = false
         let mut commit_failure_phase = ""
+        let mut merge_deadline_ms: i64 = 0
         match run_res {
             Err(e) {
                 rep.error_msg = e
                 commit_failure_phase = "worker_error"
             }
             Ok(rr) {
+                merge_deadline_ms = rr.hard_deadline_ms
                 rep.status = rr.status
                 rep.turns = rr.turns
                 rep.cost_micro_usd = rr.cost_micro_usd
@@ -6110,7 +6298,11 @@ priv fn team_worker_loop(
         }
 
         watchdog_update_worker(wd, worker_id, task.id, "refinery", rep.turns, rep.accepted_mutations, rep.cost_micro_usd, now_ms())
-        let ref_acquisition = coord_acquire_refinery_bounded(coord, 300000)
+        let ref_acquisition = if deadline_expired(merge_deadline_ms) {
+            Err("hard_timeout")
+        } else {
+            coord_acquire_refinery_bounded(coord, deadline_timeout(300000, merge_deadline_ms))
+        }
         let ref_wait_ms = match ref_acquisition {
             Ok(ms) => ms
             Err(_) => 300000
@@ -6133,7 +6325,11 @@ priv fn team_worker_loop(
                 false
             }
         }
-        if ref_acquired and already_poisoned {
+        if deadline_expired(merge_deadline_ms) {
+            rep.status = "hard_timeout"
+            failure_phase = "hard_timeout"
+            rep.error_msg = "hard_timeout before integration"
+        } else if ref_acquired and already_poisoned {
             failure_phase = "refinery_poisoned"
             if rep.error_msg == "" {
                 rep.error_msg = f"refinery_poisoned: {poison_why}"
@@ -6142,7 +6338,11 @@ priv fn team_worker_loop(
             if oracle_cmd.trim() == "" {
                 verify_wait_ms = if verify_cmd.trim() != "" { coord_acquire_build(coord) } else { 0 }
                 let tm0 = now_ms()
-                let iso_res = integrate_branch_isolated_owned(repo_dir, base_branch, branch, task.id, verify_cmd, 60000, task.owned_files, task.owned_files.len() == 0)
+                let iso_res = if deadline_expired(merge_deadline_ms) {
+                    Err("hard_timeout before integration")
+                } else {
+                    integrate_branch_isolated_owned(repo_dir, base_branch, branch, task.id, verify_cmd, deadline_timeout(60000, merge_deadline_ms), task.owned_files, task.owned_files.len() == 0)
+                }
                 let iso_dur = max(now_ms() - tm0, 0)
                 if verify_cmd.trim() != "" {
                     coord_release_build(coord)
@@ -6342,7 +6542,11 @@ priv fn team_worker_loop(
                                 }
                             }
                         }
-                        let _ = cleanup_integration_worktree(iw)
+                        if can_remove_worker_worktree(iw.worktree_path, true, false) {
+                            let _ = cleanup_integration_worktree(iw)
+                        } else {
+                            rep.error_msg = f"{rep.error_msg} [preserved integration worktree={iw.worktree_path}]"
+                        }
                     }
                 }
             }
@@ -6350,7 +6554,7 @@ priv fn team_worker_loop(
 
         let mut preserved_branch = ""
         let mut preserved_worktree = ""
-        if merge_ok and wt_owned_by_mage and can_remove_worker_worktree(wt_path) {
+        if merge_ok and can_remove_worker_worktree(wt_path, wt_owned_by_mage, resumed_from != "") {
             let cl_t0 = now_ms()
             let (wr_rc, _, wr_err) = match git_exec(repo_dir, ["worktree", "remove", "--force", wt_path], 15000) {
                 Ok(t) => t
@@ -6680,20 +6884,15 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
             merged += 1
         } else {
             failed += 1
-            if rep.preserved_worktree != "" {
-                preserved_count += 1
-            }
+        }
+        if rep.preserved_worktree != "" {
+            preserved_count += 1
         }
         reports.push(rep)
         r_i += 1
     }
 
-    let mut preserved_root = ""
-    if preserved_count == 0 {
-        remove_dir_recursive(wt_root)
-    } else {
-        preserved_root = wt_root
-    }
+    let preserved_root = finish_worktree_root(wt_root, preserved_count)
 
     let run_sum = trace_emit_summary(trace_handle, num_workers)
     let team_flush_rc = trace_flush(trace_handle)
@@ -6939,9 +7138,9 @@ fn run_repair_core_with_routes(
                 wave_merged += 1
             } else {
                 wave_failed += 1
-                if rep.preserved_worktree != "" {
-                    total_preserved += 1
-                }
+            }
+            if rep.preserved_worktree != "" {
+                total_preserved += 1
             }
             wave_reports.push(rep)
             ri += 1
@@ -6951,6 +7150,7 @@ fn run_repair_core_with_routes(
             current_oracle = cur_or
         }
 
+        remove_empty_worktree_root(wave_wt_root)
         waves_summaries.push(RepairWaveSummary(
             wave: wave,
             start_score: start_score,
@@ -6984,14 +7184,12 @@ fn run_repair_core_with_routes(
         wave += 1
     }
 
-    let mut preserved_root = ""
-    if total_preserved == 0 {
-        remove_dir_recursive(wt_root)
-    } else {
-        preserved_root = wt_root
-    }
+    let preserved_root = finish_worktree_root(wt_root, total_preserved)
 
     let run_sum = trace_emit_summary(trace_handle, max_workers)
+    if trace_flush(trace_handle) < 0 {
+        return Err("trace_flush_failed: failed to persist repair summary trace")
+    }
     let snap = coord_snapshot(coord)
     let wd_snap = watchdog_tick_scan(wd, now_ms(), run_sum.total_cost_micro_usd)
     let is_complete = oracle_is_complete(
@@ -7869,8 +8067,18 @@ priv fn run_delegate_pool_worker(
             }
         }
         if ok_merge {
-            let _ = git_exec(repo_dir, ["worktree", "remove", "--force", wt_path], 15000)
-            let _ = git_exec(repo_dir, ["branch", "-D", branch], 10000)
+            let mut removed = false
+            if can_remove_worker_worktree(wt_path, wt_ok, false) {
+                match git_exec(repo_dir, ["worktree", "remove", "--force", wt_path], 15000) {
+                    Ok(t) => removed = t.0 == 0
+                    Err(_) {}
+                }
+            }
+            if removed {
+                let _ = git_exec(repo_dir, ["branch", "-D", branch], 10000)
+            } else {
+                note = f"{note} [preserved branch={branch} worktree={wt_path}]"
+            }
         }
         coord_release_worker(coord)
         send(res_ch, DelegateSubtaskOutcome(
@@ -7970,6 +8178,7 @@ priv fn execute_delegate_tool(
         sb.push(f"\n- {oc.task_id}: merged={oc.ok} {oc.note}")
         ri += 1
     }
+    remove_empty_worktree_root(wt_root)
     let header = f"delegate_result merged={merged}/{specs.len()} pool={pool_size}"
     return Ok(DelegateExecSummary(
         ok: merged == specs.len(),
@@ -8052,20 +8261,6 @@ fn run_agent_worker_route_with_jobs(
     let max_retries: i64 = 3
     let guard_allow_noop = is_team_mode and allow_noop
     let sup_interval = resolve_supervisor_interval()
-    let mut sup_hard_timeout_ms: i64 = 0
-    match env_get("MAGE_HARD_TIMEOUT_S") {
-        Some(hv) => {
-            match hv.trim().parse_i64() {
-                Some(n) => {
-                    if n > 0 {
-                        sup_hard_timeout_ms = n * 1000
-                    }
-                }
-                None {}
-            }
-        }
-        None {}
-    }
     let mut consecutive_readonly_turns: i64 = 0
     let mut readonly_nudge_sent = false
     let loop_read_roots = load_read_roots(workdir)
@@ -8157,12 +8352,13 @@ fn run_agent_worker_route_with_jobs(
         }
         None {}
     }
+    let hard_deadline_ms = if hard_timeout_ms > 0 { worker_t0 + hard_timeout_ms } else { 0 }
     let mut next_soft_check_ms = soft_timeout_ms
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
-            if sup_hard_timeout_ms > 0 and max(now_ms() - worker_t0, 0) >= sup_hard_timeout_ms {
+            if deadline_expired(hard_deadline_ms) {
                 let _ = trace_flush(trace_handle)
                 status = "hard_timeout"
                 break
@@ -8171,15 +8367,20 @@ fn run_agent_worker_route_with_jobs(
             let sup_prompt = build_supervisor_checkin_prompt(turns_done, accepted_mutations, total_cost_micro, completed_steps, failed_attempts)
             let sup_chars = sup_sys_prompt.len() + sup_prompt.len()
             let (sup_hold_micro, _) = estimate_worst_case_route_micro_usd(route, sup_chars, 256)
-            let sup_acq = coord_acquire_provider_turn_for_mode(coord, bmode, sup_hold_micro, 30000)
+            let sup_acq = coord_acquire_provider_turn_for_mode(coord, bmode, sup_hold_micro, deadline_timeout(30000, hard_deadline_ms))
             let (sup_lease, sup_wait_ms, sup_hold_units) = match sup_acq {
                 Ok(tup) => tup
                 Err(reason) {
                     trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin_denied", f"turn={turns_done} reason={reason}")
                     let _ = trace_flush(trace_handle)
-                    status = reason
+                    status = if deadline_expired(hard_deadline_ms) { "hard_timeout" } else { reason }
                     break
                 }
+            }
+            if deadline_expired(hard_deadline_ms) {
+                let _ = coord_refund_provider_turn(coord, move sup_lease)
+                status = "hard_timeout"
+                break
             }
             let sup_req = TurnRequest(
                 system_prompt: sup_sys_prompt,
@@ -8201,7 +8402,7 @@ fn run_agent_worker_route_with_jobs(
             let mut sup_out_tok: i64 = 0
             let mut sup_start_ms: i64 = now_ms()
             let mut sup_end_ms: i64 = sup_start_ms
-            let sup_res = complete_route_with_key_and_reasoning(route, api_key_override, sup_req, "low")
+            let sup_res = complete_route_with_reasoning_before_deadline(route, api_key_override, sup_req, "low", hard_deadline_ms)
             match sup_res {
                 Ok(sr) {
                     let u = sr.usage
@@ -8289,6 +8490,10 @@ fn run_agent_worker_route_with_jobs(
             )
             trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin", f"turn={turns_done} action={sup_action} guidance={sup_guidance} cost_micro_usd={sup_turn_micro}")
             let _ = trace_flush(trace_handle)
+            if deadline_expired(hard_deadline_ms) {
+                status = "hard_timeout"
+                break
+            }
             if sup_action == "stop" {
                 status = "supervisor_stopped"
                 break
@@ -8301,7 +8506,7 @@ fn run_agent_worker_route_with_jobs(
             }
         }
         let elapsed_worker_ms = max(now_ms() - worker_t0, 0)
-        if hard_timeout_ms > 0 and elapsed_worker_ms >= hard_timeout_ms {
+        if deadline_expired(hard_deadline_ms) {
             let _ = trace_flush(trace_handle)
             status = "hard_timeout"
             break
@@ -8456,15 +8661,13 @@ fn run_agent_worker_route_with_jobs(
                 }
             }
             let use_stream = proto == "openrouter" or proto == "openai_chat" or proto == "anthropic_messages" or proto == "openai_codex" or proto == "openai_responses" or proto == "github_copilot"
-            let mut eff_req_timeout = eff_timeout
             let mut eff_acq_timeout: i64 = 30000
             if hard_timeout_ms > 0 {
-                let rem_hard = hard_timeout_ms - max(now_ms() - worker_t0, 0)
+                let rem_hard = hard_deadline_ms - now_ms()
                 if rem_hard <= 0 {
                     fatal_turn_status = "hard_timeout"
                     break
                 }
-                eff_req_timeout = min(eff_req_timeout, max(rem_hard, 100))
                 eff_acq_timeout = min(eff_acq_timeout, max(rem_hard, 1))
             }
             let attempt_req = TurnRequest(
@@ -8472,7 +8675,7 @@ fn run_agent_worker_route_with_jobs(
                 messages: history,
                 tools: tools_list,
                 max_tokens: eff_max_tokens,
-                timeout_ms: eff_req_timeout,
+                timeout_ms: eff_timeout,
                 stream: use_stream,
                 provider_ignore: eff_ignore,
                 workdir: workdir
@@ -8485,7 +8688,7 @@ fn run_agent_worker_route_with_jobs(
             let (lease, prov_wait_ms, hold_units) = match acq {
                 Ok(tup) => tup
                 Err(reason) {
-                    if hard_timeout_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_ms {
+                    if deadline_expired(hard_deadline_ms) {
                         fatal_turn_status = "hard_timeout"
                     } else {
                         fatal_turn_status = reason
@@ -8493,21 +8696,21 @@ fn run_agent_worker_route_with_jobs(
                     break
                 }
             }
-            if hard_timeout_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_ms {
-                let _ = coord_settle_provider_turn_ex(coord, move lease, 0, false)
+            if deadline_expired(hard_deadline_ms) {
+                let _ = coord_refund_provider_turn(coord, move lease)
                 fatal_turn_status = "hard_timeout"
                 break
             }
             let call_res = match attempt_payload_res {
                 Ok(attempt_payload) => {
                     let sent_bytes = attempt_payload.len()
-                    let r = complete_route_with_payload(route, api_key_override, attempt_req, attempt_payload)
+                    let r = complete_route_before_deadline(route, api_key_override, attempt_req, attempt_payload, hard_deadline_ms)
                     if sent_bytes != safe_ctx {
                         trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "preflight_payload_mismatch", f"turn={turns_done} reserved_chars={safe_ctx} sent_bytes={sent_bytes}")
                     }
                     r
                 }
-                Err(_) => complete_route_with_key(route, api_key_override, attempt_req)
+                Err(_) => complete_route_with_reasoning_before_deadline(route, api_key_override, attempt_req, "", hard_deadline_ms)
             }
             match call_res {
                 Ok(r) {
@@ -8727,7 +8930,7 @@ fn run_agent_worker_route_with_jobs(
             }
         }
 
-        if hard_timeout_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_ms {
+        if deadline_expired(hard_deadline_ms) {
             let _ = trace_flush(trace_handle)
             status = "hard_timeout"
             break
@@ -8820,7 +9023,7 @@ fn run_agent_worker_route_with_jobs(
         let call_total = resp.tool_calls.len()
         let mut ci: i64 = 0
         while ci < call_total {
-            if hard_timeout_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_ms {
+            if deadline_expired(hard_deadline_ms) {
                 hard_expired_in_batch = true
                 break
             }
@@ -8852,7 +9055,8 @@ fn run_agent_worker_route_with_jobs(
                     turns_since_mutation,
                     plug_reg,
                     loop_read_roots,
-                    mut call_guard
+                    mut call_guard,
+                    hard_deadline_ms
                 )
                 for so in span_out {
                     outcomes.push(so)
@@ -8860,17 +9064,7 @@ fn run_agent_worker_route_with_jobs(
                 continue
             }
             if tc_ord.name.starts_with("mcp__") {
-                let ht0 = now_ms()
-                let (h_blk, h_why) = run_pre_tool_hooks(plug_reg, workdir, tc_ord.name, tc_ord.input_json)
-                if h_blk {
-                    let ht1 = now_ms()
-                    let mut boc = empty_outcome("exec", ht0, ht1)
-                    boc.output = h_why
-                    boc.exit_code = 1
-                    outcomes.push(boc)
-                } else {
-                    outcomes.push(dispatch_mcp_tool_call(mcp_servers, tc_ord))
-                }
+                outcomes.push(dispatch_mcp_with_hooks(mcp_servers, plug_reg, workdir, tc_ord, hard_deadline_ms))
                 ci += 1
                 continue
             }
@@ -8885,6 +9079,10 @@ fn run_agent_worker_route_with_jobs(
                     outcomes.push(boc)
                     ci += 1
                     continue
+                }
+                if deadline_expired(hard_deadline_ms) {
+                    hard_expired_in_batch = true
+                    break
                 }
                 let pre_del_rev = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
                 if pre_del_rev.0 == "rev_error" or pre_del_rev.0 != last_clean_rev.0 or pre_del_rev.1 != last_clean_rev.1 {
@@ -8989,14 +9187,15 @@ fn run_agent_worker_route_with_jobs(
                 turns_since_mutation,
                 plug_reg,
                 loop_read_roots,
-                mut call_guard
+                mut call_guard,
+                hard_deadline_ms
             )
             for so in single_out {
                 outcomes.push(so)
             }
             ci += 1
         }
-        if hard_expired_in_batch {
+        if hard_expired_in_batch or deadline_expired(hard_deadline_ms) {
             let _ = trace_flush(trace_handle)
             status = "hard_timeout"
             break
@@ -9311,6 +9510,7 @@ fn run_agent_worker_route_with_jobs(
 
     let rr = RunResult(
         status: status,
+        hard_deadline_ms: hard_deadline_ms,
         turns: turns_done,
         cost_cents: spent_cents_report,
         cost_micro_usd: total_cost_micro,
