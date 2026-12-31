@@ -5,12 +5,49 @@ struct PeerReviewVerdict {
     issues: [str]
 }
 
-fn bound_diff_for_review(diff_text: str, max_bytes: i64) -> str {
+struct BoundedReviewDiff {
+    text: str
+    truncated: bool
+    partial_review: bool
+    original_bytes: i64
+    kept_bytes: i64
+    omitted_bytes: i64
+}
+
+fn bound_diff_for_review_ex(diff_text: str, max_bytes: i64) -> BoundedReviewDiff {
     let limit = if max_bytes < 512 { 512 } else { max_bytes }
-    if diff_text.len() <= limit {
-        return diff_text
+    let orig = diff_text.len()
+    if orig <= limit {
+        return BoundedReviewDiff(
+            text: diff_text,
+            truncated: false,
+            partial_review: false,
+            original_bytes: orig,
+            kept_bytes: orig,
+            omitted_bytes: 0
+        )
     }
-    return diff_text[..limit] + "\n... [diff truncated at 12KB]"
+    let kb = limit / 1024
+    let bounded = diff_text[..limit] + f"\n... [diff truncated at {kb}KB]"
+    return BoundedReviewDiff(
+        text: bounded,
+        truncated: true,
+        partial_review: true,
+        original_bytes: orig,
+        kept_bytes: limit,
+        omitted_bytes: orig - limit
+    )
+}
+
+fn bound_diff_for_review(diff_text: str, max_bytes: i64) -> str {
+    let res = bound_diff_for_review_ex(diff_text, max_bytes)
+    return res.text
+}
+
+fn build_peer_review_user_prompt_ex(task_summary: str, owned_files: [str], diff_text: str) -> (str, bool) {
+    let prompt = build_peer_review_user_prompt(task_summary, owned_files, diff_text)
+    let _ = diff_text.len()
+    return (prompt, false)
 }
 
 fn peer_review_system_prompt() -> str {

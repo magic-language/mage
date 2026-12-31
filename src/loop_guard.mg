@@ -58,6 +58,39 @@ fn progress_guard_message() -> str {
     return "progress_guard: you have made 0 edits to your owned files in 3 turns. Stop running exploratory probes and immediately write/edit your owned file (inline magic check runs automatically in ~10ms)."
 }
 
+fn should_soft_warn_progress(
+    is_team_mode: bool,
+    allow_noop: bool,
+    accepted_mutations: i64,
+    turns_since_mutation: i64
+) -> bool {
+    requires accepted_mutations >= 0
+    requires turns_since_mutation >= 0
+    return is_team_mode and not allow_noop and accepted_mutations == 0 and turns_since_mutation >= 3
+}
+
+fn progress_guard_action(
+    is_team_mode: bool,
+    allow_noop: bool,
+    accepted_mutations: i64,
+    turns_since_mutation: i64,
+    soft_warn_only: bool
+) -> str {
+    requires accepted_mutations >= 0
+    requires turns_since_mutation >= 0
+    if not should_soft_warn_progress(is_team_mode, allow_noop, accepted_mutations, turns_since_mutation) {
+        return "none"
+    }
+    if soft_warn_only {
+        return "soft_warn"
+    }
+    return "hard_block"
+}
+
+fn soft_progress_warn_message(turns_since_mutation: i64) -> str {
+    return f"progress_guard_warn: {turns_since_mutation} turns without an edit to owned files."
+}
+
 fn classify_repeat_count(prior_matches: i64) -> i64 {
     requires prior_matches >= 0
     ensures result >= 0 and result <= 2

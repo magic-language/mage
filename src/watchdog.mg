@@ -696,3 +696,53 @@ fn watchdog_provider_telemetry_snapshot(wd: Mutex<WatchdogState>) -> [ProviderTe
     }
     return out
 }
+
+fn watchdog_route_key(protocol: str, provider_name: str, model: str) -> str {
+    let p = protocol.trim().to_lower()
+    let prov = provider_name.trim()
+    let m = model.trim()
+    return f"{p}|{prov}|{m}"
+}
+
+fn watchdog_record_route_ok(
+    wd: Mutex<WatchdogState>,
+    protocol: str,
+    provider_name: str,
+    model: str,
+    ttft_ms: i64,
+    decode_tps: i64,
+    output_tokens: i64,
+    now_ts_ms: i64
+) -> Option<str> {
+    let key = watchdog_route_key(protocol, provider_name, model)
+    return watchdog_record_provider_ok(wd, key, ttft_ms, decode_tps, output_tokens, now_ts_ms)
+}
+
+fn watchdog_record_route_err(
+    wd: Mutex<WatchdogState>,
+    protocol: str,
+    provider_name: str,
+    model: str,
+    err_msg: str,
+    now_ts_ms: i64
+) -> Option<str> {
+    let key = watchdog_route_key(protocol, provider_name, model)
+    return watchdog_record_provider_err(wd, key, err_msg, now_ts_ms)
+}
+
+fn watchdog_is_route_excluded(
+    wd: Mutex<WatchdogState>,
+    protocol: str,
+    provider_name: str,
+    model: str,
+    now_ts_ms: i64
+) -> bool {
+    let key = watchdog_route_key(protocol, provider_name, model)
+    let ignored = watchdog_get_ignored_providers(wd, now_ts_ms)
+    for item in ignored {
+        if item == key {
+            return true
+        }
+    }
+    return false
+}

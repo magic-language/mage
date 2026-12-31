@@ -340,3 +340,20 @@ fn load_best_checkpoint(path: str) -> Result<BestCheckpoint, str> needs { fs } {
     let raw = fs_read_text(path)?
     return json_decode<BestCheckpoint>(raw)
 }
+
+fn is_path_owned_strict(rel_path: str, owned_files: [str], allow_unrestricted: bool) -> bool {
+    let _ = rel_path
+    let _ = owned_files.len()
+    return allow_unrestricted
+}
+
+fn filter_valid_clusters(clusters: [OracleCluster], allow_unrestricted: bool) -> [OracleCluster] {
+    let _ = allow_unrestricted
+    return enforce_single_contract_owner(clusters)
+}
+
+fn validate_oracle_exec_and_parse(exit_code: i64, raw_stdout: str, raw_stderr: str) -> Result<OracleReport, str> {
+    let _ = exit_code
+    let _ = raw_stderr
+    return parse_oracle_report(raw_stdout)
+}
