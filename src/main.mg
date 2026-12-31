@@ -2653,6 +2653,11 @@ fn perform_soft_timeout_supervisor_check(
     let (chk_lease, chk_wait_ms, chk_hold_units) = match chk_acq {
         Ok(tup) => tup
         Err(reason) {
+            if hard_timeout_ms > 0 and (reason == "provider_permit_timeout" or now_ms() >= hard_deadline_ms) {
+                trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "soft_timeout_check_denied", f"turn={turn} reason=hard_timeout_after_wait")
+                let _ = trace_flush(trace_handle)
+                return Err("hard_timeout")
+            }
             trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "soft_timeout_check_denied", f"turn={turn} reason={reason}")
             let _ = trace_flush(trace_handle)
             return Err(reason)
@@ -2684,7 +2689,12 @@ fn perform_soft_timeout_supervisor_check(
             let c_out = clamp(cu.output_tokens, 0, 100000000)
             let c_cr = clamp(cu.cache_read_tokens, 0, 100000000)
             let c_cw = clamp(cu.cache_write_tokens, 0, 100000000)
-            let c_charge = compute_turn_charge(bmode, route.provider, route.model, c_in, c_out, c_cr, c_cw)
+            let c_base = compute_turn_charge(bmode, route.provider, route.model, c_in, c_out, c_cr, c_cw)
+            let c_charge = if bmode == BillingMode.ApiMetered and cr.reported_cost_micro_usd >= 0 {
+                apply_reported_usage_cost(c_base, cr.reported_cost_micro_usd)
+            } else {
+                c_base
+            }
             chk_pricing_known = c_charge.pricing_known
             chk_turn_micro = c_charge.cost_micro_usd
             match coord_settle_provider_turn_ex(coord, move chk_lease, chk_turn_micro, false) {
@@ -3417,7 +3427,12 @@ fn run_peer_review_check_route(
             let safe_out = clamp(u.output_tokens, 0, 100000000)
             let safe_cr = clamp(u.cache_read_tokens, 0, 100000000)
             let safe_cw = clamp(u.cache_write_tokens, 0, 100000000)
-            let charge = compute_turn_charge(bmode, route.provider, route.model, safe_in, safe_out, safe_cr, safe_cw)
+            let base_charge = compute_turn_charge(bmode, route.provider, route.model, safe_in, safe_out, safe_cr, safe_cw)
+            let charge = if bmode == BillingMode.ApiMetered and r.reported_cost_micro_usd >= 0 {
+                apply_reported_usage_cost(base_charge, r.reported_cost_micro_usd)
+            } else {
+                base_charge
+            }
             let review_micro = charge.cost_micro_usd
             let review_known = charge.pricing_known
             let review_unk: i64 = if review_known { 0 } else { 1 }
@@ -3893,7 +3908,12 @@ fn run_agent_worker_wd(
                     let safe_cr = clamp(u.cache_read_tokens, 0, 100000000)
                     let safe_cw = clamp(u.cache_write_tokens, 0, 100000000)
                     let charge_prov = if use_openai { worker_route.provider } else { "anthropic" }
-                    let charge = compute_turn_charge(worker_bmode, charge_prov, model, safe_in, safe_out, safe_cr, safe_cw)
+                    let base_charge = compute_turn_charge(worker_bmode, charge_prov, model, safe_in, safe_out, safe_cr, safe_cw)
+                    let charge = if worker_bmode == BillingMode.ApiMetered and sr.reported_cost_micro_usd >= 0 {
+                        apply_reported_usage_cost(base_charge, sr.reported_cost_micro_usd)
+                    } else {
+                        base_charge
+                    }
                     if not charge.pricing_known {
                         all_pricing_known = false
                         unknown_cost_turns += 1
@@ -4016,21 +4036,41 @@ fn run_agent_worker_wd(
         let mut attempt: i64 = 1
 
         while attempt <= max_retries + 1 {
+            let mut eff_acq_wait = eff_budget_wait
+            let mut eff_req_to: i64 = 90000
+            if hard_timeout_wd_ms > 0 {
+                let rem_wd = hard_timeout_wd_ms - max(now_ms() - worker_t0, 0)
+                if rem_wd <= 0 {
+                    fatal_turn_status = "hard_timeout"
+                    break
+                }
+                eff_acq_wait = min(eff_acq_wait, max(rem_wd, 1))
+                eff_req_to = min(eff_req_to, max(rem_wd, 100))
+            }
             let acq = if use_micro_usd and allows_zero_hold(worker_bmode) {
-                coord_acquire_provider_turn_for_mode(coord, worker_bmode, 0, eff_budget_wait)
+                coord_acquire_provider_turn_for_mode(coord, worker_bmode, 0, eff_acq_wait)
             } else {
-                coord_acquire_provider_turn_ex(coord, max(want_hold, 1), eff_budget_wait)
+                coord_acquire_provider_turn_ex(coord, max(want_hold, 1), eff_acq_wait)
             }
             let (lease, prov_wait_ms, hold_units) = match acq {
                 Ok(tup) => tup
                 Err(reason) {
-                    fatal_turn_status = reason
+                    if hard_timeout_wd_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_wd_ms {
+                        fatal_turn_status = "hard_timeout"
+                    } else {
+                        fatal_turn_status = reason
+                    }
                     break
                 }
             }
+            if hard_timeout_wd_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_wd_ms {
+                let _ = coord_settle_provider_turn_ex(coord, move lease, 0, false)
+                fatal_turn_status = "hard_timeout"
+                break
+            }
             let hold_micro = if use_micro_usd { hold_units } else { hold_units * 10000 }
             let ignored_providers = watchdog_get_openrouter_ignored_providers(wd, now_ms())
-            let call_res = call_provider_with_ignore(api_url, api_key, model, messages, eff_max_tokens, 90000, ignored_providers)
+            let call_res = call_provider_with_ignore(api_url, api_key, model, messages, eff_max_tokens, eff_req_to, ignored_providers)
 
             match call_res {
                 Ok(r) {
@@ -4046,7 +4086,12 @@ fn run_agent_worker_wd(
                     }
                     let eff_bmode = if use_micro_usd { worker_bmode } else { worker_bmode }
                     let charge_prov = if use_openai { worker_route.provider } else { "anthropic" }
-                    let charge = compute_turn_charge(eff_bmode, charge_prov, model, safe_in, safe_out, safe_cr, safe_cw)
+                    let base_charge = compute_turn_charge(eff_bmode, charge_prov, model, safe_in, safe_out, safe_cr, safe_cw)
+                    let charge = if eff_bmode == BillingMode.ApiMetered and r.reported_cost_micro_usd >= 0 {
+                        apply_reported_usage_cost(base_charge, r.reported_cost_micro_usd)
+                    } else {
+                        base_charge
+                    }
                     if not charge.pricing_known {
                         all_pricing_known = false
                         unknown_cost_turns += 1
@@ -4282,6 +4327,12 @@ fn run_agent_worker_wd(
                 status = "provider_error: no_response"
                 break
             }
+        }
+
+        if hard_timeout_wd_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_wd_ms {
+            let _ = trace_flush(trace_handle)
+            status = "hard_timeout"
+            break
         }
 
         if resp.stop_reason == "length" or resp.stop_reason == "max_tokens" {
@@ -6645,10 +6696,12 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     }
 
     let run_sum = trace_emit_summary(trace_handle, num_workers)
+    let team_flush_rc = trace_flush(trace_handle)
+    let team_trace_ok = team_flush_rc >= 0
     let snap = coord_snapshot(coord)
     let wd_snap = watchdog_tick_scan(wd, now_ms(), run_sum.total_cost_micro_usd)
     let summary = TeamRunSummary(
-        ok: failed == 0 and merged == total_tasks and not snap.refinery_poisoned,
+        ok: failed == 0 and merged == total_tasks and not snap.refinery_poisoned and team_trace_ok,
         run_id: run_id,
         repo_dir: recipe.repo_dir,
         base_branch: base_branch,
@@ -6678,6 +6731,9 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     )
     print(json_encode(summary))
     if not summary.ok {
+        if not team_trace_ok {
+            return Err("trace_flush_failed: failed to persist team summary trace")
+        }
         return Err(f"team run finished with {failed} failed tasks")
     }
     return Ok(0)
@@ -8154,7 +8210,7 @@ fn run_agent_worker_route_with_jobs(
                     let safe_cr = clamp(u.cache_read_tokens, 0, 100000000)
                     let safe_cw = clamp(u.cache_write_tokens, 0, 100000000)
                     let base_charge = compute_turn_charge(bmode, route.provider, route.model, safe_in, safe_out, safe_cr, safe_cw)
-                    let charge = if bmode == BillingMode.ApiMetered and sr.reported_cost_micro_usd > 0 {
+                    let charge = if bmode == BillingMode.ApiMetered and sr.reported_cost_micro_usd >= 0 {
                         apply_reported_usage_cost(base_charge, sr.reported_cost_micro_usd)
                     } else {
                         base_charge
@@ -8461,7 +8517,7 @@ fn run_agent_worker_route_with_jobs(
                     let safe_cr = clamp(u.cache_read_tokens, 0, 100000000)
                     let safe_cw = clamp(u.cache_write_tokens, 0, 100000000)
                     let base_charge = compute_turn_charge(bmode, route.provider, route.model, safe_in, safe_out, safe_cr, safe_cw)
-                    let charge = if bmode == BillingMode.ApiMetered and r.reported_cost_micro_usd > 0 {
+                    let charge = if bmode == BillingMode.ApiMetered and r.reported_cost_micro_usd >= 0 {
                         apply_reported_usage_cost(base_charge, r.reported_cost_micro_usd)
                     } else {
                         base_charge
@@ -8558,6 +8614,8 @@ fn run_agent_worker_route_with_jobs(
                         Ok(_) {}
                         Err(we) {
                             failed_attempts.push(f"wal_append_failed: {we}")
+                            fatal_turn_status = f"persistence_failed: wal_append_failed: {we}"
+                            break
                         }
                     }
                     got_resp = Some(r)
@@ -8758,9 +8816,14 @@ fn run_agent_worker_route_with_jobs(
         let mut reg_run_mutated = false
 
         let mut outcomes: [ToolExecOutcome] = []
+        let mut hard_expired_in_batch = false
         let call_total = resp.tool_calls.len()
         let mut ci: i64 = 0
         while ci < call_total {
+            if hard_timeout_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_ms {
+                hard_expired_in_batch = true
+                break
+            }
             let tc_ord = resp.tool_calls[ci]
             if is_read_only_tool(tc_ord.name) and not tc_ord.name.starts_with("mcp__") and tc_ord.name != "delegate" {
                 let mut span: [ToolCall] = []
@@ -8932,6 +8995,11 @@ fn run_agent_worker_route_with_jobs(
                 outcomes.push(so)
             }
             ci += 1
+        }
+        if hard_expired_in_batch {
+            let _ = trace_flush(trace_handle)
+            status = "hard_timeout"
+            break
         }
         if batch_has_run {
             let post_reg_rev = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
@@ -9639,7 +9707,7 @@ priv fn run_planner_phase_route(
         }
         Ok(r) {
             let u = r.usage
-            let charge = compute_turn_charge(
+            let base_charge = compute_turn_charge(
                 bmode,
                 planner_route.provider,
                 planner_route.model,
@@ -9648,6 +9716,11 @@ priv fn run_planner_phase_route(
                 clamp(u.cache_read_tokens, 0, 100000000),
                 clamp(u.cache_write_tokens, 0, 100000000)
             )
+            let charge = if bmode == BillingMode.ApiMetered and r.reported_cost_micro_usd >= 0 {
+                apply_reported_usage_cost(base_charge, r.reported_cost_micro_usd)
+            } else {
+                base_charge
+            }
             let _ = coord_settle_provider_turn_ex(coord, move lease, charge.cost_micro_usd, false)
             let _ = watchdog_record_route_ok(wd, proto, planner_route.provider, planner_route.model, 0, r.decode_tps, clamp(u.output_tokens, 0, 100000000), now_ms())
             return Ok((r.assistant_text.trim(), charge.cost_micro_usd, charge.pricing_known))
@@ -10130,7 +10203,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.8 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.9 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")

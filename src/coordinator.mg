@@ -488,6 +488,7 @@ fn coord_acquire_provider_turn_ex(
         let mut sid: i64 = 0
         let mut hold: i64 = 0
         let mut wait_ch: Option<chan<bool>> = None
+        let mut err_wakes: [chan<bool>] = []
         lock coord as mut c {
             if wait_id > 0 {
                 if wait_in_budget_q {
@@ -538,6 +539,29 @@ fn coord_acquire_provider_turn_ex(
                     }
                 }
             }
+            if err_msg != "" {
+                if c.budget.turns_used >= c.budget.max_turns {
+                    err_wakes = fifo_pop_all(mut c.provider_waiters)
+                    let bw = fifo_pop_all(mut c.budget_waiters)
+                    let mut bi = 0
+                    while bi < bw.len() {
+                        err_wakes.push(bw[bi])
+                        bi += 1
+                    }
+                } else if c.permits.provider_inflight < c.permits.max_provider_inflight {
+                    match fifo_pop(mut c.provider_waiters) {
+                        Some(wch) { err_wakes.push(wch) }
+                        None {}
+                    }
+                    match fifo_pop(mut c.budget_waiters) {
+                        Some(wch) { err_wakes.push(wch) }
+                        None {}
+                    }
+                }
+            }
+        }
+        if err_wakes.len() > 0 {
+            fifo_wake_all(err_wakes)
         }
         if err_msg != "" {
             return Err(err_msg)
@@ -593,6 +617,7 @@ fn coord_acquire_provider_turn_for_mode(
         let mut err_msg = ""
         let mut sid: i64 = 0
         let mut wait_ch: Option<chan<bool>> = None
+        let mut err_wakes: [chan<bool>] = []
         lock coord as mut c {
             if wait_id > 0 {
                 let _ = fifo_cancel(mut c.provider_waiters, wait_id)
@@ -618,6 +643,25 @@ fn coord_acquire_provider_turn_for_mode(
                 wait_id = fifo_push_id(mut c.provider_waiters, ch)
                 wait_ch = Some(ch)
             }
+            if err_msg != "" {
+                if c.budget.turns_used >= c.budget.max_turns {
+                    err_wakes = fifo_pop_all(mut c.provider_waiters)
+                    let bw = fifo_pop_all(mut c.budget_waiters)
+                    let mut bi = 0
+                    while bi < bw.len() {
+                        err_wakes.push(bw[bi])
+                        bi += 1
+                    }
+                } else if c.permits.provider_inflight < c.permits.max_provider_inflight {
+                    match fifo_pop(mut c.provider_waiters) {
+                        Some(wch) { err_wakes.push(wch) }
+                        None {}
+                    }
+                }
+            }
+        }
+        if err_wakes.len() > 0 {
+            fifo_wake_all(err_wakes)
         }
         if err_msg != "" {
             return Err(err_msg)
@@ -697,7 +741,14 @@ fn coord_settle_provider_turn_ex(
                 }
             }
         }
-        wakes = fifo_pop_all(mut c.provider_waiters)
+        if c.budget.turns_used >= c.budget.max_turns {
+            wakes = fifo_pop_all(mut c.provider_waiters)
+        } else {
+            match fifo_pop(mut c.provider_waiters) {
+                Some(wch) { wakes.push(wch) }
+                None {}
+            }
+        }
         let budget_wakes = fifo_pop_all(mut c.budget_waiters)
         let mut bi = 0
         while bi < budget_wakes.len() {
@@ -749,7 +800,14 @@ fn coord_forfeit_provider_retry_ex(
                 }
             }
         }
-        wakes = fifo_pop_all(mut c.provider_waiters)
+        if c.budget.turns_used >= c.budget.max_turns {
+            wakes = fifo_pop_all(mut c.provider_waiters)
+        } else {
+            match fifo_pop(mut c.provider_waiters) {
+                Some(wch) { wakes.push(wch) }
+                None {}
+            }
+        }
         let budget_wakes = fifo_pop_all(mut c.budget_waiters)
         let mut bi = 0
         while bi < budget_wakes.len() {
@@ -776,7 +834,14 @@ fn coord_refund_provider_turn(
         }
         c.total_refunds = c.total_refunds + 1
         res = refund_turn_lease_pre_gen(move lease, mut c.budget)
-        wakes = fifo_pop_all(mut c.provider_waiters)
+        if c.budget.turns_used >= c.budget.max_turns {
+            wakes = fifo_pop_all(mut c.provider_waiters)
+        } else {
+            match fifo_pop(mut c.provider_waiters) {
+                Some(wch) { wakes.push(wch) }
+                None {}
+            }
+        }
         let budget_wakes = fifo_pop_all(mut c.budget_waiters)
         let mut bi = 0
         while bi < budget_wakes.len() {

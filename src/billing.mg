@@ -445,17 +445,17 @@ fn lookup_model_price_live(provider_kind: str, model: str) -> Option<ModelPrice>
 }
 
 fn resolve_usage_cost_micro_usd(usage_cost_micro_usd: i64, computed_cost_micro_usd: i64) -> i64 {
-    if usage_cost_micro_usd > 0 {
+    if usage_cost_micro_usd >= 0 {
         return usage_cost_micro_usd
     }
     return max(computed_cost_micro_usd, 0)
 }
 
 fn apply_reported_usage_cost(rec: ChargeRecord, usage_cost_micro_usd: i64) -> ChargeRecord {
-    let eff = resolve_usage_cost_micro_usd(usage_cost_micro_usd, rec.cost_micro_usd)
-    if eff == rec.cost_micro_usd {
+    if usage_cost_micro_usd < 0 {
         return rec
     }
+    let eff = resolve_usage_cost_micro_usd(usage_cost_micro_usd, rec.cost_micro_usd)
     return ChargeRecord(
         billing_mode: rec.billing_mode,
         provider: rec.provider,

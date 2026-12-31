@@ -160,7 +160,7 @@ test "openrouter live pricing parse, cache ttl, and static fallback" {
     assert openrouter_usd_per_token_to_nano("-1.0") == 0
 }
 
-test "provider reported usage cost wins when positive and falls back when zero" {
+test "provider reported usage cost wins when non-negative and falls back when missing" {
     let rec = compute_turn_charge(BillingMode.ApiMetered, "anthropic", "claude-haiku-5.5", 1000000, 1000000, 0, 0)
     assert rec.cost_micro_usd == 600000
     let reported = apply_reported_usage_cost(rec, 4321)
@@ -168,11 +168,14 @@ test "provider reported usage cost wins when positive and falls back when zero" 
     assert reported.pricing_known
     assert reported.note == "provider_reported_cost"
     let zero = apply_reported_usage_cost(rec, 0)
-    assert zero.cost_micro_usd == 600000
-    assert zero.note == "metered"
-    let negative = apply_reported_usage_cost(rec, -50)
+    assert zero.cost_micro_usd == 0
+    assert zero.pricing_known
+    assert zero.note == "provider_reported_cost"
+    let negative = apply_reported_usage_cost(rec, -1)
     assert negative.cost_micro_usd == 600000
+    assert negative.note == "metered"
     assert resolve_usage_cost_micro_usd(4321, 600000) == 4321
-    assert resolve_usage_cost_micro_usd(0, 600000) == 600000
+    assert resolve_usage_cost_micro_usd(0, 600000) == 0
+    assert resolve_usage_cost_micro_usd(-1, 600000) == 600000
     assert resolve_usage_cost_micro_usd(-1, -5) == 0
 }

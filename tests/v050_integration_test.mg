@@ -1331,7 +1331,7 @@ test "v050 G1 soft-timeout supervisor refuses to send when the hard deadline exp
     assert probe_out == "err:hard_timeout"
     let snap_wait = coord_snapshot(coord_wait)
     assert snap_wait.spent_units == 0
-    assert snap_wait.total_refunds == 2
+    assert snap_wait.total_refunds == 1
     assert snap_wait.total_forfeited_units == 0
     assert snap_wait.reserved_units == 0
     assert snap_wait.provider_inflight == 0
