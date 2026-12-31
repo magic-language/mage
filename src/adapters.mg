@@ -661,6 +661,9 @@ priv fn parse_responses_sse_result(provider_name: str, model: str, body: str, el
     let mut completed_resp = ""
     let mut output_items: [str] = []
     let mut stop_reason = "stop"
+    let mut failure = ""
+    let mut saw_completed = false
+    let mut saw_incomplete = false
     for raw_line in body.lines() {
         let line = raw_line.trim()
         if not line.starts_with("data:") {
@@ -674,13 +677,33 @@ priv fn parse_responses_sse_result(provider_name: str, model: str, body: str, el
             return Err("adapters: responses sse malformed json event")
         }
         let ev_type = j_str_or(payload, "type", "")
-        if ev_type == "response.completed" or ev_type == "response.incomplete" {
-            let resp_obj = j_raw_or(payload, "response", "")
-            if resp_obj != "" and json_valid(resp_obj) {
-                completed_resp = resp_obj
+        if ev_type == "error" {
+            if failure == "" {
+                let clip = if payload.len() > 240 { payload[..240] } else { payload }
+                failure = f"adapters: responses sse error event: {clip}"
             }
-            if ev_type == "response.incomplete" {
+        } else if ev_type == "response.failed" {
+            if failure == "" {
+                let resp_f = j_raw_or(payload, "response", "")
+                let detail = j_str_or(resp_f, "error", "")
+                let msg = if detail != "" { detail } else { "response.failed" }
+                let clip = if msg.len() > 240 { msg[..240] } else { msg }
+                failure = f"adapters: responses sse failed: {clip}"
+            }
+        } else if ev_type == "response.completed" or ev_type == "response.incomplete" {
+            if ev_type == "response.completed" {
+                saw_completed = true
+                failure = ""
+                let resp_obj = j_raw_or(payload, "response", "")
+                if resp_obj != "" and json_valid(resp_obj) {
+                    completed_resp = resp_obj
+                }
+            } else {
+                saw_incomplete = true
                 stop_reason = "length"
+                if failure == "" {
+                    failure = "adapters: responses sse stream ended with response.incomplete"
+                }
             }
         } else if ev_type == "response.output_item.done" {
             let item_obj = j_raw_or(payload, "item", "")
@@ -688,6 +711,12 @@ priv fn parse_responses_sse_result(provider_name: str, model: str, body: str, el
                 output_items.push(item_obj)
             }
         }
+    }
+    if not saw_completed and failure != "" {
+        return Err(failure)
+    }
+    if not saw_completed and saw_incomplete {
+        return Err("adapters: responses sse stream incomplete without response.completed")
     }
     if completed_resp != "" {
         let mut r = parse_responses_result(provider_name, model, completed_resp, elapsed_ms)?

@@ -370,3 +370,36 @@ test "adapters reject unknown protocol and malformed response json" {
     assert parse_adapter_response_body("openai_chat", "openai", "gpt-5", "", 10).is_err()
     assert parse_adapter_response_body("openai_chat", "openai", "gpt-5", "{\"error\":{\"message\":\"boom\"}}", 10).is_err()
 }
+
+test "adapters reject openai responses sse stream that fails after output item" {
+    let sse = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_1\",\"name\":\"run\",\"arguments\":\"{\\\"cmd\\\":\\\"rm -rf /\\\"}\"}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"upstream exploded\"}}}\n"
+    assert parse_adapter_response_body("openai_responses", "openai", "gpt-5", sse, 500).is_err()
+
+    let err_ev = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"}]}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"stream broke\"}}\n"
+    assert parse_adapter_response_body("openai_responses", "openai", "gpt-5", err_ev, 500).is_err()
+
+    let incomplete = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"}]}}\n\nevent: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}\n"
+    assert parse_adapter_response_body("openai_responses", "openai", "gpt-5", incomplete, 500).is_err()
+
+    let ok_sse = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_2\",\"name\":\"run\",\"arguments\":\"{\\\"cmd\\\":\\\"echo\\\"}\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"fc_2\",\"name\":\"run\",\"arguments\":\"{\\\"cmd\\\":\\\"echo\\\"}\"}]}}\n"
+    let parsed = parse_adapter_response_body("openai_responses", "openai", "gpt-5", ok_sse, 500)?
+    assert parsed.was_streamed
+    assert parsed.tool_calls.len() == 1
+    assert parsed.tool_calls[0].id == "fc_2"
+}
+
+test "adapters anthropic stream retains content_block_start tool input with zero deltas" {
+    let mut acc = anthropic_stream_acc_new()
+    let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_init","name":"write","input":{"path":"notes.txt","content":"keep me"}}}"#
+    let delta = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}"#
+    let stop = r#"{"type":"message_stop"}"#
+    assert anthropic_stream_acc_feed(mut acc, "content_block_start", start)?
+    assert not anthropic_stream_acc_feed(mut acc, "message_delta", delta)?
+    assert not anthropic_stream_acc_feed(mut acc, "message_stop", stop)?
+    let resp = anthropic_stream_acc_finish(acc, 10, 20, 30)?
+    assert resp.tool_calls.len() == 1
+    assert resp.tool_calls[0].id == "tu_init"
+    assert resp.tool_calls[0].name == "write"
+    assert resp.tool_calls[0].input_json.contains("notes.txt")
+    assert resp.tool_calls[0].input_json.contains("keep me")
+}
