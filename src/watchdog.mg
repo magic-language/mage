@@ -697,11 +697,27 @@ fn watchdog_provider_telemetry_snapshot(wd: Mutex<WatchdogState>) -> [ProviderTe
     return out
 }
 
+priv fn route_part_clean(raw: str) -> str {
+    let t = raw.trim().to_lower()
+    return t
+}
+
+priv fn route_part_or_placeholder(raw: str) -> str {
+    let clean = route_part_clean(raw)
+    if clean == "" {
+        return "_"
+    }
+    return clean
+}
+
 fn watchdog_route_key(protocol: str, provider_name: str, model: str) -> str {
-    let p = protocol.trim().to_lower()
-    let prov = provider_name.trim()
-    let m = model.trim()
-    return f"{p}|{prov}|{m}"
+    let p = route_part_clean(protocol)
+    let prov = route_part_clean(provider_name)
+    let m = route_part_clean(model)
+    if p == "" and prov == "" and m == "" {
+        return ""
+    }
+    return f"{route_part_or_placeholder(protocol)}|{route_part_or_placeholder(provider_name)}|{route_part_or_placeholder(model)}"
 }
 
 fn watchdog_record_route_ok(
