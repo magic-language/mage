@@ -577,12 +577,28 @@ fn run_inline_magic_check(workdir: str, rel_path: str) -> (bool, bool, str) need
 
 fn parse_hashline_anchor(anchor: str) -> Result<(i64, str), str> {
     let clean = anchor.trim()
-    let colon = clean.find(":")
-    if colon <= 0 {
-        return Err(f"hashline: invalid anchor `{anchor}` (expected <line>:<2-hex>)")
+    let mut line_part = ""
+    let mut raw_hash = ""
+    if clean.starts_with("L") or clean.starts_with("l") {
+        let hash_pos = clean.find("#")
+        if hash_pos <= 1 {
+            return Err(f"hashline: invalid anchor `{anchor}` (expected <line>:<2-hex> or L<line>#<2-hex>)")
+        }
+        line_part = clean[1..hash_pos].trim()
+        raw_hash = clean[hash_pos + 1..].trim()
+    } else {
+        let colon = clean.find(":")
+        if colon <= 0 {
+            return Err(f"hashline: invalid anchor `{anchor}` (expected <line>:<2-hex> or L<line>#<2-hex>)")
+        }
+        line_part = clean[..colon].trim()
+        raw_hash = clean[colon + 1..].trim()
     }
-    let line_part = clean[..colon].trim()
-    let hash_part = clean[colon + 1..].trim().to_lower()
+    let mut hash_part = raw_hash.to_lower()
+    let pipe = hash_part.find("|")
+    if pipe >= 0 {
+        hash_part = hash_part[..pipe].trim()
+    }
     let line_no = match line_part.parse_i64() {
         Some(n) => n
         None => return Err(f"hashline: invalid line number in anchor `{anchor}`")
@@ -594,6 +610,121 @@ fn parse_hashline_anchor(anchor: str) -> Result<(i64, str), str> {
         return Err(f"hashline: hash must be 2 hex chars in anchor `{anchor}`")
     }
     return Ok((line_no, hash_part))
+}
+
+fn format_refreshed_anchors(content: str, center_start: i64, center_end: i64, radius: i64) -> str {
+    let all_lines = content.lines()
+    let total = all_lines.len()
+    if total == 0 {
+        return ""
+    }
+    let rad = if radius < 0 { 0 } else { radius }
+    let span_start = min(center_start, center_end)
+    let span_end = max(center_start, center_end)
+    let mut lo = span_start - rad
+    if lo < 1 {
+        lo = 1
+    }
+    let mut hi = span_end + rad
+    if hi > total {
+        hi = total
+    }
+    if lo > hi {
+        return ""
+    }
+    let sb = StrBuf.new((hi - lo + 1) * 48 + 96)
+    sb.push("anchors_refreshed (reuse these anchors directly, no re-read needed):\n")
+    let mut ln = lo
+    while ln <= hi {
+        let text = all_lines[ln - 1]
+        let h2 = line_hash2(text)
+        sb.push(f"L{ln}#{h2}| {text}\n")
+        ln += 1
+    }
+    return sb.to_str()
+    return sb.to_str()
+}
+
+struct SoftCheckDecision {
+    decision: str
+    reason: str
+    extend_s: i64
+}
+
+priv fn soft_check_clamp_extend(raw: i64) -> i64 {
+    return clamp(raw, 30, 300)
+}
+
+priv fn soft_check_safe_default(reason: str) -> SoftCheckDecision {
+    return SoftCheckDecision(decision: "CONTINUE", reason: reason, extend_s: 90)
+}
+
+priv fn soft_check_extract_json_block(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed == "" {
+        return ""
+    }
+    let first = trimmed.find("{")
+    if first < 0 {
+        return ""
+    }
+    let mut last: i64 = -1
+    let mut i = trimmed.len() - 1
+    while i >= 0 {
+        if trimmed.byte_at(i) == 125 {
+            last = i
+            break
+        }
+        i -= 1
+    }
+    if last < 0 or last < first {
+        return ""
+    }
+    return trimmed[first..last + 1]
+}
+
+fn parse_soft_check_decision(text: str) -> SoftCheckDecision {
+    let block = soft_check_extract_json_block(text)
+    if block == "" or not json_valid(block) {
+        return soft_check_safe_default("unparseable_soft_check_decision")
+    }
+    let raw_decision = match json_get_str(block, "decision") {
+        Ok(s) => s.trim().to_upper()
+        Err(_) => return soft_check_safe_default("missing_decision_field")
+    }
+    let mut decision = ""
+    if raw_decision == "CONTINUE" {
+        decision = "CONTINUE"
+    } else if raw_decision == "WRAP_UP" {
+        decision = "WRAP_UP"
+    } else if raw_decision == "ABORT_STUCK" {
+        decision = "ABORT_STUCK"
+    } else if raw_decision == "WRAPUP" or raw_decision == "WRAP UP" {
+        decision = "WRAP_UP"
+    } else if raw_decision == "ABORTSTUCK" or raw_decision == "ABORT STUCK" {
+        decision = "ABORT_STUCK"
+    } else {
+        return soft_check_safe_default(f"unknown_decision:{raw_decision}")
+    }
+    let reason = match json_get_str(block, "reason") {
+        Ok(s) => s.trim()
+        Err(_) => ""
+    }
+    let mut extend_s: i64 = 90
+    match json_get_i64(block, "extend_s") {
+        Ok(n) => {
+            extend_s = soft_check_clamp_extend(n)
+        }
+        Err(_) => {
+            extend_s = if decision == "CONTINUE" { 90 } else { 60 }
+        }
+    }
+    return SoftCheckDecision(decision: decision, reason: reason, extend_s: extend_s)
+}
+
+priv fn soft_check_fallback_tuple(text: str) -> (str, str, i64) {
+    let d = parse_soft_check_decision(text)
+    return (d.decision, d.reason, d.extend_s)
 }
 
 fn tool_read(workdir: str, rel_path: str, start_line: i64, max_lines: i64) -> Result<str, str> needs { fs } {
@@ -828,12 +959,15 @@ fn tool_edit_hashline(
         old_slice_lines.push(all_lines[j])
         j += 1
     }
+    let mut rep_line_count: i64 = 0
     if replacement != "" {
         let mut rep_clean = replacement
         if rep_clean.ends_with("\n") {
             rep_clean = rep_clean[..rep_clean.len() - 1]
         }
-        for rl in rep_clean.split("\n") {
+        let rep_parts = rep_clean.split("\n")
+        rep_line_count = rep_parts.len()
+        for rl in rep_parts {
             new_lines.push(rl)
         }
     }
@@ -848,17 +982,20 @@ fn tool_edit_hashline(
         updated = updated + "\n"
     }
     if updated == content {
-        return Ok(f"ok path={rel_path} rev={cur_rev} file_sha256={cur_sha} changed=false noop_write=true")
+        let anchors_noop = format_refreshed_anchors(updated, s_line, e_line, 5)
+        return Ok(f"ok path={rel_path} rev={cur_rev} file_sha256={cur_sha} changed=false noop_write=true\n{anchors_noop}")
     }
     atomic_write_file(full, updated)?
     let new_sha = file_sha256(updated)
     let new_rev = new_sha[..12]
     let old_text = str_join(old_slice_lines, "\n")
     let diff = format_concise_diff(rel_path, s_line, old_text, replacement, 3000)
-    return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha}\n{diff}")
+    let new_end_line = if rep_line_count > 0 { s_line + rep_line_count - 1 } else { s_line }
+    let anchors = format_refreshed_anchors(updated, s_line, new_end_line, 5)
+    return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha}\n{diff}{anchors}")
 }
 
-fn tool_edit(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_text: str) -> Result<str, str> needs { fs } {
+fn tool_edit_legacy(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_text: str) -> Result<str, str> needs { fs } {
     let full = safe_resolve_path(workdir, rel_path)?
     if old_text == "" {
         return Err("edit: old_text cannot be empty")
@@ -877,15 +1014,23 @@ fn tool_edit(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_
         return Err("edit: old_text_not_unique")
     }
     let updated = content[..pos] + new_text + rest
+    let start_line = count_lines_before(content, pos)
+    let new_line_count = if new_text == "" { 0 } else { new_text.lines().len() }
+    let new_end_line = if new_line_count > 0 { start_line + new_line_count - 1 } else { start_line }
     if updated == content {
-        return Ok(f"ok path={rel_path} rev={cur_rev} file_sha256={cur_sha} changed=false noop_write=true")
+        let anchors_noop = format_refreshed_anchors(updated, start_line, new_end_line, 5)
+        return Ok(f"ok path={rel_path} rev={cur_rev} file_sha256={cur_sha} changed=false noop_write=true\n{anchors_noop}")
     }
     atomic_write_file(full, updated)?
     let new_sha = file_sha256(updated)
     let new_rev = new_sha[..12]
-    let start_line = count_lines_before(content, pos)
     let diff = format_concise_diff(rel_path, start_line, old_text, new_text, 3000)
-    return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha}\n{diff}")
+    let anchors = format_refreshed_anchors(updated, start_line, new_end_line, 5)
+    return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha}\n{diff}{anchors}")
+}
+
+fn tool_edit(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_text: str) -> Result<str, str> needs { fs } {
+    return tool_edit_legacy(workdir, rel_path, expected_rev, old_text, new_text)
 }
 
 fn tool_write(workdir: str, rel_path: str, expected_rev: str, content: str) -> Result<str, str> needs { fs } {
