@@ -6447,6 +6447,7 @@ fn run_agent_worker_route_with_jobs(
                     } else {
                         0
                     }
+                    let mut forfeited_now: i64 = 0
                     if pe.confirmed_pre_gen {
                         let _ = coord_refund_provider_turn(coord, move lease)
                     } else {
@@ -6462,9 +6463,47 @@ fn run_agent_worker_route_with_jobs(
                                 Err(_) {}
                             }
                         }
+                        forfeited_now = f_u
                         total_forfeited_micro += f_u
                     }
                     let err_summary = f"{pe.kind}: {pe.message}"
+                    let err_t0 = if pe.start_ms > 0 { pe.start_ms } else { max(ts_err - 1, 0) }
+                    let err_t1 = if pe.end_ms >= err_t0 { pe.end_ms } else { ts_err }
+                    trace_emit_llm_turn_ex(
+                        trace_handle,
+                        task_id,
+                        worker_id,
+                        turns_done,
+                        attempt,
+                        route.model,
+                        if pe.provider_name != "" { pe.provider_name } else { route.provider },
+                        pe.http_status,
+                        "error",
+                        backoff,
+                        safe_ctx,
+                        safe_ctx,
+                        0,
+                        0,
+                        0,
+                        0,
+                        err_t0,
+                        err_t1,
+                        0,
+                        0,
+                        max(err_t1 - err_t0, 0),
+                        0,
+                        0,
+                        hold_units,
+                        0,
+                        forfeited_now,
+                        0,
+                        prov_wait_ms,
+                        0,
+                        0,
+                        use_stream,
+                        "error",
+                        err_summary
+                    )
                     failed_attempts.push(f"turn_{turns_done}_attempt_{attempt}: {err_summary}")
                     if can_retry {
                         sleep_ms(backoff)

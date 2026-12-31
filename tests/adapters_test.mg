@@ -166,12 +166,46 @@ test "adapters anthropic_messages request and response roundtrip" {
     )
     let body = build_adapter_request_body(route, sample_request(["IgnoredProv"]))?
     assert json_valid(body)
-    assert body.contains("\"system\":\"You are Mage.\"")
+    assert body.contains("\"text\":\"You are Mage.\"")
+    assert body.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
     assert body.contains("\"input_schema\"")
     assert body.contains("\"type\":\"tool_use\"")
     assert body.contains("\"type\":\"tool_result\"")
     assert not body.contains("\"provider\":")
     assert not body.contains("IgnoredProv")
+
+    let or_claude = ModelRoute(
+        name: "or-claude",
+        protocol: "openrouter",
+        provider: "openrouter",
+        model: "anthropic/claude-haiku-4.5",
+        base_url: "https://openrouter.ai/api/v1/chat/completions",
+        api_key_env: "OPENROUTER_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let or_body = build_adapter_request_body(or_claude, sample_request([]))?
+    assert json_valid(or_body)
+    assert or_body.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
+    assert or_body.contains("\"text\":\"You are Mage.\"")
+
+    let or_ds = ModelRoute(
+        name: "or-ds",
+        protocol: "openrouter",
+        provider: "openrouter",
+        model: "deepseek/deepseek-v3.2",
+        base_url: "https://openrouter.ai/api/v1/chat/completions",
+        api_key_env: "OPENROUTER_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let ds_body = build_adapter_request_body(or_ds, sample_request([]))?
+    assert json_valid(ds_body)
+    assert not ds_body.contains("\"cache_control\"")
 
     let resp = r#"{"stop_reason":"tool_use","content":[{"type":"text","text":"Let me edit"},{"type":"tool_use","id":"toolu_9","name":"write","input":{"path":"a.txt","content":"hi"}}],"usage":{"input_tokens":200,"output_tokens":80,"cache_read_input_tokens":600,"cache_creation_input_tokens":200}}"#
     let parsed = parse_adapter_response_body("anthropic_messages", "anthropic", "claude-sonnet-4", resp, 400)?

@@ -194,9 +194,14 @@ priv fn responses_tools_json(tools: [CanonicalToolSpec]) -> str {
 
 priv fn anthropic_tools_json(tools: [CanonicalToolSpec]) -> str {
     let mut parts: [str] = []
-    for t in tools {
+    let n = tools.len()
+    let mut i: i64 = 0
+    while i < n {
+        let t = tools[i]
         let schema = if json_valid(t.parameters_json) { t.parameters_json } else { "{\"type\":\"object\",\"properties\":{}}" }
-        parts.push(f"{{\"name\":{json_escape(t.name)},\"description\":{json_escape(t.description)},\"input_schema\":{schema}}}")
+        let cc = if i == n - 1 { ",\"cache_control\":{\"type\":\"ephemeral\"}" } else { "" }
+        parts.push(f"{{\"name\":{json_escape(t.name)},\"description\":{json_escape(t.description)},\"input_schema\":{schema}{cc}}}")
+        i += 1
     }
     return join_json_arr(parts)
 }
@@ -210,15 +215,43 @@ priv fn gemini_tools_json(tools: [CanonicalToolSpec]) -> str {
     return f"[{{\"functionDeclarations\":{join_json_arr(decls)}}}]"
 }
 
-priv fn openai_messages_json(system_prompt: str, messages: [CanonicalMessage]) -> str {
+priv fn is_anthropic_model(model: str) -> bool {
+    let m = model.trim().to_lower()
+    return m.contains("claude") or m.contains("anthropic/")
+}
+
+priv fn openai_messages_json(system_prompt: str, messages: [CanonicalMessage], cache_anthropic: bool) -> str {
     let mut parts: [str] = []
     if system_prompt.trim() != "" {
-        parts.push(f"{{\"role\":\"system\",\"content\":{json_escape(system_prompt)}}}")
+        if cache_anthropic {
+            parts.push(f"{{\"role\":\"system\",\"content\":[{{\"type\":\"text\",\"text\":{json_escape(system_prompt)},\"cache_control\":{{\"type\":\"ephemeral\"}}}}]}}")
+        } else {
+            parts.push(f"{{\"role\":\"system\",\"content\":{json_escape(system_prompt)}}}")
+        }
     }
-    for m in messages {
+    let mut last_cache_idx: i64 = -1
+    if cache_anthropic {
+        let mut k: i64 = messages.len() - 1
+        while k >= 0 {
+            let rk = messages[k].role.trim().to_lower()
+            if (rk == "user" or rk == "tool") and messages[k].content.trim() != "" {
+                last_cache_idx = k
+                break
+            }
+            k -= 1
+        }
+    }
+    let mut idx: i64 = 0
+    while idx < messages.len() {
+        let m = messages[idx]
         let r = m.role.trim().to_lower()
+        let mark_cache = cache_anthropic and idx == last_cache_idx
         if r == "tool" {
-            parts.push(f"{{\"role\":\"tool\",\"tool_call_id\":{json_escape(m.tool_call_id)},\"content\":{json_escape(m.content)}}}")
+            if mark_cache {
+                parts.push(f"{{\"role\":\"tool\",\"tool_call_id\":{json_escape(m.tool_call_id)},\"content\":[{{\"type\":\"text\",\"text\":{json_escape(m.content)},\"cache_control\":{{\"type\":\"ephemeral\"}}}}]}}")
+            } else {
+                parts.push(f"{{\"role\":\"tool\",\"tool_call_id\":{json_escape(m.tool_call_id)},\"content\":{json_escape(m.content)}}}")
+            }
         } else if r == "assistant" {
             let sb = StrBuf.new(256)
             sb.push("{\"role\":\"assistant\",\"content\":")
@@ -244,8 +277,13 @@ priv fn openai_messages_json(system_prompt: str, messages: [CanonicalMessage]) -
             sb.push("}")
             parts.push(sb.to_str())
         } else {
-            parts.push(f"{{\"role\":\"user\",\"content\":{json_escape(m.content)}}}")
+            if mark_cache {
+                parts.push(f"{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":{json_escape(m.content)},\"cache_control\":{{\"type\":\"ephemeral\"}}}}]}}")
+            } else {
+                parts.push(f"{{\"role\":\"user\",\"content\":{json_escape(m.content)}}}")
+            }
         }
+        idx += 1
     }
     return join_json_arr(parts)
 }
@@ -279,15 +317,18 @@ priv fn responses_input_json(messages: [CanonicalMessage]) -> str {
 
 priv fn anthropic_messages_json(messages: [CanonicalMessage]) -> str {
     let mut parts: [str] = []
+    let n = messages.len()
     let mut i: i64 = 0
-    while i < messages.len() {
+    while i < n {
         let m = messages[i]
         let r = m.role.trim().to_lower()
         if r == "tool" {
             let mut tr_blocks: [str] = []
-            while i < messages.len() and messages[i].role.trim().to_lower() == "tool" {
+            while i < n and messages[i].role.trim().to_lower() == "tool" {
                 let tm = messages[i]
-                tr_blocks.push(f"{{\"type\":\"tool_result\",\"tool_use_id\":{json_escape(tm.tool_call_id)},\"content\":{json_escape(tm.content)}}}")
+                let is_last = i == n - 1
+                let cc = if is_last { ",\"cache_control\":{\"type\":\"ephemeral\"}" } else { "" }
+                tr_blocks.push(f"{{\"type\":\"tool_result\",\"tool_use_id\":{json_escape(tm.tool_call_id)},\"content\":{json_escape(tm.content)}{cc}}}")
                 i += 1
             }
             parts.push(f"{{\"role\":\"user\",\"content\":{join_json_arr(tr_blocks)}}}")
@@ -314,7 +355,8 @@ priv fn anthropic_messages_json(messages: [CanonicalMessage]) -> str {
             parts.push(sb.to_str())
             i += 1
         } else {
-            parts.push(f"{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":{json_escape(m.content)}}}]}}")
+            let cc = if i == n - 1 and m.content.trim() != "" { ",\"cache_control\":{\"type\":\"ephemeral\"}" } else { "" }
+            parts.push(f"{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":{json_escape(m.content)}{cc}}}]}}")
             i += 1
         }
     }
@@ -429,10 +471,11 @@ priv fn build_responses_body(route: ModelRoute, req: TurnRequest) -> str {
 
 priv fn build_chat_body(route: ModelRoute, req: TurnRequest, with_ignore: bool) -> str {
     let sb = StrBuf.new(1024)
+    let cache_anth = with_ignore and is_anthropic_model(route.model)
     sb.push("{\"model\":")
     sb.push(json_escape(route.model))
     sb.push(",\"messages\":")
-    sb.push(openai_messages_json(req.system_prompt, req.messages))
+    sb.push(openai_messages_json(req.system_prompt, req.messages, cache_anth))
     if adapter_has_tools(req) {
         sb.push(",\"tools\":")
         sb.push(openai_tools_json(req.tools))
@@ -456,8 +499,13 @@ priv fn build_anthropic_body(route: ModelRoute, req: TurnRequest) -> str {
     sb.push(json_escape(route.model))
     sb.push(",\"max_tokens\":")
     sb.push_i64(adapter_eff_max_tokens(route, req))
-    sb.push(",\"system\":")
-    sb.push(json_escape(req.system_prompt))
+    if req.system_prompt.trim() != "" {
+        sb.push(",\"system\":[{\"type\":\"text\",\"text\":")
+        sb.push(json_escape(req.system_prompt))
+        sb.push(",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    } else {
+        sb.push(",\"system\":\"\"")
+    }
     if adapter_has_tools(req) {
         sb.push(",\"tools\":")
         sb.push(anthropic_tools_json(req.tools))
@@ -1409,7 +1457,8 @@ fn call_http_adapter(
     } else if api_key != "" {
         headers.set("authorization", f"Bearer {api_key}")
     }
-    let mut stream = match http.open_stream("POST", url, headers, payload, eff_timeout) {
+    let open_timeout = if want_sse { min(eff_timeout, 20000) } else { eff_timeout }
+    let mut stream = match http.open_stream("POST", url, headers, payload, open_timeout) {
         Ok(s) => s
         Err(e) => return Err(ProviderError(
             kind: "ambiguous_transport",
