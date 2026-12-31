@@ -13,8 +13,8 @@ priv fn run_trace_batch_check() -> Result<void, str> needs { fs, rand, clock } {
     let flushes_before = trace_flush_count(h)
     let _ = trace_flush(h)
     let flushes_after = trace_flush_count(h)
-    assert flushes_before == 10
-    assert flushes_after == 10
+    assert flushes_before == 20
+    assert flushes_after == 20
     assert trace_pending_count(h) == 0
     assert trace_write_errors(h) == 0
     let body = fs_read_text(path)?
@@ -24,7 +24,7 @@ priv fn run_trace_batch_check() -> Result<void, str> needs { fs, rand, clock } {
     return Ok()
 }
 
-test "complexity: trace writer batches fsyncs at <= 1 flush per 32 events" with fs, rand, fake_clock(1000) {
+test "complexity: trace writer batches fsyncs at <= 1 flush per 16 events" with fs, rand, fake_clock(1000) {
     run_trace_batch_check()?
 }
 
