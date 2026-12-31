@@ -1,0 +1,4560 @@
+import budget
+import tools
+import loop_guard
+import wal
+import provider
+import trace
+import coordinator
+import watchdog
+import oracle
+import review
+
+struct RunResult {
+    status: str
+    turns: i64
+    cost_cents: i64
+    cost_micro_usd: i64
+    overrun_micro_usd: i64
+    forfeited_micro_usd: i64
+    remaining_cents: i64
+    reserved_cents: i64
+    input_tokens: i64
+    output_tokens: i64
+    cache_read_tokens: i64
+    cache_write_tokens: i64
+    cache_hit_pct: i64
+    avg_ttft_ms: i64
+    avg_decode_tps: i64
+    provider_name: str
+    wal_path: str
+    checkpoint_path: str
+    submission: str
+    last_artifact_preview: str
+    first_mutation_turn: i64
+    accepted_mutations: i64
+    best_turn: i64
+    best_test_pass_count: i64
+    best_checkpoint_sha: str
+}
+
+struct AgentSession {
+    id: i64
+    status: i64
+    budget: Budget
+    mailbox: [str]
+    cursor: i64
+    recent_summaries: [str]
+    workdir: str
+    model: str
+    last_rev: str
+    failure_hashes: [str]
+}
+
+struct ToolExecOutcome {
+    ok: bool
+    output: str
+    is_submit: bool
+    submission: str
+    category: str
+    start_ms: i64
+    end_ms: i64
+    duration_ms: i64
+    queue_wait_ms: i64
+    exit_code: i64
+    files_scanned: i64
+    bytes_scanned: i64
+    matches: i64
+    ran_check: bool
+    check_ok: bool
+    check_exit_code: i64
+    check_start_ms: i64
+    check_end_ms: i64
+    check_ms: i64
+    check_queue_wait_ms: i64
+}
+
+struct WorkerTaskReport {
+    task_id: str
+    worker_id: str
+    model: str
+    status: str
+    turns: i64
+    cost_micro_usd: i64
+    overrun_micro_usd: i64
+    forfeited_micro_usd: i64
+    cache_hit_pct: i64
+    avg_ttft_ms: i64
+    avg_decode_tps: i64
+    provider_name: str
+    merge_ok: bool
+    conflicts: i64
+    failure_phase: str
+    preserved_branch: str
+    preserved_worktree: str
+    error_msg: str
+    submission: str
+    first_mutation_turn: i64
+    accepted_mutations: i64
+    best_turn: i64
+    best_test_pass_count: i64
+    best_checkpoint_sha: str
+    peer_review_verdict: str
+    peer_review_cycles: i64
+    resumed_from: str
+}
+
+struct TeamRunSummary {
+    ok: bool
+    run_id: str
+    repo_dir: str
+    base_branch: str
+    workers: i64
+    max_provider_inflight: i64
+    max_build_permits: i64
+    tasks_total: i64
+    tasks_merged: i64
+    tasks_failed: i64
+    trt_ms: i64
+    sum_worker_llm_ms: i64
+    sum_worker_wall_ms: i64
+    concurrency_factor: f64
+    avg_cache_hit_pct: i64
+    avg_decode_tps: i64
+    total_cost_micro_usd: i64
+    overrun_micro_usd: i64
+    forfeited_micro_usd: i64
+    remaining_budget_micro_usd: i64
+    refinery_poisoned: bool
+    peer_review_enabled: bool
+    excluded_providers: [str]
+    watchdog_alerts: i64
+    preserved_worktrees_root: str
+    trace_path: str
+    reports: [WorkerTaskReport]
+}
+
+struct RepairWaveSummary {
+    wave: i64
+    start_score: i64
+    end_score: i64
+    total: i64
+    start_holdout_score: i64
+    end_holdout_score: i64
+    holdout_total: i64
+    clusters_attempted: i64
+    merges_ok: i64
+    merges_failed: i64
+    reports: [WorkerTaskReport]
+}
+
+struct RepairRunSummary {
+    ok: bool
+    run_id: str
+    repo_dir: str
+    base_branch: str
+    waves_run: i64
+    max_waves: i64
+    initial_score: i64
+    final_score: i64
+    total: i64
+    initial_holdout_score: i64
+    final_holdout_score: i64
+    holdout_total: i64
+    stop_reason: str
+    total_cost_micro_usd: i64
+    overrun_micro_usd: i64
+    forfeited_micro_usd: i64
+    remaining_budget_micro_usd: i64
+    refinery_poisoned: bool
+    peer_review_enabled: bool
+    excluded_providers: [str]
+    watchdog_alerts: i64
+    preserved_worktrees_root: str
+    trace_path: str
+    waves: [RepairWaveSummary]
+}
+
+struct PreservedErrorSummary {
+    task_id: str
+    worker_id: str
+    branch: str
+    worktree_path: str
+    status: str
+    failure_phase: str
+    error_msg: str
+    wal_path: str
+}
+
+priv fn parse_json_str_or(obj: str, key: str, fallback: str) -> str {
+    return match json_get_str(obj, key) {
+        Ok(v) => v
+        Err(_) => fallback
+    }
+}
+
+priv fn parse_json_i64_or(obj: str, key: str, fallback: i64) -> i64 {
+    return match json_get_i64(obj, key) {
+        Ok(v) => v
+        Err(_) => fallback
+    }
+}
+
+priv fn parse_json_str_list(obj: str, key: str) -> [str] {
+    let mut out: [str] = []
+    match json_get_raw(obj, key) {
+        Ok(arr_raw) {
+            match json_array_items(arr_raw) {
+                Ok(items) {
+                    for item in items {
+                        let wrapped = f"{{\"v\":{item}}}"
+                        match json_get_str(wrapped, "v") {
+                            Ok(s) => out.push(s)
+                            Err(_) {}
+                        }
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    return out
+}
+
+priv fn extract_rev_token(text: str) -> str {
+    let idx = text.find("rev=")
+    if idx < 0 {
+        return ""
+    }
+    let start = idx + 4
+    if start + 12 <= text.len() {
+        return text[start..start + 12]
+    }
+    return ""
+}
+
+fn is_read_only_tool(name: str) -> bool {
+    return name == "read" or name == "read_file" or name == "search" or name == "grep" or name == "list_dir" or name == "artifact"
+}
+
+fn tool_category(name: str) -> str {
+    if is_read_only_tool(name) {
+        return "read"
+    }
+    if name == "edit" or name == "edit_file" or name == "write" or name == "write_file" {
+        return "edit"
+    }
+    if name == "run" {
+        return "exec"
+    }
+    return "read"
+}
+
+priv fn empty_outcome(cat: str, t0: i64, t1: i64) -> ToolExecOutcome {
+    return ToolExecOutcome(
+        ok: false,
+        output: "",
+        is_submit: false,
+        submission: "",
+        category: cat,
+        start_ms: t0,
+        end_ms: t1,
+        duration_ms: max(t1 - t0, 0),
+        queue_wait_ms: 0,
+        exit_code: 0,
+        files_scanned: 0,
+        bytes_scanned: 0,
+        matches: 0,
+        ran_check: false,
+        check_ok: true,
+        check_exit_code: 0,
+        check_start_ms: 0,
+        check_end_ms: 0,
+        check_ms: 0,
+        check_queue_wait_ms: 0
+    )
+}
+
+priv fn dispatch_read_only_tool(workdir: str, spill_dir: str, tc: ToolCall) -> ToolExecOutcome needs { fs, clock } {
+    let t0 = now_ms()
+    let mut matches: i64 = 0
+    let mut files_scanned: i64 = 0
+    let mut bytes_scanned: i64 = 0
+    let mut res: Result<str, str> = Err(f"unknown_read_tool: {tc.name}")
+    if tc.name == "read" or tc.name == "read_file" {
+        let path = parse_json_str_or(tc.input_json, "path", "")
+        let start_line = parse_json_i64_or(tc.input_json, "start_line", 1)
+        let max_lines = parse_json_i64_or(tc.input_json, "max_lines", 200)
+        res = tool_read(workdir, path, start_line, max_lines)
+    } else if tc.name == "search" or tc.name == "grep" {
+        let pattern = parse_json_str_or(tc.input_json, "pattern", "")
+        let max_matches = parse_json_i64_or(tc.input_json, "max_matches", 50)
+        match tool_search_ex(workdir, pattern, max_matches) {
+            Ok(tup) {
+                let (out, m, fs_cnt, bs_cnt) = tup
+                matches = m
+                files_scanned = fs_cnt
+                bytes_scanned = bs_cnt
+                res = Ok(out)
+            }
+            Err(e) {
+                res = Err(e)
+            }
+        }
+    } else if tc.name == "list_dir" {
+        let path = parse_json_str_or(tc.input_json, "path", ".")
+        res = tool_list_dir(workdir, path)
+    } else if tc.name == "artifact" {
+        let name = parse_json_str_or(tc.input_json, "artifact", "")
+        let start_line = parse_json_i64_or(tc.input_json, "start_line", 1)
+        let max_lines = parse_json_i64_or(tc.input_json, "max_lines", 100)
+        res = tool_artifact(spill_dir, name, start_line, max_lines)
+    }
+    let t1 = now_ms()
+    let dur = max(t1 - t0, 0)
+    return match res {
+        Ok(out) => ToolExecOutcome(
+            ok: true,
+            output: out,
+            is_submit: false,
+            submission: "",
+            category: "read",
+            start_ms: t0,
+            end_ms: t1,
+            duration_ms: dur,
+            queue_wait_ms: 0,
+            exit_code: 0,
+            files_scanned: files_scanned,
+            bytes_scanned: bytes_scanned,
+            matches: matches,
+            ran_check: false,
+            check_ok: true,
+            check_exit_code: 0,
+            check_start_ms: 0,
+            check_end_ms: 0,
+            check_ms: 0,
+            check_queue_wait_ms: 0
+        )
+        Err(e) => ToolExecOutcome(
+            ok: false,
+            output: e,
+            is_submit: false,
+            submission: "",
+            category: "read",
+            start_ms: t0,
+            end_ms: t1,
+            duration_ms: dur,
+            queue_wait_ms: 0,
+            exit_code: 1,
+            files_scanned: files_scanned,
+            bytes_scanned: bytes_scanned,
+            matches: matches,
+            ran_check: false,
+            check_ok: true,
+            check_exit_code: 0,
+            check_start_ms: 0,
+            check_end_ms: 0,
+            check_ms: 0,
+            check_queue_wait_ms: 0
+        )
+    }
+}
+
+priv fn read_only_worker(
+    idx: i64,
+    workdir: str,
+    spill_dir: str,
+    tc: ToolCall,
+    ch: Channel<(i64, ToolExecOutcome)>
+) needs { fs, clock, async } {
+    let out = dispatch_read_only_tool(workdir, spill_dir, tc)
+    send(ch, (idx, out))
+}
+
+priv fn resolve_known_rev(known_revs: Map<str, str>, rel_path: str) -> str {
+    let key = match normalize_rel_path(rel_path) {
+        Ok(p) => p
+        Err(_) => rel_path.trim()
+    }
+    if key == "" {
+        return ""
+    }
+    return match known_revs.get(key) {
+        Some(v) => v
+        None => ""
+    }
+}
+
+priv fn record_known_rev(mut known_revs: Map<str, str>, rel_path: str, rev: str) {
+    if rev == "" {
+        return
+    }
+    let key = match normalize_rel_path(rel_path) {
+        Ok(p) => p
+        Err(_) => rel_path.trim()
+    }
+    if key != "" {
+        known_revs.set(key, rev)
+    }
+}
+
+fn classify_tool_rejection_reason(tool_name: str, ok: bool, output: str) -> str {
+    if ok {
+        return ""
+    }
+    let trimmed = output.trim()
+    if trimmed.starts_with("owned_file_violation:") {
+        return "owned_file_violation"
+    }
+    if trimmed.starts_with("stale_revision:") {
+        return "stale_revision"
+    }
+    if trimmed.starts_with("stale_anchor:") {
+        return "stale_anchor"
+    }
+    if trimmed.starts_with("missing_revision:") {
+        return "missing_revision"
+    }
+    if trimmed.starts_with("file_exists:") {
+        return "file_exists_unread"
+    }
+    if trimmed.starts_with("file_not_found:") {
+        return "file_not_found"
+    }
+    if trimmed.starts_with("progress_guard:") {
+        return "progress_guard"
+    }
+    if trimmed.starts_with("path_sandbox:") {
+        return "path_sandbox"
+    }
+    if trimmed.starts_with("hashline:") {
+        return "hashline_error"
+    }
+    if trimmed.starts_with("edit: old_text_not_found") {
+        return "old_text_not_found"
+    }
+    if trimmed.starts_with("edit: old_text_not_unique") {
+        return "old_text_not_unique"
+    }
+    if trimmed.starts_with("edit: missing") or trimmed.starts_with("write: missing") {
+        return "missing_argument"
+    }
+    if trimmed.starts_with("submit_rejected:") {
+        return "submit_rejected"
+    }
+    let is_mut = tool_name == "edit" or tool_name == "edit_file" or tool_name == "write" or tool_name == "write_file"
+    if not is_mut {
+        return ""
+    }
+    let colon = trimmed.find(":")
+    if colon > 0 and colon <= 40 {
+        return trimmed[..colon].trim()
+    }
+    if trimmed.len() > 80 {
+        return trimmed[..80]
+    }
+    return trimmed
+}
+
+priv fn dispatch_mutating_tool(
+    workdir: str,
+    spill_dir: str,
+    step_id: i64,
+    call_idx: i64,
+    tc: ToolCall,
+    owned_files: [str],
+    coord: Mutex<Coordinator>,
+    mut known_revs: Map<str, str>,
+    block_run: bool
+) -> ToolExecOutcome needs { fs, exec, env, clock } {
+    let t0 = now_ms()
+    if tc.name == "edit" or tc.name == "edit_file" {
+        let path = parse_json_str_or(tc.input_json, "path", "")
+        if owned_files.len() > 0 and not path_matches_owned(path, owned_files) {
+            let t1 = now_ms()
+            let allowed = str_join(owned_files, ", ")
+            return ToolExecOutcome(
+                ok: false,
+                output: f"owned_file_violation: path `{path}` is not in owned_files [{allowed}]",
+                is_submit: false,
+                submission: "",
+                category: "edit",
+                start_ms: t0,
+                end_ms: t1,
+                duration_ms: max(t1 - t0, 0),
+                queue_wait_ms: 0,
+                exit_code: 1,
+                files_scanned: 0,
+                bytes_scanned: 0,
+                matches: 0,
+                ran_check: false,
+                check_ok: true,
+                check_exit_code: 0,
+                check_start_ms: 0,
+                check_end_ms: 0,
+                check_ms: 0,
+                check_queue_wait_ms: 0
+            )
+        }
+        let start_anchor = parse_json_str_or(tc.input_json, "start_anchor", "")
+        let end_anchor = parse_json_str_or(tc.input_json, "end_anchor", "")
+        let expected_sha = parse_json_str_or(tc.input_json, "expected_sha256", "")
+        let expected_rev = parse_json_str_or(tc.input_json, "expected_rev", "")
+        let mut res: Result<str, str> = Err("edit: missing arguments")
+        if start_anchor != "" {
+            let mut has_rep = false
+            let mut rep = ""
+            match json_get_str(tc.input_json, "replacement") {
+                Ok(v) {
+                    rep = v
+                    has_rep = true
+                }
+                Err(_) {
+                    match json_get_str(tc.input_json, "new_text") {
+                        Ok(v) {
+                            rep = v
+                            has_rep = true
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+            if not has_rep {
+                res = Err("edit: missing required `replacement` (or `new_text`) argument")
+            } else {
+                let mut ver = if expected_sha != "" { expected_sha } else { expected_rev }
+                if ver == "" {
+                    ver = resolve_known_rev(known_revs, path)
+                }
+                res = tool_edit_hashline(workdir, path, start_anchor, end_anchor, rep, ver)
+            }
+        } else {
+            let mut old_text = parse_json_str_or(tc.input_json, "old_text", "")
+            if old_text == "" {
+                old_text = parse_json_str_or(tc.input_json, "old_str", "")
+            }
+            let mut has_new = false
+            let mut new_text = ""
+            match json_get_str(tc.input_json, "new_text") {
+                Ok(v) {
+                    new_text = v
+                    has_new = true
+                }
+                Err(_) {
+                    match json_get_str(tc.input_json, "new_str") {
+                        Ok(v) {
+                            new_text = v
+                            has_new = true
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+            if not has_new {
+                res = Err("edit: missing required `new_text` argument")
+            } else {
+                let mut ver = if expected_rev != "" { expected_rev } else { expected_sha }
+                if ver == "" {
+                    ver = resolve_known_rev(known_revs, path)
+                }
+                res = tool_edit(workdir, path, ver, old_text, new_text)
+            }
+        }
+        let t1 = now_ms()
+        let edit_dur = max(t1 - t0, 0)
+        match res {
+            Err(e) {
+                return ToolExecOutcome(
+                    ok: false,
+                    output: e,
+                    is_submit: false,
+                    submission: "",
+                    category: "edit",
+                    start_ms: t0,
+                    end_ms: t1,
+                    duration_ms: edit_dur,
+                    queue_wait_ms: 0,
+                    exit_code: 1,
+                    files_scanned: 0,
+                    bytes_scanned: 0,
+                    matches: 0,
+                    ran_check: false,
+                    check_ok: true,
+                    check_exit_code: 0,
+                    check_start_ms: 0,
+                    check_end_ms: 0,
+                    check_ms: 0,
+                    check_queue_wait_ms: 0
+                )
+            }
+            Ok(out) {
+                record_known_rev(mut known_revs, path, extract_rev_token(out))
+                if path.ends_with(".mg") {
+                    let chk_wait = coord_acquire_build(coord)
+                    let tc0 = now_ms()
+                    let (did_chk, chk_ok, chk_rc, chk_text) = run_inline_magic_check_ex(workdir, path)
+                    let tc1 = now_ms()
+                    coord_release_build(coord)
+                    let chk_dur = max(tc1 - tc0, 0)
+                    let final_out = if did_chk { f"{out}\n{chk_text}" } else { out }
+                    return ToolExecOutcome(
+                        ok: true,
+                        output: final_out,
+                        is_submit: false,
+                        submission: "",
+                        category: "edit",
+                        start_ms: t0,
+                        end_ms: t1,
+                        duration_ms: edit_dur,
+                        queue_wait_ms: 0,
+                        exit_code: 0,
+                        files_scanned: 0,
+                        bytes_scanned: 0,
+                        matches: 0,
+                        ran_check: did_chk,
+                        check_ok: chk_ok,
+                        check_exit_code: chk_rc,
+                        check_start_ms: tc0,
+                        check_end_ms: tc1,
+                        check_ms: chk_dur,
+                        check_queue_wait_ms: chk_wait
+                    )
+                }
+                return ToolExecOutcome(
+                    ok: true,
+                    output: out,
+                    is_submit: false,
+                    submission: "",
+                    category: "edit",
+                    start_ms: t0,
+                    end_ms: t1,
+                    duration_ms: edit_dur,
+                    queue_wait_ms: 0,
+                    exit_code: 0,
+                    files_scanned: 0,
+                    bytes_scanned: 0,
+                    matches: 0,
+                    ran_check: false,
+                    check_ok: true,
+                    check_exit_code: 0,
+                    check_start_ms: 0,
+                    check_end_ms: 0,
+                    check_ms: 0,
+                    check_queue_wait_ms: 0
+                )
+            }
+        }
+    }
+
+    if tc.name == "write" or tc.name == "write_file" {
+        let path = parse_json_str_or(tc.input_json, "path", "")
+        if owned_files.len() > 0 and not path_matches_owned(path, owned_files) {
+            let t1 = now_ms()
+            let allowed = str_join(owned_files, ", ")
+            return ToolExecOutcome(
+                ok: false,
+                output: f"owned_file_violation: path `{path}` is not in owned_files [{allowed}]",
+                is_submit: false,
+                submission: "",
+                category: "edit",
+                start_ms: t0,
+                end_ms: t1,
+                duration_ms: max(t1 - t0, 0),
+                queue_wait_ms: 0,
+                exit_code: 1,
+                files_scanned: 0,
+                bytes_scanned: 0,
+                matches: 0,
+                ran_check: false,
+                check_ok: true,
+                check_exit_code: 0,
+                check_start_ms: 0,
+                check_end_ms: 0,
+                check_ms: 0,
+                check_queue_wait_ms: 0
+            )
+        }
+        let expected_rev = parse_json_str_or(tc.input_json, "expected_rev", "")
+        let expected_sha = parse_json_str_or(tc.input_json, "expected_sha256", "")
+        let mut res: Result<str, str> = Err("write: missing required `content` argument")
+        match json_get_str(tc.input_json, "content") {
+            Ok(content) {
+                let mut ver = if expected_rev != "" { expected_rev } else { expected_sha }
+                if ver == "" {
+                    ver = resolve_known_rev(known_revs, path)
+                }
+                res = tool_write(workdir, path, ver, content)
+            }
+            Err(_) {}
+        }
+        let t1 = now_ms()
+        let wr_dur = max(t1 - t0, 0)
+        match res {
+            Err(e) {
+                return ToolExecOutcome(
+                    ok: false,
+                    output: e,
+                    is_submit: false,
+                    submission: "",
+                    category: "edit",
+                    start_ms: t0,
+                    end_ms: t1,
+                    duration_ms: wr_dur,
+                    queue_wait_ms: 0,
+                    exit_code: 1,
+                    files_scanned: 0,
+                    bytes_scanned: 0,
+                    matches: 0,
+                    ran_check: false,
+                    check_ok: true,
+                    check_exit_code: 0,
+                    check_start_ms: 0,
+                    check_end_ms: 0,
+                    check_ms: 0,
+                    check_queue_wait_ms: 0
+                )
+            }
+            Ok(out) {
+                record_known_rev(mut known_revs, path, extract_rev_token(out))
+                if path.ends_with(".mg") {
+                    let chk_wait = coord_acquire_build(coord)
+                    let tc0 = now_ms()
+                    let (did_chk, chk_ok, chk_rc, chk_text) = run_inline_magic_check_ex(workdir, path)
+                    let tc1 = now_ms()
+                    coord_release_build(coord)
+                    let chk_dur = max(tc1 - tc0, 0)
+                    let final_out = if did_chk { f"{out}\n{chk_text}" } else { out }
+                    return ToolExecOutcome(
+                        ok: true,
+                        output: final_out,
+                        is_submit: false,
+                        submission: "",
+                        category: "edit",
+                        start_ms: t0,
+                        end_ms: t1,
+                        duration_ms: wr_dur,
+                        queue_wait_ms: 0,
+                        exit_code: 0,
+                        files_scanned: 0,
+                        bytes_scanned: 0,
+                        matches: 0,
+                        ran_check: did_chk,
+                        check_ok: chk_ok,
+                        check_exit_code: chk_rc,
+                        check_start_ms: tc0,
+                        check_end_ms: tc1,
+                        check_ms: chk_dur,
+                        check_queue_wait_ms: chk_wait
+                    )
+                }
+                return ToolExecOutcome(
+                    ok: true,
+                    output: out,
+                    is_submit: false,
+                    submission: "",
+                    category: "edit",
+                    start_ms: t0,
+                    end_ms: t1,
+                    duration_ms: wr_dur,
+                    queue_wait_ms: 0,
+                    exit_code: 0,
+                    files_scanned: 0,
+                    bytes_scanned: 0,
+                    matches: 0,
+                    ran_check: false,
+                    check_ok: true,
+                    check_exit_code: 0,
+                    check_start_ms: 0,
+                    check_end_ms: 0,
+                    check_ms: 0,
+                    check_queue_wait_ms: 0
+                )
+            }
+        }
+    }
+
+    if tc.name == "run" {
+        if block_run {
+            let t1 = now_ms()
+            return ToolExecOutcome(
+                ok: false,
+                output: progress_guard_message(),
+                is_submit: false,
+                submission: "",
+                category: "exec",
+                start_ms: t0,
+                end_ms: t1,
+                duration_ms: max(t1 - t0, 0),
+                queue_wait_ms: 0,
+                exit_code: 1,
+                files_scanned: 0,
+                bytes_scanned: 0,
+                matches: 0,
+                ran_check: false,
+                check_ok: true,
+                check_exit_code: 0,
+                check_start_ms: 0,
+                check_end_ms: 0,
+                check_ms: 0,
+                check_queue_wait_ms: 0
+            )
+        }
+        let cmd = parse_json_str_or(tc.input_json, "cmd", "")
+        let cmd_args = parse_json_str_list(tc.input_json, "args")
+        let timeout_ms = parse_json_i64_or(tc.input_json, "timeout_ms", 30000)
+        let wait_ms = coord_acquire_build(coord)
+        let t_exec0 = now_ms()
+        let res = tool_run_ex(workdir, spill_dir, step_id, call_idx, cmd, cmd_args, timeout_ms)
+        let t_exec1 = now_ms()
+        coord_release_build(coord)
+        let exec_dur = max(t_exec1 - t_exec0, 0)
+        return match res {
+            Ok(pair) => {
+                let (rc, out) = pair
+                ToolExecOutcome(
+                    ok: rc == 0,
+                    output: out,
+                    is_submit: false,
+                    submission: "",
+                    category: "exec",
+                    start_ms: t_exec0,
+                    end_ms: t_exec1,
+                    duration_ms: exec_dur,
+                    queue_wait_ms: wait_ms,
+                    exit_code: rc,
+                    files_scanned: 0,
+                    bytes_scanned: 0,
+                    matches: 0,
+                    ran_check: false,
+                    check_ok: true,
+                    check_exit_code: 0,
+                    check_start_ms: 0,
+                    check_end_ms: 0,
+                    check_ms: 0,
+                    check_queue_wait_ms: 0
+                )
+            }
+            Err(e) => ToolExecOutcome(
+                ok: false,
+                output: e,
+                is_submit: false,
+                submission: "",
+                category: "exec",
+                start_ms: t_exec0,
+                end_ms: t_exec1,
+                duration_ms: exec_dur,
+                queue_wait_ms: wait_ms,
+                exit_code: -1,
+                files_scanned: 0,
+                bytes_scanned: 0,
+                matches: 0,
+                ran_check: false,
+                check_ok: true,
+                check_exit_code: 0,
+                check_start_ms: 0,
+                check_end_ms: 0,
+                check_ms: 0,
+                check_queue_wait_ms: 0
+            )
+        }
+    }
+
+    if tc.name == "submit" or tc.name == "submit_task" {
+        let summary = parse_json_str_or(tc.input_json, "summary", "")
+        let res = tool_submit(summary)
+        let t1 = now_ms()
+        let dur = max(t1 - t0, 0)
+        return match res {
+            Ok(out) => ToolExecOutcome(
+                ok: true,
+                output: out,
+                is_submit: true,
+                submission: summary,
+                category: "read",
+                start_ms: t0,
+                end_ms: t1,
+                duration_ms: dur,
+                queue_wait_ms: 0,
+                exit_code: 0,
+                files_scanned: 0,
+                bytes_scanned: 0,
+                matches: 0,
+                ran_check: false,
+                check_ok: true,
+                check_exit_code: 0,
+                check_start_ms: 0,
+                check_end_ms: 0,
+                check_ms: 0,
+                check_queue_wait_ms: 0
+            )
+            Err(e) => ToolExecOutcome(
+                ok: false,
+                output: e,
+                is_submit: false,
+                submission: "",
+                category: "read",
+                start_ms: t0,
+                end_ms: t1,
+                duration_ms: dur,
+                queue_wait_ms: 0,
+                exit_code: 1,
+                files_scanned: 0,
+                bytes_scanned: 0,
+                matches: 0,
+                ran_check: false,
+                check_ok: true,
+                check_exit_code: 0,
+                check_start_ms: 0,
+                check_end_ms: 0,
+                check_ms: 0,
+                check_queue_wait_ms: 0
+            )
+        }
+    }
+
+    let t1 = now_ms()
+    let dur = max(t1 - t0, 0)
+    return ToolExecOutcome(
+        ok: false,
+        output: f"unknown_tool: {tc.name}",
+        is_submit: false,
+        submission: "",
+        category: "read",
+        start_ms: t0,
+        end_ms: t1,
+        duration_ms: dur,
+        queue_wait_ms: 0,
+        exit_code: 1,
+        files_scanned: 0,
+        bytes_scanned: 0,
+        matches: 0,
+        ran_check: false,
+        check_ok: true,
+        check_exit_code: 0,
+        check_start_ms: 0,
+        check_end_ms: 0,
+        check_ms: 0,
+        check_queue_wait_ms: 0
+    )
+}
+
+fn execute_tool_batch_with_state(
+    workdir: str,
+    spill_dir: str,
+    step_id: i64,
+    calls: [ToolCall],
+    owned_files: [str],
+    coord: Mutex<Coordinator>,
+    mut known_revs: Map<str, str>,
+    is_team_mode: bool,
+    allow_noop: bool,
+    accepted_mutations: i64,
+    turns_since_mutation: i64
+) -> [ToolExecOutcome] needs { fs, exec, env, clock, async } {
+    let n = calls.len()
+    let mut outcomes: [ToolExecOutcome] = []
+    let mut init_i: i64 = 0
+    while init_i < n {
+        outcomes.push(empty_outcome("read", 0, 0))
+        init_i += 1
+    }
+
+    let mut batch_mutations: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        if is_read_only_tool(calls[i].name) {
+            let start = i
+            while i < n and is_read_only_tool(calls[i].name) {
+                i += 1
+            }
+            let count = i - start
+            if count >= 2 {
+                let ch: Channel<(i64, ToolExecOutcome)> = chan(count)
+                scope {
+                    let mut j = start
+                    while j < i {
+                        spawn read_only_worker(j, workdir, spill_dir, calls[j], ch)
+                        j += 1
+                    }
+                }
+                let mut collected: i64 = 0
+                while collected < count {
+                    let (orig_idx, out) = recv(ch)
+                    if orig_idx >= 0 and orig_idx < n {
+                        outcomes[orig_idx] = out
+                    }
+                    collected += 1
+                }
+            } else {
+                outcomes[start] = dispatch_read_only_tool(workdir, spill_dir, calls[start])
+            }
+            let mut r_idx = start
+            while r_idx < i {
+                let rc_name = calls[r_idx].name
+                if (rc_name == "read" or rc_name == "read_file") and outcomes[r_idx].ok {
+                    let rpath = parse_json_str_or(calls[r_idx].input_json, "path", "")
+                    record_known_rev(mut known_revs, rpath, extract_rev_token(outcomes[r_idx].output))
+                }
+                r_idx += 1
+            }
+        } else {
+            let cur_muts = max(accepted_mutations + batch_mutations, 0)
+            let safe_tsm = max(turns_since_mutation, 0)
+            let block_run = should_block_run_for_progress(is_team_mode, allow_noop, cur_muts, safe_tsm)
+            let oc = dispatch_mutating_tool(workdir, spill_dir, step_id, i, calls[i], owned_files, coord, mut known_revs, block_run)
+            let cname = calls[i].name
+            if oc.ok and (cname == "edit" or cname == "edit_file" or cname == "write" or cname == "write_file") {
+                batch_mutations += 1
+            }
+            outcomes[i] = oc
+            i += 1
+        }
+    }
+    return outcomes
+}
+
+fn execute_tool_batch_scoped(
+    workdir: str,
+    spill_dir: str,
+    step_id: i64,
+    calls: [ToolCall],
+    owned_files: [str],
+    coord: Mutex<Coordinator>
+) -> [ToolExecOutcome] needs { fs, exec, env, clock, async } {
+    let mut known_revs: Map<str, str> = {}
+    return execute_tool_batch_with_state(workdir, spill_dir, step_id, calls, owned_files, coord, mut known_revs, false, true, 0, 0)
+}
+
+fn execute_tool_batch(
+    workdir: str,
+    spill_dir: str,
+    step_id: i64,
+    calls: [ToolCall],
+    coord: Mutex<Coordinator>
+) -> [ToolExecOutcome] needs { fs, exec, env, clock, async } {
+    let no_owned: [str] = []
+    return execute_tool_batch_scoped(workdir, spill_dir, step_id, calls, no_owned, coord)
+}
+
+priv fn git_exec(repo_dir: str, git_args: [str], timeout_ms: i64) -> Result<(i64, str, str), str> needs { exec } {
+    let env_map: Map<str, str> = {}
+    return exec_run_ex("git", git_args, repo_dir, env_map, "", timeout_ms)
+}
+
+priv fn strip_quotes(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2 and s.starts_with("\"") and s.ends_with("\"") {
+        return s[1..s.len() - 1]
+    }
+    return s
+}
+
+fn parse_porcelain_paths(raw: str) -> [str] {
+    let mut out: [str] = []
+    for line in raw.lines() {
+        if line.len() < 4 {
+            continue
+        }
+        let mut path_part = line[3..].trim()
+        let arrow = path_part.find(" -> ")
+        if arrow >= 0 {
+            path_part = path_part[arrow + 4..].trim()
+        }
+        path_part = strip_quotes(path_part)
+        if path_part == "" or path_part == ".mage" or path_part.starts_with(".mage/") {
+            continue
+        }
+        match normalize_rel_path(path_part) {
+            Ok(norm) {
+                if norm != ".mage" and not norm.starts_with(".mage/") {
+                    out.push(norm)
+                }
+            }
+            Err(_) {
+                out.push(path_part)
+            }
+        }
+    }
+    return out
+}
+
+priv fn str_list_contains(xs: [str], target: str) -> bool {
+    for item in xs {
+        if item == target {
+            return true
+        }
+    }
+    return false
+}
+
+fn verify_worktree_changes(
+    wt_path: str,
+    base_sha: str,
+    owned_files: [str],
+    allow_noop: bool
+) -> Result<([str], i64), str> needs { exec } {
+    let (st_rc, st_out, st_err) = git_exec(wt_path, ["status", "--porcelain", "--untracked-files=all"], 10000)?
+    if st_rc != 0 {
+        return Err(f"git status failed (rc={st_rc}): {st_err.trim()}")
+    }
+    let dirty_paths = parse_porcelain_paths(st_out)
+
+    let mut all_changed: [str] = []
+    for dp in dirty_paths {
+        if not str_list_contains(all_changed, dp) {
+            all_changed.push(dp)
+        }
+    }
+
+    if base_sha != "" {
+        let (df_rc, df_out, df_err) = git_exec(wt_path, ["diff", "--name-only", f"{base_sha}..HEAD"], 10000)?
+        if df_rc != 0 {
+            return Err(f"git diff failed (rc={df_rc}): {df_err.trim()}")
+        }
+        for line in df_out.lines() {
+            let trimmed = line.trim()
+            if trimmed == "" or trimmed == ".mage" or trimmed.starts_with(".mage/") {
+                continue
+            }
+            let norm = match normalize_rel_path(trimmed) {
+                Ok(n) => n
+                Err(_) => trimmed
+            }
+            if not str_list_contains(all_changed, norm) {
+                all_changed.push(norm)
+            }
+        }
+    }
+
+    if owned_files.len() > 0 {
+        let mut violations: [str] = []
+        for p in all_changed {
+            if not path_matches_owned(p, owned_files) {
+                violations.push(p)
+            }
+        }
+        if violations.len() > 0 {
+            let bad = str_join(violations, ", ")
+            let allowed = str_join(owned_files, ", ")
+            return Err(f"owned_file_violation: modified out-of-scope files [{bad}] outside owned_files [{allowed}]")
+        }
+    }
+
+    if all_changed.len() == 0 and not allow_noop {
+        return Err("empty_changes: no files were modified")
+    }
+    return Ok((dirty_paths, all_changed.len()))
+}
+
+priv fn compute_context_chars(messages: [str], use_openai: bool) -> i64 {
+    let mut total: i64 = canonical_system_prompt().len()
+    if use_openai {
+        total += canonical_openai_tools_json().len()
+    } else {
+        total += canonical_anthropic_tools_json().len()
+    }
+    for m in messages {
+        total += m.len()
+    }
+    return clamp(total, 0, 100000000)
+}
+
+fn deterministic_backoff_ms(worker_id: str, turn: i64, attempt: i64, retry_after_ms: i64) -> i64 {
+    let mut h: i64 = 0
+    let mut i: i64 = 0
+    while i < worker_id.len() {
+        h = (h * 31 + i64(worker_id.byte_at(i))) % 10007
+        i += 1
+    }
+    let jitter = (h + turn * 19 + attempt * 37) % 350
+    if retry_after_ms > 0 {
+        return clamp(retry_after_ms + (jitter % 150), 50, 30000)
+    }
+    let base: i64 = if attempt <= 1 {
+        500
+    } else if attempt == 2 {
+        1000
+    } else if attempt == 3 {
+        2000
+    } else if attempt == 4 {
+        4000
+    } else {
+        8000
+    }
+    return clamp(base + jitter, 50, 30000)
+}
+
+priv fn git_exec_env(repo_dir: str, git_args: [str], env_map: Map<str, str>, timeout_ms: i64) -> Result<(i64, str, str), str> needs { exec } {
+    return exec_run_ex("git", git_args, repo_dir, env_map, "", timeout_ms)
+}
+
+fn can_salvage_max_turns_checkpoint(
+    is_max_turns: bool,
+    accepted_mutations: i64,
+    has_checkpoint_sha: bool,
+    best_test_pass_count: i64,
+    has_oracle: bool
+) -> bool {
+    requires accepted_mutations >= 0
+    requires best_test_pass_count >= -1
+    ensures result == (has_oracle and is_max_turns and accepted_mutations > 0 and has_checkpoint_sha and best_test_pass_count >= 0)
+    ensures result => has_oracle
+    ensures result => accepted_mutations > 0
+    ensures result => best_test_pass_count >= 0
+    ensures not has_oracle => not result
+    return has_oracle and is_max_turns and accepted_mutations > 0 and has_checkpoint_sha and best_test_pass_count >= 0
+}
+
+fn should_salvage_max_turns_checkpoint(
+    status: str,
+    accepted_mutations: i64,
+    best_checkpoint_sha: str,
+    best_test_pass_count: i64,
+    has_oracle: bool
+) -> bool {
+    return can_salvage_max_turns_checkpoint(
+        status == "max_turns",
+        max(accepted_mutations, 0),
+        best_checkpoint_sha.trim() != "",
+        max(best_test_pass_count, -1),
+        has_oracle
+    )
+}
+
+fn wrap_up_nudge_remaining(
+    turns_done: i64,
+    max_turns: i64,
+    accepted_mutations: i64,
+    already_nudged: bool
+) -> i64 {
+    requires turns_done >= 0
+    requires max_turns >= 1
+    requires accepted_mutations >= 0
+    ensures result >= 0
+    ensures result > 0 => accepted_mutations > 0 and not already_nudged and turns_done < max_turns
+    if already_nudged or accepted_mutations <= 0 or turns_done >= max_turns {
+        return 0
+    }
+    let nudge_turn = if max_turns >= 8 { max_turns - 3 } else { max_turns - 2 }
+    if nudge_turn < 1 or turns_done < nudge_turn {
+        return 0
+    }
+    return max_turns - turns_done
+}
+
+fn format_wrap_up_nudge(remaining: i64) -> str {
+    return f"[mage] Only {remaining} turns remaining. Stop exploring unrelated files, run your final verification check/test, and call submit now if your assigned fix is ready."
+}
+
+fn create_best_checkpoint_snapshot(
+    workdir: str,
+    task_id: str,
+    turn: i64,
+    mutations: i64,
+    test_pass_count: i64,
+    check_ok: bool,
+    has_git: bool
+) -> str needs { fs, exec, clock } {
+    let mut commit_sha = ""
+    if has_git {
+        let idx_file = f"{workdir}/.mage/best.index"
+        let env_map: Map<str, str> = {}
+        env_map.set("GIT_INDEX_FILE", idx_file)
+        let _ = fs_remove(idx_file)
+        match git_exec_env(workdir, ["read-tree", "HEAD"], env_map, 5000) {
+            Ok(rt) {
+                let (rt_rc, _, _) = rt
+                if rt_rc == 0 {
+                    match git_exec(workdir, ["status", "--porcelain", "--untracked-files=all"], 5000) {
+                        Ok(st) {
+                            let (st_rc, st_out, _) = st
+                            if st_rc == 0 {
+                                let dirty = parse_porcelain_paths(st_out)
+                                if dirty.len() > 0 {
+                                    let mut add_args: [str] = ["add", "--"]
+                                    for dp in dirty {
+                                        add_args.push(dp)
+                                    }
+                                    let _ = git_exec_env(workdir, add_args, env_map, 10000)
+                                }
+                            }
+                        }
+                        Err(_) {}
+                    }
+                    match git_exec_env(workdir, ["write-tree"], env_map, 5000) {
+                        Ok(wt) {
+                            let (wt_rc, tree_out, _) = wt
+                            let tree_sha = tree_out.trim()
+                            if wt_rc == 0 and tree_sha != "" {
+                                match git_exec(workdir, ["commit-tree", tree_sha, "-p", "HEAD", "-m", f"mage checkpoint {task_id} turn {turn} tests={test_pass_count}"], 5000) {
+                                    Ok(ct) {
+                                        let (ct_rc, ct_out, _) = ct
+                                        let sha = ct_out.trim()
+                                        if ct_rc == 0 and sha != "" {
+                                            commit_sha = sha
+                                            let safe_tid = sanitize_id(task_id)
+                                            let _ = git_exec(workdir, ["update-ref", f"refs/mage/best/{safe_tid}", sha], 5000)
+                                        }
+                                    }
+                                    Err(_) {}
+                                }
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+            Err(_) {}
+        }
+        let _ = fs_remove(idx_file)
+    }
+    let cp = BestCheckpoint(
+        best_turn: turn,
+        best_mutations: mutations,
+        best_test_pass_count: test_pass_count,
+        best_check_ok: check_ok,
+        best_commit_sha: commit_sha,
+        updated_at_ms: now_ms()
+    )
+    let _ = save_best_checkpoint(f"{workdir}/.mage/best_checkpoint.json", cp)
+    return commit_sha
+}
+
+fn build_resume_context(workdir: str) -> str needs { fs, exec } {
+    let sb = StrBuf.new(1024)
+    sb.push("\n\n=== RESUMED WORKTREE CONTEXT ===\n")
+    sb.push(f"You are resuming an existing preserved worktree at `{workdir}`.\n")
+    match load_checkpoint(f"{workdir}/.mage/checkpoint.json") {
+        Ok(cp) {
+            sb.push(f"Prior turns used: {cp.turns_used}\n")
+            if cp.completed.len() > 0 {
+                let start = max(cp.completed.len() - 5, 0)
+                let mut recent_c: [str] = []
+                let mut ci = start
+                while ci < cp.completed.len() {
+                    recent_c.push(cp.completed[ci])
+                    ci += 1
+                }
+                sb.push("Recent completed steps: ")
+                sb.push(str_join(recent_c, ", "))
+                sb.push("\n")
+            }
+            if cp.failed_attempts.len() > 0 {
+                let start = max(cp.failed_attempts.len() - 5, 0)
+                sb.push("Recent prior failures:\n")
+                let mut fi = start
+                while fi < cp.failed_attempts.len() {
+                    let item = cp.failed_attempts[fi]
+                    let clipped = if item.len() > 220 { item[..220] + "..." } else { item }
+                    sb.push(f"  - {clipped}\n")
+                    fi += 1
+                }
+            }
+        }
+        Err(_) {}
+    }
+    match load_best_checkpoint(f"{workdir}/.mage/best_checkpoint.json") {
+        Ok(bcp) {
+            sb.push(f"Best prior checkpoint: turn={bcp.best_turn} mutations={bcp.best_mutations} tests_passed={bcp.best_test_pass_count} check_ok={bcp.best_check_ok}")
+            if bcp.best_commit_sha != "" {
+                sb.push(f" ref_sha={bcp.best_commit_sha}")
+            }
+            sb.push("\n")
+        }
+        Err(_) {}
+    }
+    match fs_read_text(f"{workdir}/.mage/error_summary.json") {
+        Ok(err_raw) {
+            let phase = parse_json_str_or(err_raw, "failure_phase", "")
+            let msg = parse_json_str_or(err_raw, "error_msg", "")
+            if phase != "" or msg != "" {
+                let clip_m = if msg.len() > 300 { msg[..300] + "..." } else { msg }
+                sb.push(f"Prior stop reason ({phase}): {clip_m}\n")
+            }
+        }
+        Err(_) {}
+    }
+    match git_exec(workdir, ["status", "--short"], 5000) {
+        Ok(st) {
+            let (rc, out, _) = st
+            if rc == 0 and out.trim() != "" {
+                let clipped = if out.len() > 800 { out[..800] + "..." } else { out }
+                sb.push("Current git status:\n")
+                sb.push(clipped)
+                if not clipped.ends_with("\n") {
+                    sb.push("\n")
+                }
+            }
+        }
+        Err(_) {}
+    }
+    sb.push("Do NOT redo completed work from scratch. Inspect the remaining failing test or diagnostic, make the targeted fix, verify, and call `submit`.\n")
+    sb.push("=== END RESUMED WORKTREE CONTEXT ===\n")
+    return sb.to_str()
+}
+
+priv fn watchdog_ticker_loop(
+    wd: Mutex<WatchdogState>,
+    trace_handle: TraceHandle,
+    interval_ms: i64
+) needs { io, fs, clock } {
+    let eff_interval = if interval_ms <= 0 { 15000 } else { max(interval_ms, 50) }
+    while true {
+        let mut waited: i64 = 0
+        while waited < eff_interval {
+            if watchdog_is_done(wd) {
+                return
+            }
+            let step = min(50, eff_interval - waited)
+            sleep_ms(step)
+            waited += step
+        }
+        if watchdog_is_done(wd) {
+            return
+        }
+        let now = now_ms()
+        let cost = trace_total_cost_micro_usd(trace_handle)
+        let snap = watchdog_tick_scan(wd, now, cost)
+        for al in snap.new_alerts {
+            trace_emit_watchdog_alert(trace_handle, al.task_id, al.worker_id, al.alert_type, al.detail)
+        }
+        trace_emit_watchdog_tick(
+            trace_handle,
+            snap.elapsed_s,
+            snap.active_workers,
+            snap.merged_tasks,
+            snap.failed_tasks,
+            snap.total_tasks,
+            snap.cost_micro_usd,
+            snap.excluded_providers,
+            snap.total_alerts
+        )
+        let _ = eprint(format_watchdog_ticker(snap))
+    }
+}
+
+priv fn run_peer_review_check(
+    task_id: str,
+    worker_id: str,
+    cycle: i64,
+    api_url: str,
+    api_key: str,
+    model: str,
+    wt_path: str,
+    base_sha: str,
+    task_summary: str,
+    owned_files: [str],
+    budget_wait_ms: i64,
+    coord: Mutex<Coordinator>,
+    wd: Mutex<WatchdogState>,
+    trace_handle: TraceHandle
+) -> Result<(PeerReviewVerdict, i64), str> needs { fs, net, exec, clock } {
+    let (df_rc, df_out, df_err) = git_exec(wt_path, ["diff", f"{base_sha}..HEAD"], 15000)?
+    if df_rc != 0 {
+        return Err(f"peer_review git diff failed (rc={df_rc}): {df_err.trim()}")
+    }
+    if df_out.trim() == "" {
+        return Ok((PeerReviewVerdict(verdict: "approve", approve: true, reason: "empty diff", issues: []), 0))
+    }
+    let sys_prompt = peer_review_system_prompt()
+    let user_prompt = build_peer_review_user_prompt(task_summary, owned_files, df_out)
+    let use_openai = is_openai_endpoint(api_url)
+    let flash_tier = is_flash_model_name(model)
+    let ctx_chars = clamp(sys_prompt.len() + user_prompt.len(), 0, 100000000)
+    let want_hold = estimate_worst_case_turn_cost_micro_usd(flash_tier, ctx_chars, 8192)
+
+    let mut rev_attempt: i64 = 1
+    while rev_attempt <= 2 {
+        let t0 = now_ms()
+        let (lease, _, _) = coord_acquire_provider_turn_ex(coord, want_hold, budget_wait_ms)?
+        let ignored = watchdog_get_ignored_providers(wd, now_ms())
+        let call_res = call_provider_raw_chat(api_url, api_key, model, sys_prompt, user_prompt, 8192, 90000, ignored)
+        match call_res {
+            Err(pe) {
+                if pe.confirmed_pre_gen {
+                    let _ = coord_refund_provider_turn(coord, move lease)
+                } else {
+                    let _ = coord_settle_provider_turn_ex(coord, move lease, 0, true)
+                }
+                match watchdog_record_provider_err(wd, pe.provider_name, pe.message, now_ms()) {
+                    Some(why) {
+                        trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "provider_circuit_breaker", f"excluded provider={pe.provider_name}: {why}")
+                    }
+                    None {}
+                }
+                let t1 = now_ms()
+                trace_emit_peer_review(trace_handle, task_id, worker_id, cycle, "error", pe.message, 1, t0, t1, max(t1 - t0, 1), 0, model, pe.provider_name)
+                let retryable = pe.kind == "retryable_rate_limit" or pe.kind == "retryable_server" or pe.kind == "ambiguous_transport"
+                if retryable and rev_attempt < 2 {
+                    sleep_ms(deterministic_backoff_ms(worker_id, cycle, rev_attempt, pe.retry_after_ms))
+                    rev_attempt += 1
+                    continue
+                }
+                return Err(f"peer_review provider error: {pe.kind}: {pe.message}")
+            }
+            Ok(r) {
+                let u = r.usage
+                let safe_in = clamp(u.input_tokens, 0, 100000000)
+                let safe_out = clamp(u.output_tokens, 0, 100000000)
+                let safe_cr = clamp(u.cache_read_tokens, 0, 100000000)
+                let safe_cw = clamp(u.cache_write_tokens, 0, 100000000)
+                let uncached_in = if use_openai { max(safe_in - safe_cr, 0) } else { safe_in }
+                let review_micro = estimate_cost_micro_usd(flash_tier, uncached_in, safe_out, safe_cr, safe_cw)
+                let _ = coord_settle_provider_turn_ex(coord, move lease, review_micro, false)
+                match watchdog_record_provider_ok(wd, r.provider_name, r.ttft_ms, r.decode_tps, safe_out, now_ms()) {
+                    Some(why) {
+                        trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "provider_circuit_breaker", f"excluded provider={r.provider_name}: {why}")
+                    }
+                    None {}
+                }
+                let t1 = now_ms()
+                let lat = max(t1 - t0, 1)
+                match parse_peer_review_verdict(r.assistant_text) {
+                    Ok(v) {
+                        trace_emit_peer_review(
+                            trace_handle,
+                            task_id,
+                            worker_id,
+                            cycle,
+                            v.verdict,
+                            v.reason,
+                            v.issues.len(),
+                            t0,
+                            t1,
+                            lat,
+                            review_micro,
+                            model,
+                            r.provider_name
+                        )
+                        return Ok((v, review_micro))
+                    }
+                    Err(perr) {
+                        trace_emit_peer_review(
+                            trace_handle,
+                            task_id,
+                            worker_id,
+                            cycle,
+                            "reject",
+                            perr,
+                            1,
+                            t0,
+                            t1,
+                            lat,
+                            review_micro,
+                            model,
+                            r.provider_name
+                        )
+                        return Ok((PeerReviewVerdict(verdict: "reject", approve: false, reason: perr, issues: [perr]), review_micro))
+                    }
+                }
+            }
+        }
+    }
+    return Err("peer_review: exhausted attempts")
+}
+
+fn run_agent_worker_wd(
+    task_id: str,
+    worker_id: str,
+    api_url: str,
+    api_key: str,
+    model: str,
+    workdir: str,
+    base_sha: str,
+    owned_files: [str],
+    allow_noop: bool,
+    is_team_mode: bool,
+    task: str,
+    max_turns: i64,
+    max_output_tokens: i64,
+    budget_wait_timeout_ms: i64,
+    use_micro_usd: bool,
+    coord: Mutex<Coordinator>,
+    wd: Mutex<WatchdogState>,
+    trace_handle: TraceHandle
+) -> Result<RunResult, str> needs { fs, net, exec, env, clock, async } {
+    let state_dir = f"{workdir}/.mage"
+    let spill_dir = f"{state_dir}/spill"
+    let wal_path = f"{state_dir}/trajectory.jsonl"
+    let checkpoint_path = f"{state_dir}/checkpoint.json"
+    fs_mkdir_all(spill_dir)?
+
+    let use_openai = is_openai_endpoint(api_url)
+    let flash_tier = is_flash_model_name(model)
+    let eff_max_tokens = clamp(if max_output_tokens <= 0 { 16384 } else { max_output_tokens }, 1, 1000000)
+    let max_retries: i64 = 4
+
+    let mut known_revs: Map<str, str> = {}
+    let mut initial_task = task
+    if is_team_mode and owned_files.len() > 0 {
+        let preloaded = preload_owned_files(workdir, owned_files, mut known_revs)
+        if preloaded != "" {
+            initial_task = task + preloaded
+        }
+    }
+
+    let mut messages: [str] = [make_user_text_message(initial_task)]
+    let mut failure_history: [str] = []
+    let mut completed_steps: [str] = []
+    let mut failed_attempts: [str] = []
+    let mut last_rev = ""
+    let mut accepted_mutations: i64 = 0
+    let mut first_mutation_turn: i64 = 0
+    let mut turns_since_mutation: i64 = 0
+    let mut total_input: i64 = 0
+    let mut total_output: i64 = 0
+    let mut total_cache_read: i64 = 0
+    let mut total_cache_write: i64 = 0
+    let mut total_cost_units: i64 = 0
+    let mut total_cost_micro: i64 = 0
+    let mut total_overrun_micro: i64 = 0
+    let mut total_forfeited_micro: i64 = 0
+    let mut sum_ttft_ms: i64 = 0
+    let mut sum_decode_tps: i64 = 0
+    let mut sum_hit_pct: i64 = 0
+    let mut last_provider = ""
+    let mut status = "max_turns"
+    let mut submission = ""
+    let mut last_artifact_preview = ""
+    let mut turns_done: i64 = 0
+    let mut ok_turns: i64 = 0
+    let mut consecutive_length_stops: i64 = 0
+    let mut wrap_up_nudged = false
+    let mut best_turn: i64 = 0
+    let mut best_mutations: i64 = 0
+    let mut best_test_pass_count: i64 = -1
+    let mut best_check_ok = false
+    let mut best_checkpoint_sha = ""
+    let eff_budget_wait = if budget_wait_timeout_ms <= 0 { 30000 } else { budget_wait_timeout_ms }
+
+    let worker_t0 = now_ms()
+    watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
+
+    while turns_done < max_turns {
+        turns_done += 1
+        watchdog_update_worker(wd, worker_id, task_id, "llm", turns_done, accepted_mutations, total_cost_micro, now_ms())
+        let ctx_chars = compute_context_chars(messages, use_openai)
+        let want_hold = if use_micro_usd {
+            estimate_worst_case_turn_cost_micro_usd(flash_tier, ctx_chars, eff_max_tokens)
+        } else {
+            estimate_worst_case_turn_cost_cents(ctx_chars, eff_max_tokens)
+        }
+
+        let mut got_resp: Option<ProviderResponse> = None
+        let mut fatal_turn_status = ""
+        let mut attempt: i64 = 1
+
+        while attempt <= max_retries + 1 {
+            let acq = coord_acquire_provider_turn_ex(coord, want_hold, eff_budget_wait)
+            let (lease, prov_wait_ms, hold_units) = match acq {
+                Ok(tup) => tup
+                Err(reason) {
+                    fatal_turn_status = reason
+                    break
+                }
+            }
+            let hold_micro = if use_micro_usd { hold_units } else { hold_units * 10000 }
+            let ignored_providers = watchdog_get_ignored_providers(wd, now_ms())
+            let call_res = call_provider_with_ignore(api_url, api_key, model, messages, eff_max_tokens, 90000, ignored_providers)
+
+            match call_res {
+                Ok(r) {
+                    let u = r.usage
+                    let safe_in = clamp(u.input_tokens, 0, 100000000)
+                    let safe_out = clamp(u.output_tokens, 0, 100000000)
+                    let safe_cr = clamp(u.cache_read_tokens, 0, 100000000)
+                    let safe_cw = clamp(u.cache_write_tokens, 0, 100000000)
+                    let uncached_in = if use_openai {
+                        max(safe_in - safe_cr, 0)
+                    } else {
+                        safe_in
+                    }
+                    let turn_micro = estimate_cost_micro_usd(flash_tier, uncached_in, safe_out, safe_cr, safe_cw)
+                    let turn_cents = estimate_cost_cents(uncached_in, safe_out, safe_cr, safe_cw)
+                    let settle_units = if use_micro_usd { turn_micro } else { turn_cents }
+                    let mut overrun_delta: i64 = 0
+                    match coord_settle_provider_turn_ex(coord, move lease, settle_units, false) {
+                        Ok(st) {
+                            let (_, ov, _) = st
+                            overrun_delta = ov
+                        }
+                        Err(_) {}
+                    }
+                    let overrun_micro = if use_micro_usd { overrun_delta } else { overrun_delta * 10000 }
+
+                    match watchdog_record_provider_ok(wd, r.provider_name, r.ttft_ms, r.decode_tps, safe_out, now_ms()) {
+                        Some(why) {
+                            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "provider_circuit_breaker", f"excluded provider={r.provider_name}: {why}")
+                        }
+                        None {}
+                    }
+
+                    total_input += safe_in
+                    total_output += safe_out
+                    total_cache_read += safe_cr
+                    total_cache_write += safe_cw
+                    total_cost_units += settle_units
+                    total_cost_micro += turn_micro
+                    total_overrun_micro += overrun_micro
+                    sum_ttft_ms += r.ttft_ms
+                    sum_decode_tps += r.decode_tps
+                    sum_hit_pct += r.cache_hit_pct
+                    ok_turns += 1
+                    if r.provider_name != "" {
+                        last_provider = r.provider_name
+                    }
+                    watchdog_update_worker(wd, worker_id, task_id, "tools", turns_done, accepted_mutations, total_cost_micro, now_ms())
+
+                    trace_emit_llm_turn_ex(
+                        trace_handle,
+                        task_id,
+                        worker_id,
+                        turns_done,
+                        attempt,
+                        model,
+                        r.provider_name,
+                        r.http_status,
+                        r.stop_reason,
+                        0,
+                        r.request_bytes,
+                        ctx_chars,
+                        safe_in,
+                        safe_cr,
+                        safe_out,
+                        r.cache_hit_pct,
+                        r.start_ms,
+                        r.end_ms,
+                        r.ttft_ms,
+                        r.decode_ms,
+                        r.total_ms,
+                        r.decode_tps,
+                        turn_micro,
+                        hold_micro,
+                        turn_micro,
+                        0,
+                        overrun_micro,
+                        prov_wait_ms,
+                        r.reasoning_chunks,
+                        r.reasoning_chars,
+                        r.was_streamed,
+                        "ok",
+                        ""
+                    )
+
+                    let mut ev = "turn_complete"
+                    if r.tool_calls.len() > 0 {
+                        ev = f"tool_call:{r.tool_calls[0].name}"
+                    }
+                    wal_append(wal_path, TrajectoryEntry(
+                        step: turns_done,
+                        event: ev,
+                        cache_read_tokens: safe_cr,
+                        cache_write_tokens: safe_cw,
+                        input_tokens: safe_in,
+                        output_tokens: safe_out,
+                        cost_cents: turn_cents,
+                        latency_ms: r.total_ms
+                    ))?
+                    got_resp = Some(r)
+                    break
+                }
+                Err(pe) {
+                    match watchdog_record_provider_err(wd, pe.provider_name, pe.message, now_ms()) {
+                        Some(why) {
+                            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "provider_circuit_breaker", f"excluded provider={pe.provider_name}: {why}")
+                        }
+                        None {}
+                    }
+                    let retryable = pe.kind == "retryable_rate_limit" or pe.kind == "retryable_server" or pe.kind == "ambiguous_transport"
+                    let can_retry = retryable and attempt <= max_retries
+                    let backoff = if can_retry {
+                        deterministic_backoff_ms(worker_id, turns_done, attempt, pe.retry_after_ms)
+                    } else {
+                        0
+                    }
+                    let err_summary = f"{pe.kind}: {pe.message}"
+                    let dur_ms = max(pe.end_ms - pe.start_ms, 1)
+
+                    if pe.confirmed_pre_gen {
+                        let _ = coord_refund_provider_turn(coord, move lease)
+                        trace_emit_llm_turn(
+                            trace_handle,
+                            task_id,
+                            worker_id,
+                            turns_done,
+                            attempt,
+                            model,
+                            pe.provider_name,
+                            pe.http_status,
+                            "",
+                            backoff,
+                            pe.request_bytes,
+                            ctx_chars,
+                            0,
+                            0,
+                            0,
+                            0,
+                            pe.start_ms,
+                            pe.end_ms,
+                            dur_ms,
+                            0,
+                            dur_ms,
+                            0,
+                            0,
+                            hold_micro,
+                            0,
+                            0,
+                            0,
+                            prov_wait_ms,
+                            false,
+                            if can_retry { "retry_refunded" } else { "error_refunded" },
+                            err_summary
+                        )
+                    } else {
+                        let mut forfeited_units: i64 = hold_units
+                        if can_retry {
+                            match coord_forfeit_provider_retry_ex(coord, move lease) {
+                                Ok(st) {
+                                    let (_, _, f_u) = st
+                                    forfeited_units = f_u
+                                }
+                                Err(_) {}
+                            }
+                        } else {
+                            match coord_settle_provider_turn_ex(coord, move lease, 0, true) {
+                                Ok(st) {
+                                    let (_, _, f_u) = st
+                                    forfeited_units = f_u
+                                }
+                                Err(_) {}
+                            }
+                        }
+                        let forfeited_micro = if use_micro_usd { forfeited_units } else { forfeited_units * 10000 }
+                        total_forfeited_micro += forfeited_micro
+                        trace_emit_llm_turn(
+                            trace_handle,
+                            task_id,
+                            worker_id,
+                            turns_done,
+                            attempt,
+                            model,
+                            pe.provider_name,
+                            pe.http_status,
+                            "",
+                            backoff,
+                            pe.request_bytes,
+                            ctx_chars,
+                            0,
+                            0,
+                            0,
+                            0,
+                            pe.start_ms,
+                            pe.end_ms,
+                            dur_ms,
+                            0,
+                            dur_ms,
+                            0,
+                            0,
+                            hold_micro,
+                            0,
+                            forfeited_micro,
+                            0,
+                            prov_wait_ms,
+                            false,
+                            if can_retry { "retry_forfeited" } else { "error_forfeited" },
+                            err_summary
+                        )
+                    }
+
+                    failed_attempts.push(f"turn_{turns_done}_attempt_{attempt}: {err_summary}")
+                    let _ = wal_append(wal_path, TrajectoryEntry(
+                        step: turns_done,
+                        event: f"provider_error:{pe.kind}:attempt_{attempt}",
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cost_cents: 0,
+                        latency_ms: dur_ms
+                    ))
+
+                    if can_retry {
+                        sleep_ms(backoff)
+                        attempt += 1
+                        continue
+                    }
+                    fatal_turn_status = f"provider_error: {err_summary}"
+                    break
+                }
+            }
+        }
+
+        if fatal_turn_status != "" {
+            status = fatal_turn_status
+            break
+        }
+        let resp = match got_resp {
+            Some(r) => r
+            None {
+                status = "provider_error: no_response"
+                break
+            }
+        }
+
+        if resp.stop_reason == "length" or resp.stop_reason == "max_tokens" {
+            consecutive_length_stops += 1
+            failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
+            if consecutive_length_stops >= 3 or turns_done >= max_turns {
+                status = f"incomplete_turn: {resp.stop_reason}"
+                break
+            }
+            let partial_txt = if resp.assistant_text.trim() != "" { resp.assistant_text } else { "(truncated)" }
+            if use_openai {
+                messages.push(f"{{\"role\":\"assistant\",\"content\":{json_escape(partial_txt)}}}")
+            } else {
+                messages.push(make_assistant_message_raw(f"[{{\"type\":\"text\",\"text\":{json_escape(partial_txt)}}}]"))
+            }
+            messages.push(make_user_text_message("Your previous response hit max_tokens and was truncated before completing the tool call. Keep your reasoning brief and emit a concise write/edit call (or split into 2 smaller edits)."))
+            turns_since_mutation += 1
+            continue
+        }
+        consecutive_length_stops = 0
+
+        if use_openai {
+            messages.push(resp.raw_content_json)
+        } else {
+            messages.push(make_assistant_message_raw(resp.raw_content_json))
+        }
+
+        if resp.tool_calls.len() == 0 {
+            let clean_stop = resp.stop_reason == "stop" or resp.stop_reason == "end_turn"
+            let clean_text = resp.assistant_text.trim()
+            if not clean_stop {
+                failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
+                if turns_done >= max_turns {
+                    status = f"incomplete_turn: {resp.stop_reason}"
+                    break
+                }
+                messages.push(make_user_text_message(f"Your response terminated with finish_reason=`{resp.stop_reason}` rather than a clean stop. Finish the task and call `submit` with a concise summary."))
+                turns_since_mutation += 1
+                continue
+            }
+            if clean_text == "" {
+                failed_attempts.push(f"turn_{turns_done}_empty_response")
+                if turns_done >= max_turns {
+                    status = "empty_response"
+                    break
+                }
+                messages.push(make_user_text_message("Your response was empty. Complete the task and call `submit` with a concise summary."))
+                turns_since_mutation += 1
+                continue
+            }
+            if is_team_mode {
+                match verify_worktree_changes(workdir, base_sha, owned_files, allow_noop) {
+                    Ok(pair) {
+                        let (_, changed_count) = pair
+                        if changed_count > 0 or allow_noop {
+                            submission = clean_text
+                            status = "completed"
+                            break
+                        }
+                        if turns_done >= max_turns {
+                            status = "empty_changes"
+                            break
+                        }
+                        messages.push(make_user_text_message("No files were modified yet. Make the required edits to your owned files and call `submit`."))
+                        turns_since_mutation += 1
+                        continue
+                    }
+                    Err(verr) {
+                        failed_attempts.push(f"turn_{turns_done}_completion_rejected:{verr}")
+                        if turns_done >= max_turns {
+                            status = f"completion_rejected: {verr}"
+                            break
+                        }
+                        messages.push(make_user_text_message(f"Task completion rejected: {verr}. Fix the issue and call `submit`."))
+                        turns_since_mutation += 1
+                        continue
+                    }
+                }
+            }
+            submission = clean_text
+            status = "completed"
+            break
+        }
+
+        let outcomes = execute_tool_batch_with_state(
+            workdir,
+            spill_dir,
+            turns_done,
+            resp.tool_calls,
+            owned_files,
+            coord,
+            mut known_revs,
+            is_team_mode,
+            allow_noop,
+            accepted_mutations,
+            turns_since_mutation
+        )
+        let mut tool_result_blocks: [str] = []
+        let mut openai_tool_msgs: [str] = []
+        let mut did_submit = false
+        let mut doom_escalated = false
+        let mut turn_mutated = false
+        let mut turn_check_ok = false
+        let mut turn_test_passes: i64 = best_test_pass_count
+
+        let mut ti: i64 = 0
+        while ti < resp.tool_calls.len() {
+            let tc = resp.tool_calls[ti]
+            let mut oc = outcomes[ti]
+
+            if oc.ok and oc.is_submit and is_team_mode {
+                match verify_worktree_changes(workdir, base_sha, owned_files, allow_noop) {
+                    Ok(_) {}
+                    Err(verr) {
+                        oc.ok = false
+                        oc.is_submit = false
+                        oc.exit_code = 1
+                        oc.output = f"submit_rejected: {verr}"
+                    }
+                }
+            }
+
+            let rej_reason = classify_tool_rejection_reason(tc.name, oc.ok, oc.output)
+            trace_emit_tool_call_ex(
+                trace_handle,
+                task_id,
+                worker_id,
+                turns_done,
+                tc.name,
+                oc.category,
+                oc.start_ms,
+                oc.end_ms,
+                oc.duration_ms,
+                oc.queue_wait_ms,
+                oc.exit_code,
+                oc.files_scanned,
+                oc.bytes_scanned,
+                oc.matches,
+                oc.ok,
+                rej_reason
+            )
+            if oc.ran_check {
+                trace_emit_tool_call(
+                    trace_handle,
+                    task_id,
+                    worker_id,
+                    turns_done,
+                    "magic_check",
+                    "check",
+                    oc.check_start_ms,
+                    oc.check_end_ms,
+                    oc.check_ms,
+                    oc.check_queue_wait_ms,
+                    oc.check_exit_code,
+                    0,
+                    0,
+                    0,
+                    oc.check_ok
+                )
+            }
+
+            if oc.ok {
+                let rev_seen = extract_rev_token(oc.output)
+                if rev_seen != "" {
+                    last_rev = rev_seen
+                }
+                if tc.name == "edit" or tc.name == "edit_file" or tc.name == "write" or tc.name == "write_file" {
+                    accepted_mutations += 1
+                    if first_mutation_turn == 0 {
+                        first_mutation_turn = turns_done
+                    }
+                    turn_mutated = true
+                    if oc.ran_check and oc.check_ok {
+                        turn_check_ok = true
+                    }
+                }
+                if tc.name == "run" {
+                    let parsed_tp = parse_test_pass_count(oc.output)
+                    if parsed_tp > turn_test_passes {
+                        turn_test_passes = parsed_tp
+                    }
+                }
+                watchdog_clear_worker_error(wd, worker_id, now_ms())
+                if tc.name == "artifact" {
+                    last_artifact_preview = oc.output
+                }
+                completed_steps.push(f"step_{turns_done}:{tc.name}")
+                let mut ok_out = oc.output
+                if oc.is_submit {
+                    did_submit = true
+                    submission = oc.submission
+                }
+                if not did_submit and ti == resp.tool_calls.len() - 1 {
+                    let rem_nudge = wrap_up_nudge_remaining(turns_done, max(max_turns, 1), accepted_mutations, wrap_up_nudged)
+                    if rem_nudge > 0 {
+                        wrap_up_nudged = true
+                        ok_out = ok_out + "\n\n" + format_wrap_up_nudge(rem_nudge)
+                    }
+                }
+                if use_openai {
+                    openai_tool_msgs.push(make_openai_tool_result_message(tc.id, ok_out))
+                } else {
+                    tool_result_blocks.push(make_tool_result_block(tc.id, ok_out, false))
+                }
+            } else {
+                if tc.name == "run" {
+                    let parsed_tp = parse_test_pass_count(oc.output)
+                    if parsed_tp > turn_test_passes {
+                        turn_test_passes = parsed_tp
+                    }
+                }
+                let key = make_attempt_key(tc.name, tc.input_json, last_rev, oc.output)
+                let verdict = record_failure(mut failure_history, key)
+                watchdog_record_worker_error(wd, worker_id, key, now_ms())
+                failed_attempts.push(f"step_{turns_done}:{tc.name}:{oc.output}")
+                let mut err_out = oc.output
+                if verdict == 1 {
+                    let hint = corrective_hint(tc.name, oc.output)
+                    err_out = f"{oc.output}\n{hint}"
+                } else if verdict >= 2 {
+                    err_out = f"{oc.output}\n[loop_guard_escalate] 3rd identical failure; stopping."
+                    doom_escalated = true
+                }
+                if not doom_escalated and ti == resp.tool_calls.len() - 1 {
+                    let rem_nudge = wrap_up_nudge_remaining(turns_done, max(max_turns, 1), accepted_mutations, wrap_up_nudged)
+                    if rem_nudge > 0 {
+                        wrap_up_nudged = true
+                        err_out = err_out + "\n\n" + format_wrap_up_nudge(rem_nudge)
+                    }
+                }
+                if use_openai {
+                    openai_tool_msgs.push(make_openai_tool_result_message(tc.id, err_out))
+                } else {
+                    tool_result_blocks.push(make_tool_result_block(tc.id, err_out, true))
+                }
+                if doom_escalated {
+                    break
+                }
+            }
+            ti += 1
+        }
+
+        if turn_mutated {
+            turns_since_mutation = 0
+        } else {
+            turns_since_mutation += 1
+        }
+
+        if accepted_mutations > 0 or turn_test_passes > best_test_pass_count {
+            let safe_prev_t = max(best_test_pass_count, -1)
+            let safe_new_t = max(turn_test_passes, -1)
+            let safe_prev_m = max(best_mutations, 0)
+            let safe_new_m = max(accepted_mutations, 0)
+            if is_better_checkpoint(safe_prev_t, best_check_ok, safe_prev_m, safe_new_t, turn_check_ok or best_check_ok, safe_new_m) {
+                best_turn = turns_done
+                best_mutations = safe_new_m
+                best_test_pass_count = safe_new_t
+                if turn_check_ok {
+                    best_check_ok = true
+                }
+                best_checkpoint_sha = create_best_checkpoint_snapshot(
+                    workdir,
+                    task_id,
+                    best_turn,
+                    best_mutations,
+                    best_test_pass_count,
+                    best_check_ok,
+                    base_sha != ""
+                )
+            }
+        }
+        watchdog_update_worker(wd, worker_id, task_id, "tools", turns_done, accepted_mutations, total_cost_micro, now_ms())
+
+        if use_openai {
+            for om in openai_tool_msgs {
+                messages.push(om)
+            }
+        } else if tool_result_blocks.len() > 0 {
+            messages.push(make_user_tool_results_message(tool_result_blocks))
+        }
+
+        if doom_escalated {
+            status = "doom_loop_escalated"
+            break
+        }
+        if did_submit {
+            status = "submitted"
+            break
+        }
+    }
+
+    let worker_wall = max(now_ms() - worker_t0, 1)
+    trace_record_worker_wall(trace_handle, worker_wall)
+
+    let snap = coord_snapshot(coord)
+    let spent_cents_report = if use_micro_usd { (total_cost_micro + 9999) / 10000 } else { total_cost_units }
+    let remaining_cents_report = if use_micro_usd { snap.remaining_units / 10000 } else { snap.remaining_units }
+    let reserved_cents_report = if use_micro_usd { snap.reserved_units / 10000 } else { snap.reserved_units }
+
+    let next_action = if status == "submitted" or status == "completed" { "done" } else { "inspect_checkpoint_and_resume" }
+    save_checkpoint(checkpoint_path, HandoffCheckpoint(
+        task: task,
+        workdir: workdir,
+        turns_used: turns_done,
+        spent_cents: spent_cents_report,
+        completed: completed_steps,
+        failed_attempts: failed_attempts,
+        next_action: next_action
+    ))?
+
+    let hit_pct = if use_openai {
+        compute_openai_cache_hit_pct(clamp(total_input, 0, 100000000), clamp(total_cache_read, 0, 100000000))
+    } else {
+        compute_anthropic_cache_hit_pct(clamp(total_input, 0, 100000000), clamp(total_cache_read, 0, 100000000), clamp(total_cache_write, 0, 100000000))
+    }
+    let avg_ttft = if ok_turns > 0 { sum_ttft_ms / ok_turns } else { 0 }
+    let avg_tps = if ok_turns > 0 { sum_decode_tps / ok_turns } else { 0 }
+
+    return Ok(RunResult(
+        status: status,
+        turns: turns_done,
+        cost_cents: spent_cents_report,
+        cost_micro_usd: total_cost_micro,
+        overrun_micro_usd: total_overrun_micro,
+        forfeited_micro_usd: total_forfeited_micro,
+        remaining_cents: remaining_cents_report,
+        reserved_cents: reserved_cents_report,
+        input_tokens: total_input,
+        output_tokens: total_output,
+        cache_read_tokens: total_cache_read,
+        cache_write_tokens: total_cache_write,
+        cache_hit_pct: hit_pct,
+        avg_ttft_ms: avg_ttft,
+        avg_decode_tps: avg_tps,
+        provider_name: last_provider,
+        wal_path: wal_path,
+        checkpoint_path: checkpoint_path,
+        submission: submission,
+        last_artifact_preview: last_artifact_preview,
+        first_mutation_turn: first_mutation_turn,
+        accepted_mutations: accepted_mutations,
+        best_turn: best_turn,
+        best_test_pass_count: best_test_pass_count,
+        best_checkpoint_sha: best_checkpoint_sha
+    ))
+}
+
+fn run_agent_worker_ex(
+    task_id: str,
+    worker_id: str,
+    api_url: str,
+    api_key: str,
+    model: str,
+    workdir: str,
+    base_sha: str,
+    owned_files: [str],
+    allow_noop: bool,
+    is_team_mode: bool,
+    task: str,
+    max_turns: i64,
+    max_output_tokens: i64,
+    use_micro_usd: bool,
+    coord: Mutex<Coordinator>,
+    trace_handle: TraceHandle
+) -> Result<RunResult, str> needs { fs, net, exec, env, clock, async } {
+    let empty_ign: [str] = []
+    let wd = watchdog_new(now_ms(), 1, empty_ign, 90000, 180000)
+    return run_agent_worker_wd(
+        task_id,
+        worker_id,
+        api_url,
+        api_key,
+        model,
+        workdir,
+        base_sha,
+        owned_files,
+        allow_noop,
+        is_team_mode,
+        task,
+        max_turns,
+        max_output_tokens,
+        30000,
+        use_micro_usd,
+        coord,
+        wd,
+        trace_handle
+    )
+}
+
+fn run_agent_worker(
+    worker_id: str,
+    api_url: str,
+    api_key: str,
+    model: str,
+    workdir: str,
+    task: str,
+    max_turns: i64,
+    use_micro_usd: bool,
+    coord: Mutex<Coordinator>,
+    trace_handle: TraceHandle
+) -> Result<RunResult, str> needs { fs, net, exec, env, clock, async } {
+    let no_owned: [str] = []
+    return run_agent_worker_ex(
+        "single",
+        worker_id,
+        api_url,
+        api_key,
+        model,
+        workdir,
+        "",
+        no_owned,
+        true,
+        false,
+        task,
+        max_turns,
+        16384,
+        use_micro_usd,
+        coord,
+        trace_handle
+    )
+}
+
+fn run_agent_loop_with_trace(
+    api_url: str,
+    api_key: str,
+    model: str,
+    workdir: str,
+    task: str,
+    budget_cents: i64,
+    max_turns: i64,
+    trace_path: str
+) -> Result<RunResult, str> needs { fs, net, exec, env, clock, async } {
+    let t0 = now_ms()
+    let coord = coordinator_new(budget_cents, max(max_turns * 2, 1), 1, 1, 1)?
+    let trace_handle = trace_new(trace_path, t0)?
+    let r = run_agent_worker("worker-1", api_url, api_key, model, workdir, task, max_turns, false, coord, trace_handle)?
+    let _ = trace_emit_summary(trace_handle, 1)
+    return Ok(r)
+}
+
+fn run_agent_loop(
+    api_url: str,
+    api_key: str,
+    model: str,
+    workdir: str,
+    task: str,
+    budget_cents: i64,
+    max_turns: i64
+) -> Result<RunResult, str> needs { fs, net, exec, env, clock, async } {
+    return run_agent_loop_with_trace(api_url, api_key, model, workdir, task, budget_cents, max_turns, "")
+}
+
+priv fn sanitize_id(raw: str) -> str {
+    let sb = StrBuf.new(raw.len() + 8)
+    let mut i: i64 = 0
+    while i < raw.len() {
+        let b = raw.byte_at(i)
+        let ok_char = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
+        if ok_char {
+            sb.push(raw[i..i + 1])
+        } else {
+            sb.push("_")
+        }
+        i += 1
+    }
+    let out = sb.to_str()
+    if out == "" {
+        return "task"
+    }
+    return out
+}
+
+priv fn configure_repo_magic_merge(repo_dir: str) -> Result<(str, str), str> needs { fs, exec, env } {
+    let (rc1, br_out, br_err) = git_exec(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], 10000)?
+    if rc1 != 0 {
+        return Err(f"git rev-parse branch failed: {br_err}")
+    }
+    let base_branch = br_out.trim()
+    let (rc2, sha_out, sha_err) = git_exec(repo_dir, ["rev-parse", "HEAD"], 10000)?
+    if rc2 != 0 {
+        return Err(f"git rev-parse HEAD failed: {sha_err}")
+    }
+    let base_sha = sha_out.trim()
+
+    let magic_bin = resolve_magic_bin()
+    let (rc_n, _, err_n) = git_exec(repo_dir, ["config", "merge.magic.name", "Magic AST-aware 3-way merge driver"], 10000)?
+    if rc_n != 0 {
+        return Err(f"git config merge.magic.name failed: {err_n}")
+    }
+    let (rc_d, _, err_d) = git_exec(repo_dir, ["config", "merge.magic.driver", f"{magic_bin} merge-driver %O %A %B"], 10000)?
+    if rc_d != 0 {
+        return Err(f"git config merge.magic.driver failed: {err_d}")
+    }
+
+    let (rc_u, u_out, _) = git_exec(repo_dir, ["config", "user.name"], 5000)?
+    if rc_u != 0 or u_out.trim() == "" {
+        let _ = git_exec(repo_dir, ["config", "user.name", "mage-worker"], 5000)
+    }
+    let (rc_e, e_out, _) = git_exec(repo_dir, ["config", "user.email"], 5000)?
+    if rc_e != 0 or e_out.trim() == "" {
+        let _ = git_exec(repo_dir, ["config", "user.email", "mage@local"], 5000)
+    }
+
+    let (rc_gd, gd_out, _) = git_exec(repo_dir, ["rev-parse", "--git-common-dir"], 5000)?
+    if rc_gd == 0 {
+        let gd_raw = gd_out.trim()
+        let git_dir = if gd_raw.starts_with("/") { gd_raw } else { f"{repo_dir}/{gd_raw}" }
+        let info_dir = f"{git_dir}/info"
+        fs_mkdir_all(info_dir)?
+        let attrs_path = f"{info_dir}/attributes"
+        let existing = match fs_read_text(attrs_path) {
+            Ok(s) => s
+            Err(_) => ""
+        }
+        if not existing.contains("*.mg merge=magic") {
+            let prefix = if existing != "" and not existing.ends_with("\n") { "\n" } else { "" }
+            let _ = fs_append_text(attrs_path, f"{prefix}*.mg merge=magic\n")?
+        }
+    }
+
+    return Ok((base_branch, base_sha))
+}
+
+priv fn remove_dir_recursive(path: str) needs { exec } {
+    let env_map: Map<str, str> = {}
+    let _ = exec_run_ex("rm", ["-rf", path], "/tmp", env_map, "", 15000)
+}
+
+priv fn checked_refinery_rollback(repo_dir: str, pre_merge_sha: str) -> Result<void, str> needs { exec } {
+    match git_exec(repo_dir, ["rev-parse", "-q", "--verify", "MERGE_HEAD"], 5000) {
+        Ok(mh_tup) {
+            let (mh_rc, _, _) = mh_tup
+            if mh_rc == 0 {
+                let _ = git_exec(repo_dir, ["merge", "--abort"], 15000)
+            }
+        }
+        Err(_) {}
+    }
+
+    let (rst_rc, _, rst_err) = git_exec(repo_dir, ["reset", "--hard", pre_merge_sha], 15000)?
+    if rst_rc != 0 {
+        return Err(f"rollback git reset --hard {pre_merge_sha} failed (rc={rst_rc}): {rst_err.trim()}")
+    }
+    let (cln_rc, _, cln_err) = git_exec(repo_dir, ["clean", "-fd"], 15000)?
+    if cln_rc != 0 {
+        return Err(f"rollback git clean -fd failed (rc={cln_rc}): {cln_err.trim()}")
+    }
+
+    let (hd_rc, hd_out, hd_err) = git_exec(repo_dir, ["rev-parse", "HEAD"], 10000)?
+    if hd_rc != 0 {
+        return Err(f"rollback verify rev-parse HEAD failed: {hd_err.trim()}")
+    }
+    let actual_sha = hd_out.trim()
+    if actual_sha != pre_merge_sha {
+        return Err(f"rollback verify HEAD mismatch: expected={pre_merge_sha} actual={actual_sha}")
+    }
+    let (st_rc, st_out, st_err) = git_exec(repo_dir, ["status", "--porcelain"], 10000)?
+    if st_rc != 0 {
+        return Err(f"rollback verify git status failed: {st_err.trim()}")
+    }
+    if st_out.trim() != "" {
+        return Err(f"rollback verify checkout still dirty: {st_out.trim()}")
+    }
+    return Ok()
+}
+
+priv fn write_preserved_error_summary(
+    wt_path: str,
+    task_id: str,
+    worker_id: str,
+    branch: str,
+    status: str,
+    failure_phase: str,
+    error_msg: str
+) needs { fs } {
+    let meta_dir = f"{wt_path}/.mage"
+    let _ = fs_mkdir_all(meta_dir)
+    let summary = PreservedErrorSummary(
+        task_id: task_id,
+        worker_id: worker_id,
+        branch: branch,
+        worktree_path: wt_path,
+        status: status,
+        failure_phase: failure_phase,
+        error_msg: error_msg,
+        wal_path: f"{meta_dir}/trajectory.jsonl"
+    )
+    let _ = fs_write_text(f"{meta_dir}/error_summary.json", json_encode(summary) + "\n")
+}
+
+struct QueuedTeamTask {
+    id: str
+    role: str
+    model: str
+    prompt: str
+    owned_files: [str]
+    allow_noop: bool
+}
+
+struct WorkerJob {
+    task: QueuedTeamTask
+    resume_worktree: str
+    extra_turns: i64
+    contract_summary: str
+    allow_contract_edit: bool
+}
+
+fn build_worker_task_prompt(task: QueuedTeamTask, verify_cmd: str) -> str {
+    let sb = StrBuf.new(task.prompt.len() + 384)
+    sb.push(task.prompt)
+    if task.owned_files.len() > 0 {
+        sb.push("\n\nOwned files for this task: ")
+        sb.push(str_join(task.owned_files, ", "))
+    }
+    if verify_cmd.trim() != "" {
+        sb.push("\nVerification command that will gate integration: ")
+        sb.push(verify_cmd.trim())
+    }
+    sb.push("\nStart implementing your owned files by turn 3-4 instead of writing scratch probes in /tmp. Every edit/write on a .mg file automatically runs magic check --json in ~10ms and returns exact compiler errors inline.")
+    sb.push("\nWhen finished and verified, call `submit` with a concise summary.")
+    return sb.to_str()
+}
+
+fn build_repair_cluster_prompt(cluster: OracleCluster, wave: i64, verify_cmd: str) -> str {
+    let sb = StrBuf.new(cluster.summary.len() + cluster.diff_excerpt.len() + 512)
+    sb.push(f"Wave {wave} oracle repair task for failure cluster `{cluster.id}`.\n\n")
+    sb.push("Visible failure summary:\n")
+    sb.push(cluster.summary)
+    if cluster.diff_excerpt.trim() != "" {
+        sb.push("\n\nVisible failure diff excerpt:\n")
+        sb.push(cluster.diff_excerpt)
+    }
+    if cluster.files.len() > 0 {
+        sb.push("\n\nImplicated owned files: ")
+        sb.push(str_join(cluster.files, ", "))
+    }
+    if not cluster.allow_contract_edit {
+        sb.push("\nDo NOT modify shared contract files (such as src/types.mg, contract.mg, or magic.toml). Fix only the implementation within your owned files.")
+    } else {
+        sb.push("\nYou are the sole wave integration owner permitted to adjust shared contract files if strictly necessary.")
+    }
+    if verify_cmd.trim() != "" {
+        sb.push("\nVerification command: ")
+        sb.push(verify_cmd.trim())
+    }
+    sb.push("\nFix the root cause cleanly without weakening tests or swallowing errors. Verify with inline magic check / tests and call `submit` with a concise summary.")
+    return sb.to_str()
+}
+
+priv fn parse_csv_list(raw: str) -> [str] {
+    let mut out: [str] = []
+    if raw.trim() == "" {
+        return out
+    }
+    for part in raw.split(",") {
+        let tr = part.trim()
+        if tr != "" and not str_list_contains(out, tr) {
+            out.push(tr)
+        }
+    }
+    return out
+}
+
+priv fn merge_str_lists(a: [str], b: [str]) -> [str] {
+    let mut out: [str] = []
+    for x in a {
+        let tr = x.trim()
+        if tr != "" and not str_list_contains(out, tr) {
+            out.push(tr)
+        }
+    }
+    for x in b {
+        let tr = x.trim()
+        if tr != "" and not str_list_contains(out, tr) {
+            out.push(tr)
+        }
+    }
+    return out
+}
+
+priv fn path_basename(p: str) -> str {
+    let clean = p.trim()
+    let mut end = clean.len()
+    while end > 1 and clean.byte_at(end - 1) == 47 {
+        end -= 1
+    }
+    let trimmed = clean[..end]
+    let mut last_slash: i64 = -1
+    let mut i: i64 = 0
+    while i < trimmed.len() {
+        if trimmed.byte_at(i) == 47 {
+            last_slash = i
+        }
+        i += 1
+    }
+    if last_slash < 0 {
+        return trimmed
+    }
+    return trimmed[last_slash + 1..]
+}
+
+priv fn commit_worker_changes(
+    wt_path: str,
+    base_sha: str,
+    task_id: str,
+    worker_id: str,
+    owned_files: [str],
+    allow_noop: bool,
+    commit_msg: str,
+    trace_handle: TraceHandle
+) -> (bool, str, str) needs { fs, exec, clock } {
+    let cm_t0 = now_ms()
+    let mut ready = false
+    let mut fail_phase = ""
+    let mut err_msg = ""
+    let mut cm_detail = ""
+    match verify_worktree_changes(wt_path, base_sha, owned_files, allow_noop) {
+        Err(verr) {
+            err_msg = verr
+            fail_phase = "commit_validation"
+            cm_detail = verr
+        }
+        Ok(pair) {
+            let (dirty_paths, total_changed) = pair
+            let mut stage_ok = true
+            if dirty_paths.len() > 0 {
+                let mut add_args: [str] = ["add", "--"]
+                for dp in dirty_paths {
+                    add_args.push(dp)
+                }
+                match git_exec(wt_path, add_args, 15000) {
+                    Err(e) {
+                        stage_ok = false
+                        err_msg = f"git add error: {e}"
+                        fail_phase = "git_add"
+                        cm_detail = err_msg
+                    }
+                    Ok(add_tup) {
+                        let (add_rc, _, add_err) = add_tup
+                        if add_rc != 0 {
+                            stage_ok = false
+                            err_msg = f"git add failed (rc={add_rc}): {add_err.trim()}"
+                            fail_phase = "git_add"
+                            cm_detail = err_msg
+                        }
+                    }
+                }
+                if stage_ok {
+                    match git_exec(wt_path, ["diff", "--cached", "--name-only"], 10000) {
+                        Err(e) {
+                            stage_ok = false
+                            err_msg = f"git diff --cached error: {e}"
+                            fail_phase = "git_commit"
+                            cm_detail = err_msg
+                        }
+                        Ok(dc_tup) {
+                            let (dc_rc, dc_out, dc_err) = dc_tup
+                            if dc_rc != 0 {
+                                stage_ok = false
+                                err_msg = f"git diff --cached failed: {dc_err.trim()}"
+                                fail_phase = "git_commit"
+                                cm_detail = err_msg
+                            } else if dc_out.trim() != "" {
+                                match git_exec(wt_path, ["commit", "-m", commit_msg], 15000) {
+                                    Err(e) {
+                                        stage_ok = false
+                                        err_msg = f"git commit error: {e}"
+                                        fail_phase = "git_commit"
+                                        cm_detail = err_msg
+                                    }
+                                    Ok(c_tup) {
+                                        let (c_rc, _, c_err) = c_tup
+                                        if c_rc != 0 {
+                                            stage_ok = false
+                                            err_msg = f"git commit failed (rc={c_rc}): {c_err.trim()}"
+                                            fail_phase = "git_commit"
+                                            cm_detail = err_msg
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if stage_ok {
+                if total_changed == 0 and allow_noop {
+                    ready = true
+                    cm_detail = "noop_allowed"
+                } else {
+                    match git_exec(wt_path, ["rev-list", "--count", f"{base_sha}..HEAD"], 10000) {
+                        Err(e) {
+                            err_msg = f"git rev-list error: {e}"
+                            fail_phase = "git_commit"
+                            cm_detail = err_msg
+                        }
+                        Ok(rl_tup) {
+                            let (rl_rc, rl_out, rl_err) = rl_tup
+                            let ahead = match rl_out.trim().parse_i64() {
+                                Some(n) => n
+                                None => 0
+                            }
+                            if rl_rc != 0 {
+                                err_msg = f"git rev-list failed: {rl_err.trim()}"
+                                fail_phase = "git_commit"
+                                cm_detail = err_msg
+                            } else if ahead <= 0 {
+                                err_msg = "empty_commit: branch has no commits ahead of base"
+                                fail_phase = "commit_validation"
+                                cm_detail = err_msg
+                            } else {
+                                ready = true
+                                cm_detail = f"commits_ahead={ahead}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cm_t1 = now_ms()
+    trace_emit_worktree_op(
+        trace_handle,
+        task_id,
+        worker_id,
+        "commit",
+        cm_t0,
+        cm_t1,
+        max(cm_t1 - cm_t0, 0),
+        ready,
+        cm_detail
+    )
+    return (ready, fail_phase, err_msg)
+}
+
+fn salvage_best_checkpoint_in_worktree(
+    wt_path: str,
+    base_sha: str,
+    best_checkpoint_sha: str,
+    task_id: str,
+    worker_id: str,
+    owned_files: [str],
+    allow_noop: bool,
+    trace_handle: TraceHandle
+) -> (bool, str, str) needs { fs, exec, clock } {
+    let sv_t0 = now_ms()
+    let clean_sha = best_checkpoint_sha.trim()
+    if clean_sha == "" {
+        let sv_t1 = now_ms()
+        trace_emit_worktree_op(trace_handle, task_id, worker_id, "salvage_checkpoint", sv_t0, sv_t1, max(sv_t1 - sv_t0, 0), false, "empty_checkpoint_sha")
+        return (false, "salvage_checkpoint", "empty best_checkpoint_sha")
+    }
+    match git_exec(wt_path, ["reset", "--hard", clean_sha], 15000) {
+        Err(e) {
+            let sv_t1 = now_ms()
+            let msg = f"git reset --hard {clean_sha} error: {e}"
+            trace_emit_worktree_op(trace_handle, task_id, worker_id, "salvage_checkpoint", sv_t0, sv_t1, max(sv_t1 - sv_t0, 0), false, msg)
+            return (false, "salvage_checkpoint", msg)
+        }
+        Ok(rt) {
+            let (rc, _, rerr) = rt
+            if rc != 0 {
+                let sv_t1 = now_ms()
+                let msg = f"git reset --hard {clean_sha} failed (rc={rc}): {rerr.trim()}"
+                trace_emit_worktree_op(trace_handle, task_id, worker_id, "salvage_checkpoint", sv_t0, sv_t1, max(sv_t1 - sv_t0, 0), false, msg)
+                return (false, "salvage_checkpoint", msg)
+            }
+        }
+    }
+    match git_exec(wt_path, ["clean", "-fd", "-e", ".mage"], 15000) {
+        Err(e) {
+            let sv_t1 = now_ms()
+            let msg = f"git clean error: {e}"
+            trace_emit_worktree_op(trace_handle, task_id, worker_id, "salvage_checkpoint", sv_t0, sv_t1, max(sv_t1 - sv_t0, 0), false, msg)
+            return (false, "salvage_checkpoint", msg)
+        }
+        Ok(ct) {
+            let (crc, _, cerr) = ct
+            if crc != 0 {
+                let sv_t1 = now_ms()
+                let msg = f"git clean failed (rc={crc}): {cerr.trim()}"
+                trace_emit_worktree_op(trace_handle, task_id, worker_id, "salvage_checkpoint", sv_t0, sv_t1, max(sv_t1 - sv_t0, 0), false, msg)
+                return (false, "salvage_checkpoint", msg)
+            }
+        }
+    }
+    let sv_t1 = now_ms()
+    trace_emit_worktree_op(trace_handle, task_id, worker_id, "salvage_checkpoint", sv_t0, sv_t1, max(sv_t1 - sv_t0, 0), true, clean_sha)
+    return commit_worker_changes(
+        wt_path,
+        base_sha,
+        task_id,
+        worker_id,
+        owned_files,
+        allow_noop,
+        f"mage: {task_id} (salvaged)",
+        trace_handle
+    )
+}
+
+priv fn run_oracle_cmd(repo_dir: str, oracle_cmd: str, coord: Mutex<Coordinator>) -> Result<(OracleReport, i64), str> needs { exec, clock } {
+    let _ = coord_acquire_build(coord)
+    let t0 = now_ms()
+    let env_map: Map<str, str> = {}
+    let res = exec_run_ex("/bin/sh", ["-c", oracle_cmd], repo_dir, env_map, "", 120000)
+    let dur = max(now_ms() - t0, 1)
+    coord_release_build(coord)
+    match res {
+        Err(e) => return Err(f"oracle_exec_error: {e}")
+        Ok(tup) {
+            let (rc, stdout, stderr) = tup
+            match parse_oracle_report(stdout) {
+                Ok(rep) => return Ok((rep, dur))
+                Err(pe) {
+                    let err_preview = if stderr.trim() != "" { stderr.trim() } else { stdout.trim() }
+                    let clip = if err_preview.len() > 240 { err_preview[..240] } else { err_preview }
+                    return Err(f"{pe} (rc={rc}): {clip}")
+                }
+            }
+        }
+    }
+}
+
+priv fn auto_detect_verify_cmd(repo_dir: str) -> str needs { fs, env } {
+    let magic_toml = f"{repo_dir}/magic.toml"
+    let has_toml = match fs_exists(magic_toml) {
+        Ok(b) => b
+        Err(_) => false
+    }
+    if not has_toml {
+        return ""
+    }
+    let magic_bin = resolve_magic_bin()
+    let tests_dir = f"{repo_dir}/tests"
+    if fs_is_dir(tests_dir) {
+        return f"timeout 30 {magic_bin} check && timeout 30 {magic_bin} test"
+    }
+    return f"timeout 30 {magic_bin} check"
+}
+
+priv fn empty_oracle_report() -> OracleReport {
+    return OracleReport(
+        score: 0,
+        total: 0,
+        holdout_score: 0,
+        holdout_total: 0,
+        zero_loss: 0,
+        passing_fixtures: [],
+        regressed_count: 0,
+        clusters: []
+    )
+}
+
+priv fn team_worker_loop(
+    worker_num: i64,
+    stamp: i64,
+    repo_dir: str,
+    wt_root: str,
+    base_sha: str,
+    api_url: str,
+    api_key: str,
+    max_turns: i64,
+    max_output_tokens: i64,
+    budget_wait_ms: i64,
+    verify_cmd: str,
+    peer_review_enabled: bool,
+    oracle_cmd: str,
+    wave: i64,
+    coord: Mutex<Coordinator>,
+    wd: Mutex<WatchdogState>,
+    oracle_mu: Mutex<OracleReport>,
+    wt_setup_mu: Mutex<i64>,
+    rem_workers_mu: Mutex<i64>,
+    trace_handle: TraceHandle,
+    task_ch: Channel<Option<WorkerJob>>,
+    report_ch: Channel<WorkerTaskReport>
+) needs { fs, net, exec, env, clock, async } {
+    let worker_id = f"worker-{worker_num}"
+    while true {
+        let maybe_job = recv(task_ch)
+        let job = match maybe_job {
+            None => break
+            Some(j) => j
+        }
+        let task = job.task
+
+        let _ = coord_acquire_worker(coord)
+        watchdog_update_worker(wd, worker_id, task.id, "setup", 0, 0, 0, now_ms())
+        let safe_tid = sanitize_id(task.id)
+        let mut branch = f"mage/{stamp}/{safe_tid}"
+        let mut wt_path = f"{wt_root}/{safe_tid}"
+        let mut eff_base_sha = base_sha
+        let mut resumed_from = ""
+        let model = task.model
+
+        let mut wt_ok = false
+        let mut wt_err = ""
+        if job.resume_worktree.trim() != "" and fs_is_dir(job.resume_worktree.trim()) {
+            let res_t0 = now_ms()
+            wt_path = job.resume_worktree.trim()
+            resumed_from = wt_path
+            match git_exec(wt_path, ["rev-parse", "--abbrev-ref", "HEAD"], 10000) {
+                Ok(bt) {
+                    let (brc, bout, berr) = bt
+                    if brc == 0 and bout.trim() != "" and bout.trim() != "HEAD" {
+                        branch = bout.trim()
+                        wt_ok = true
+                    } else {
+                        wt_err = f"resume worktree branch check failed: {berr.trim()}"
+                    }
+                }
+                Err(e) {
+                    wt_err = f"resume worktree git error: {e}"
+                }
+            }
+            if wt_ok {
+                match git_exec(wt_path, ["merge-base", base_sha, "HEAD"], 10000) {
+                    Ok(mb) {
+                        let (mb_rc, mb_out, _) = mb
+                        if mb_rc == 0 and mb_out.trim() != "" {
+                            eff_base_sha = mb_out.trim()
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+            let res_t1 = now_ms()
+            trace_emit_worktree_op(
+                trace_handle,
+                task.id,
+                worker_id,
+                "resume_worktree",
+                res_t0,
+                res_t1,
+                max(res_t1 - res_t0, 0),
+                wt_ok,
+                if wt_ok { f"{branch} @ {wt_path}" } else { wt_err }
+            )
+        } else {
+            let lock_t0 = now_ms()
+            let mut got_setup = false
+            while not got_setup {
+                lock wt_setup_mu as mut busy {
+                    if busy == 0 {
+                        busy = 1
+                        got_setup = true
+                    }
+                }
+                if not got_setup {
+                    sleep_ms(5)
+                }
+            }
+            let add_t0 = now_ms()
+            match git_exec(repo_dir, ["worktree", "add", "-b", branch, wt_path, base_sha], 30000) {
+                Ok(tup) {
+                    let (rc, _, stderr) = tup
+                    if rc == 0 {
+                        wt_ok = true
+                    } else {
+                        wt_err = f"git worktree add failed: {stderr.trim()}"
+                    }
+                }
+                Err(e) {
+                    wt_err = f"git worktree add error: {e}"
+                }
+            }
+            let add_t1 = now_ms()
+            lock wt_setup_mu as mut busy {
+                busy = 0
+            }
+            trace_emit_worktree_op(
+                trace_handle,
+                task.id,
+                worker_id,
+                "setup_lock_wait",
+                lock_t0,
+                add_t0,
+                max(add_t0 - lock_t0, 0),
+                true,
+                ""
+            )
+            trace_emit_worktree_op(
+                trace_handle,
+                task.id,
+                worker_id,
+                "worktree_add",
+                add_t0,
+                add_t1,
+                max(add_t1 - add_t0, 0),
+                wt_ok,
+                if wt_ok { branch } else { wt_err }
+            )
+        }
+
+        if not wt_ok {
+            watchdog_record_task_finish(wd, worker_id, false, now_ms())
+            coord_release_worker(coord)
+            send(report_ch, WorkerTaskReport(
+                task_id: task.id,
+                worker_id: worker_id,
+                model: model,
+                status: "worktree_error",
+                turns: 0,
+                cost_micro_usd: 0,
+                overrun_micro_usd: 0,
+                forfeited_micro_usd: 0,
+                cache_hit_pct: 0,
+                avg_ttft_ms: 0,
+                avg_decode_tps: 0,
+                provider_name: "",
+                merge_ok: false,
+                conflicts: 0,
+                failure_phase: "worktree_add",
+                preserved_branch: "",
+                preserved_worktree: "",
+                error_msg: wt_err,
+                submission: "",
+                first_mutation_turn: 0,
+                accepted_mutations: 0,
+                best_turn: 0,
+                best_test_pass_count: -1,
+                best_checkpoint_sha: "",
+                peer_review_verdict: "",
+                peer_review_cycles: 0,
+                resumed_from: resumed_from
+            ))
+            continue
+        }
+
+        let mut full_prompt = build_worker_task_prompt(task, verify_cmd)
+        if resumed_from != "" {
+            full_prompt = full_prompt + build_resume_context(wt_path)
+        }
+        let eff_turns = if resumed_from != "" and job.extra_turns > 0 { job.extra_turns } else { max_turns }
+
+        let run_res = run_agent_worker_wd(
+            task.id,
+            worker_id,
+            api_url,
+            api_key,
+            model,
+            wt_path,
+            eff_base_sha,
+            task.owned_files,
+            task.allow_noop,
+            true,
+            full_prompt,
+            eff_turns,
+            max_output_tokens,
+            budget_wait_ms,
+            true,
+            coord,
+            wd,
+            trace_handle
+        )
+
+        let mut rep = WorkerTaskReport(
+            task_id: task.id,
+            worker_id: worker_id,
+            model: model,
+            status: "failed",
+            turns: 0,
+            cost_micro_usd: 0,
+            overrun_micro_usd: 0,
+            forfeited_micro_usd: 0,
+            cache_hit_pct: 0,
+            avg_ttft_ms: 0,
+            avg_decode_tps: 0,
+            provider_name: "",
+            merge_ok: false,
+            conflicts: 0,
+            failure_phase: "",
+            preserved_branch: "",
+            preserved_worktree: "",
+            error_msg: "",
+            submission: "",
+            first_mutation_turn: 0,
+            accepted_mutations: 0,
+            best_turn: 0,
+            best_test_pass_count: -1,
+            best_checkpoint_sha: "",
+            peer_review_verdict: "",
+            peer_review_cycles: 0,
+            resumed_from: resumed_from
+        )
+
+        let mut ready_to_merge = false
+        let mut commit_failure_phase = ""
+        match run_res {
+            Err(e) {
+                rep.error_msg = e
+                commit_failure_phase = "worker_error"
+            }
+            Ok(rr) {
+                rep.status = rr.status
+                rep.turns = rr.turns
+                rep.cost_micro_usd = rr.cost_micro_usd
+                rep.overrun_micro_usd = rr.overrun_micro_usd
+                rep.forfeited_micro_usd = rr.forfeited_micro_usd
+                rep.cache_hit_pct = rr.cache_hit_pct
+                rep.avg_ttft_ms = rr.avg_ttft_ms
+                rep.avg_decode_tps = rr.avg_decode_tps
+                rep.provider_name = rr.provider_name
+                rep.submission = rr.submission
+                rep.first_mutation_turn = rr.first_mutation_turn
+                rep.accepted_mutations = rr.accepted_mutations
+                rep.best_turn = rr.best_turn
+                rep.best_test_pass_count = rr.best_test_pass_count
+                rep.best_checkpoint_sha = rr.best_checkpoint_sha
+                if rr.status == "submitted" or rr.status == "completed" {
+                    let (cm_ready, cm_phase, cm_err) = commit_worker_changes(
+                        wt_path,
+                        eff_base_sha,
+                        task.id,
+                        worker_id,
+                        task.owned_files,
+                        task.allow_noop,
+                        f"mage: {task.id}",
+                        trace_handle
+                    )
+                    ready_to_merge = cm_ready
+                    commit_failure_phase = cm_phase
+                    rep.error_msg = cm_err
+                } else if should_salvage_max_turns_checkpoint(
+                    rr.status,
+                    max(rr.accepted_mutations, 0),
+                    rr.best_checkpoint_sha,
+                    max(rr.best_test_pass_count, -1),
+                    oracle_cmd.trim() != ""
+                ) {
+                    let (sv_ready, sv_phase, sv_err) = salvage_best_checkpoint_in_worktree(
+                        wt_path,
+                        eff_base_sha,
+                        rr.best_checkpoint_sha,
+                        task.id,
+                        worker_id,
+                        task.owned_files,
+                        task.allow_noop,
+                        trace_handle
+                    )
+                    if sv_ready {
+                        ready_to_merge = true
+                        rep.submission = "auto-salvaged green best_checkpoint on max_turns"
+                    } else {
+                        ready_to_merge = false
+                        commit_failure_phase = sv_phase
+                        rep.error_msg = f"salvage failed ({sv_err}); worker finished with status={rr.status}"
+                    }
+                } else {
+                    rep.error_msg = f"worker finished with status={rr.status}"
+                    commit_failure_phase = rr.status
+                }
+            }
+        }
+
+        if ready_to_merge and peer_review_enabled {
+            let max_review_cycles: i64 = 2
+            let mut cycle: i64 = 1
+            let contract_text = if job.contract_summary != "" { job.contract_summary } else { task.prompt }
+            while cycle <= max_review_cycles {
+                watchdog_update_worker(wd, worker_id, task.id, "peer_review", rep.turns, rep.accepted_mutations, rep.cost_micro_usd, now_ms())
+                rep.peer_review_cycles = cycle
+                match run_peer_review_check(
+                    task.id,
+                    worker_id,
+                    cycle,
+                    api_url,
+                    api_key,
+                    model,
+                    wt_path,
+                    eff_base_sha,
+                    contract_text,
+                    task.owned_files,
+                    budget_wait_ms,
+                    coord,
+                    wd,
+                    trace_handle
+                ) {
+                    Err(rerr) {
+                        rep.peer_review_verdict = "error"
+                        ready_to_merge = false
+                        commit_failure_phase = "peer_review_error"
+                        rep.error_msg = rerr
+                        break
+                    }
+                    Ok(rv_tup) {
+                        let (verdict, rev_cost) = rv_tup
+                        rep.cost_micro_usd = rep.cost_micro_usd + rev_cost
+                        rep.peer_review_verdict = verdict.verdict
+                        if verdict.approve {
+                            break
+                        }
+                        if cycle >= max_review_cycles {
+                            ready_to_merge = false
+                            commit_failure_phase = "peer_review_rejected"
+                            rep.error_msg = f"peer_review_rejected: {verdict.reason}"
+                            break
+                        }
+                        let rem_turns = clamp(max(eff_turns - rep.turns, 4), 2, 6)
+                        let fix_prompt = build_worker_task_prompt(task, verify_cmd) + "\n\n" + format_review_feedback_prompt(cycle, verdict)
+                        match run_agent_worker_wd(
+                            task.id,
+                            worker_id,
+                            api_url,
+                            api_key,
+                            model,
+                            wt_path,
+                            eff_base_sha,
+                            task.owned_files,
+                            task.allow_noop,
+                            true,
+                            fix_prompt,
+                            rem_turns,
+                            max_output_tokens,
+                            budget_wait_ms,
+                            true,
+                            coord,
+                            wd,
+                            trace_handle
+                        ) {
+                            Err(fe) {
+                                ready_to_merge = false
+                                commit_failure_phase = "peer_review_fix_error"
+                                rep.error_msg = f"peer_review_fix_error: {fe}"
+                                break
+                            }
+                            Ok(frr) {
+                                rep.turns = rep.turns + frr.turns
+                                rep.cost_micro_usd = rep.cost_micro_usd + frr.cost_micro_usd
+                                rep.overrun_micro_usd = rep.overrun_micro_usd + frr.overrun_micro_usd
+                                rep.forfeited_micro_usd = rep.forfeited_micro_usd + frr.forfeited_micro_usd
+                                rep.accepted_mutations = rep.accepted_mutations + frr.accepted_mutations
+                                if frr.best_test_pass_count > rep.best_test_pass_count {
+                                    rep.best_test_pass_count = frr.best_test_pass_count
+                                    rep.best_turn = rep.turns
+                                    rep.best_checkpoint_sha = frr.best_checkpoint_sha
+                                }
+                                if frr.status != "submitted" and frr.status != "completed" {
+                                    ready_to_merge = false
+                                    commit_failure_phase = "peer_review_rejected"
+                                    rep.error_msg = f"peer_review fix did not complete (status={frr.status}): {verdict.reason}"
+                                    break
+                                }
+                                let (cm_ok2, cm_p2, cm_e2) = commit_worker_changes(
+                                    wt_path,
+                                    eff_base_sha,
+                                    task.id,
+                                    worker_id,
+                                    task.owned_files,
+                                    task.allow_noop,
+                                    f"mage: {task.id} (review cycle {cycle})",
+                                    trace_handle
+                                )
+                                if not cm_ok2 {
+                                    ready_to_merge = false
+                                    commit_failure_phase = cm_p2
+                                    rep.error_msg = cm_e2
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                cycle += 1
+            }
+        }
+
+        watchdog_update_worker(wd, worker_id, task.id, "refinery", rep.turns, rep.accepted_mutations, rep.cost_micro_usd, now_ms())
+        let ref_wait_ms = coord_acquire_refinery(coord)
+        let ref_t0 = now_ms()
+        let mut merge_ok = false
+        let mut conflicts: i64 = 0
+        let mut merge_ms: i64 = 0
+        let mut verify_wait_ms: i64 = 0
+        let mut verify_ms: i64 = 0
+        let mut rollback_ms: i64 = 0
+        let mut failure_phase = commit_failure_phase
+
+        let (already_poisoned, poison_why) = coord_is_refinery_poisoned(coord)
+        if already_poisoned {
+            failure_phase = "refinery_poisoned"
+            if rep.error_msg == "" {
+                rep.error_msg = f"refinery_poisoned: {poison_why}"
+            }
+        } else if ready_to_merge {
+            let mut pre_merge_sha = ""
+            let mut pre_clean = true
+            match git_exec(repo_dir, ["status", "--porcelain"], 10000) {
+                Err(e) {
+                    pre_clean = false
+                    failure_phase = "refinery_poisoned"
+                    rep.error_msg = f"pre_merge git status error: {e}"
+                    coord_mark_refinery_poisoned(coord, rep.error_msg)
+                    trace_mark_refinery_poisoned(trace_handle)
+                }
+                Ok(st_tup) {
+                    let (st_rc, st_out, st_err) = st_tup
+                    if st_rc != 0 or st_out.trim() != "" {
+                        pre_clean = false
+                        failure_phase = "refinery_poisoned"
+                        rep.error_msg = f"pre_merge dirty integration checkout (rc={st_rc}): {st_out.trim()} {st_err.trim()}"
+                        coord_mark_refinery_poisoned(coord, rep.error_msg)
+                        trace_mark_refinery_poisoned(trace_handle)
+                    }
+                }
+            }
+            if pre_clean {
+                match git_exec(repo_dir, ["rev-parse", "HEAD"], 10000) {
+                    Err(e) {
+                        pre_clean = false
+                        failure_phase = "refinery_poisoned"
+                        rep.error_msg = f"pre_merge rev-parse HEAD error: {e}"
+                        coord_mark_refinery_poisoned(coord, rep.error_msg)
+                        trace_mark_refinery_poisoned(trace_handle)
+                    }
+                    Ok(hd_tup) {
+                        let (hd_rc, hd_out, hd_err) = hd_tup
+                        if hd_rc != 0 or hd_out.trim() == "" {
+                            pre_clean = false
+                            failure_phase = "refinery_poisoned"
+                            rep.error_msg = f"pre_merge rev-parse HEAD failed: {hd_err.trim()}"
+                            coord_mark_refinery_poisoned(coord, rep.error_msg)
+                            trace_mark_refinery_poisoned(trace_handle)
+                        } else {
+                            pre_merge_sha = hd_out.trim()
+                        }
+                    }
+                }
+            }
+
+            if pre_clean {
+                let tm0 = now_ms()
+                match git_exec(repo_dir, ["merge", "--no-ff", "--no-edit", branch], 30000) {
+                    Err(e) {
+                        merge_ms = max(now_ms() - tm0, 0)
+                        failure_phase = "merge_exec_error"
+                        rep.error_msg = f"git merge error: {e}"
+                        let rb0 = now_ms()
+                        match checked_refinery_rollback(repo_dir, pre_merge_sha) {
+                            Ok(_) {}
+                            Err(rb_err) {
+                                failure_phase = "rollback_failed"
+                                rep.error_msg = f"{rep.error_msg}; {rb_err}"
+                                coord_mark_refinery_poisoned(coord, rb_err)
+                                trace_mark_refinery_poisoned(trace_handle)
+                            }
+                        }
+                        rollback_ms = max(now_ms() - rb0, 0)
+                    }
+                    Ok(m_tup) {
+                        merge_ms = max(now_ms() - tm0, 0)
+                        let (m_rc, m_out, m_err) = m_tup
+                        if m_rc != 0 {
+                            conflicts = 1
+                            failure_phase = "merge_conflict"
+                            rep.error_msg = f"merge_conflict: {m_out.trim()} {m_err.trim()}"
+                            let rb0 = now_ms()
+                            match checked_refinery_rollback(repo_dir, pre_merge_sha) {
+                                Ok(_) {}
+                                Err(rb_err) {
+                                    failure_phase = "rollback_failed"
+                                    rep.error_msg = f"{rep.error_msg}; {rb_err}"
+                                    coord_mark_refinery_poisoned(coord, rb_err)
+                                    trace_mark_refinery_poisoned(trace_handle)
+                                }
+                            }
+                            rollback_ms = max(now_ms() - rb0, 0)
+                        } else {
+                            let mut verify_passed = true
+                            if verify_cmd.trim() != "" {
+                                verify_wait_ms = coord_acquire_build(coord)
+                                let tv0 = now_ms()
+                                let env_map: Map<str, str> = {}
+                                let v_res = exec_run_ex("/bin/sh", ["-c", verify_cmd], repo_dir, env_map, "", 60000)
+                                verify_ms = max(now_ms() - tv0, 0)
+                                coord_release_build(coord)
+                                match v_res {
+                                    Ok(v_tup) {
+                                        let (v_rc, v_out, v_err) = v_tup
+                                        if v_rc != 0 {
+                                            verify_passed = false
+                                            failure_phase = "verify_failed"
+                                            let detail = if v_err.trim() != "" { v_err.trim() } else { v_out.trim() }
+                                            let clipped = if detail.len() > 300 { detail[..300] } else { detail }
+                                            rep.error_msg = f"verify_failed (rc={v_rc}): {clipped}"
+                                            let rb0 = now_ms()
+                                            match checked_refinery_rollback(repo_dir, pre_merge_sha) {
+                                                Ok(_) {}
+                                                Err(rb_err) {
+                                                    failure_phase = "rollback_failed"
+                                                    rep.error_msg = f"{rep.error_msg}; {rb_err}"
+                                                    coord_mark_refinery_poisoned(coord, rb_err)
+                                                    trace_mark_refinery_poisoned(trace_handle)
+                                                }
+                                            }
+                                            rollback_ms = max(now_ms() - rb0, 0)
+                                        }
+                                    }
+                                    Err(e) {
+                                        verify_passed = false
+                                        failure_phase = "verify_error"
+                                        rep.error_msg = f"verify_error: {e}"
+                                        let rb0 = now_ms()
+                                        match checked_refinery_rollback(repo_dir, pre_merge_sha) {
+                                            Ok(_) {}
+                                            Err(rb_err) {
+                                                failure_phase = "rollback_failed"
+                                                rep.error_msg = f"{rep.error_msg}; {rb_err}"
+                                                coord_mark_refinery_poisoned(coord, rb_err)
+                                                trace_mark_refinery_poisoned(trace_handle)
+                                            }
+                                        }
+                                        rollback_ms = max(now_ms() - rb0, 0)
+                                    }
+                                }
+                            }
+                            if verify_passed {
+                                if oracle_cmd.trim() != "" {
+                                    let mut prev_or = empty_oracle_report()
+                                    lock oracle_mu as cur_or {
+                                        prev_or = cur_or
+                                    }
+                                    match run_oracle_cmd(repo_dir, oracle_cmd, coord) {
+                                        Err(oerr) {
+                                            failure_phase = "oracle_error"
+                                            rep.error_msg = oerr
+                                            let rb0 = now_ms()
+                                            match checked_refinery_rollback(repo_dir, pre_merge_sha) {
+                                                Ok(_) {}
+                                                Err(rb_err) {
+                                                    failure_phase = "rollback_failed"
+                                                    rep.error_msg = f"{rep.error_msg}; {rb_err}"
+                                                    coord_mark_refinery_poisoned(coord, rb_err)
+                                                    trace_mark_refinery_poisoned(trace_handle)
+                                                }
+                                            }
+                                            rollback_ms = max(now_ms() - rb0, 0)
+                                        }
+                                        Ok(otup) {
+                                            let (new_or, o_dur) = otup
+                                            verify_ms = verify_ms + o_dur
+                                            let regressed = compute_effective_regressions(prev_or, new_or)
+                                            let accepted = oracle_accept_merge(
+                                                max(prev_or.score, 0),
+                                                max(new_or.score, 0),
+                                                max(prev_or.zero_loss, 0),
+                                                max(new_or.zero_loss, 0),
+                                                max(prev_or.holdout_score, 0),
+                                                max(new_or.holdout_score, 0),
+                                                max(regressed, 0)
+                                            )
+                                            trace_emit_oracle_eval(
+                                                trace_handle,
+                                                task.id,
+                                                wave,
+                                                new_or.score,
+                                                new_or.total,
+                                                new_or.holdout_score,
+                                                new_or.holdout_total,
+                                                new_or.zero_loss,
+                                                regressed,
+                                                accepted,
+                                                o_dur
+                                            )
+                                            if accepted {
+                                                lock oracle_mu as mut cur_or {
+                                                    cur_or = new_or
+                                                }
+                                                merge_ok = true
+                                            } else {
+                                                failure_phase = "oracle_rejected"
+                                                let why = if regressed > 0 {
+                                                    f"regression_detected: regressed={regressed} score={prev_or.score}->{new_or.score}"
+                                                } else if new_or.holdout_score < prev_or.holdout_score {
+                                                    f"holdout_regressed: {prev_or.holdout_score}->{new_or.holdout_score}"
+                                                } else {
+                                                    f"no_monotonic_improvement: score={prev_or.score}->{new_or.score} zero_loss={prev_or.zero_loss}->{new_or.zero_loss}"
+                                                }
+                                                rep.error_msg = f"oracle_rejected: {why}"
+                                                let rb0 = now_ms()
+                                                match checked_refinery_rollback(repo_dir, pre_merge_sha) {
+                                                    Ok(_) {}
+                                                    Err(rb_err) {
+                                                        failure_phase = "rollback_failed"
+                                                        rep.error_msg = f"{rep.error_msg}; {rb_err}"
+                                                        coord_mark_refinery_poisoned(coord, rb_err)
+                                                        trace_mark_refinery_poisoned(trace_handle)
+                                                    }
+                                                }
+                                                rollback_ms = max(now_ms() - rb0, 0)
+                                                trace_emit_oracle_rejected(
+                                                    trace_handle,
+                                                    task.id,
+                                                    worker_id,
+                                                    wave,
+                                                    prev_or.score,
+                                                    new_or.score,
+                                                    prev_or.holdout_score,
+                                                    new_or.holdout_score,
+                                                    regressed,
+                                                    why,
+                                                    branch,
+                                                    wt_path
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    merge_ok = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut preserved_branch = ""
+        let mut preserved_worktree = ""
+        if merge_ok {
+            let cl_t0 = now_ms()
+            let (wr_rc, _, wr_err) = match git_exec(repo_dir, ["worktree", "remove", "--force", wt_path], 15000) {
+                Ok(t) => t
+                Err(e) => (-1, "", e)
+            }
+            let (br_rc, _, br_err) = match git_exec(repo_dir, ["branch", "-D", branch], 10000) {
+                Ok(t) => t
+                Err(e) => (-1, "", e)
+            }
+            let cl_t1 = now_ms()
+            trace_emit_worktree_op(
+                trace_handle,
+                task.id,
+                worker_id,
+                "cleanup",
+                cl_t0,
+                cl_t1,
+                max(cl_t1 - cl_t0, 0),
+                wr_rc == 0 and br_rc == 0,
+                if wr_rc == 0 and br_rc == 0 { branch } else { f"{wr_err.trim()} {br_err.trim()}" }
+            )
+        } else {
+            preserved_branch = branch
+            preserved_worktree = wt_path
+            write_preserved_error_summary(
+                wt_path,
+                task.id,
+                worker_id,
+                branch,
+                rep.status,
+                failure_phase,
+                rep.error_msg
+            )
+            rep.error_msg = f"{rep.error_msg} [preserved branch={branch} worktree={wt_path}]"
+        }
+
+        let ref_t1 = now_ms()
+        coord_release_refinery(coord, merge_ok)
+        watchdog_record_task_finish(wd, worker_id, merge_ok, ref_t1)
+
+        trace_emit_refinery_merge(
+            trace_handle,
+            worker_id,
+            task.id,
+            ref_t0,
+            ref_t1,
+            ref_wait_ms,
+            verify_wait_ms,
+            merge_ms,
+            verify_ms,
+            rollback_ms,
+            conflicts,
+            failure_phase,
+            preserved_branch,
+            preserved_worktree,
+            merge_ok
+        )
+
+        rep.merge_ok = merge_ok
+        rep.conflicts = conflicts
+        rep.failure_phase = failure_phase
+        rep.preserved_branch = preserved_branch
+        rep.preserved_worktree = preserved_worktree
+        coord_release_worker(coord)
+        send(report_ch, rep)
+    }
+
+    let mut all_done = false
+    lock rem_workers_mu as mut rem {
+        rem = rem - 1
+        if rem <= 0 {
+            all_done = true
+        }
+    }
+    if all_done {
+        watchdog_mark_done(wd)
+    }
+}
+
+priv fn parse_usd_to_micro(raw: str) -> Result<i64, str> {
+    match raw.trim().parse_f64() {
+        Some(v) {
+            if v < 0.0 {
+                return Err("budget must be >= 0")
+            }
+            return Ok(i64(v * 1000000.0 + 0.5))
+        }
+        None => return Err("invalid --budget-usd value")
+    }
+}
+
+priv fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async } {
+    let mut recipe_path = ""
+    let mut api_url = "https://openrouter.ai/api/v1/chat/completions"
+    let mut api_key = ""
+    let mut cli_model = ""
+    let mut cli_workers: i64 = 0
+    let mut cli_max_provider: i64 = 0
+    let mut cli_max_builds: i64 = 0
+    let mut cli_budget_micro: i64 = -1
+    let mut cli_max_turns: i64 = 0
+    let mut cli_max_tokens: i64 = 0
+    let mut cli_verify_cmd = ""
+    let mut cli_peer_review = false
+    let mut cli_watchdog_ms: i64 = 0
+    let mut cli_budget_wait_ms: i64 = 0
+    let mut cli_provider_ignore: [str] = []
+    let mut cli_resume_worktree = ""
+    let mut cli_extra_turns: i64 = 0
+    let mut trace_path = ""
+
+    let mut i: i64 = 1
+    while i < argv.len() {
+        let flag = argv[i]
+        if flag == "--peer-review" {
+            cli_peer_review = true
+            i += 1
+            continue
+        }
+        if i + 1 >= argv.len() {
+            return Err(f"missing value for flag: {flag}")
+        }
+        let val = argv[i + 1]
+        if flag == "--recipe" or flag == "--tasks-file" {
+            recipe_path = val
+        } else if flag == "--api-url" {
+            api_url = val
+        } else if flag == "--api-key" {
+            api_key = val
+        } else if flag == "--api-key-file" {
+            api_key = fs_read_text(val)?.trim()
+        } else if flag == "--model" {
+            cli_model = val
+        } else if flag == "--workers" {
+            cli_workers = match val.parse_i64() { Some(n) => n, None => return Err("invalid --workers") }
+        } else if flag == "--max-provider" {
+            cli_max_provider = match val.parse_i64() { Some(n) => n, None => return Err("invalid --max-provider") }
+        } else if flag == "--max-builds" {
+            cli_max_builds = match val.parse_i64() { Some(n) => n, None => return Err("invalid --max-builds") }
+        } else if flag == "--budget-micro-usd" {
+            cli_budget_micro = match val.parse_i64() { Some(n) => n, None => return Err("invalid --budget-micro-usd") }
+        } else if flag == "--budget-usd" {
+            cli_budget_micro = parse_usd_to_micro(val)?
+        } else if flag == "--budget-wait-ms" {
+            cli_budget_wait_ms = match val.parse_i64() { Some(n) => n, None => return Err("invalid --budget-wait-ms") }
+        } else if flag == "--max-turns" {
+            cli_max_turns = match val.parse_i64() { Some(n) => n, None => return Err("invalid --max-turns") }
+        } else if flag == "--max-tokens" {
+            cli_max_tokens = match val.parse_i64() { Some(n) => n, None => return Err("invalid --max-tokens") }
+            if cli_max_tokens <= 0 {
+                return Err("invalid --max-tokens")
+            }
+        } else if flag == "--verify-cmd" {
+            cli_verify_cmd = val
+        } else if flag == "--watchdog-ms" {
+            cli_watchdog_ms = match val.parse_i64() { Some(n) => n, None => return Err("invalid --watchdog-ms") }
+        } else if flag == "--provider-ignore" {
+            cli_provider_ignore = merge_str_lists(cli_provider_ignore, parse_csv_list(val))
+        } else if flag == "--resume-worktree" {
+            cli_resume_worktree = val
+        } else if flag == "--extra-turns" {
+            cli_extra_turns = match val.parse_i64() { Some(n) => n, None => return Err("invalid --extra-turns") }
+        } else if flag == "--trace" {
+            trace_path = val
+        } else {
+            return Err(f"unknown flag for team: {flag}")
+        }
+        i += 2
+    }
+
+    if recipe_path == "" {
+        return Err("usage: mage team --recipe <path.json> [--api-url <url>] [--api-key-file <path>] [--model <m>] [--workers N] [--max-provider N] [--max-builds N] [--max-tokens N] [--budget-micro-usd N | --budget-usd 0.05] [--budget-wait-ms 30000] [--watchdog-ms 15000] [--provider-ignore A,B] [--peer-review] [--resume-worktree <path>] [--extra-turns N] [--trace <path.jsonl>]")
+    }
+
+    let raw_recipe = fs_read_text(recipe_path)?
+    let recipe = parse_team_recipe(raw_recipe)?
+
+    let max_workers = if cli_workers > 0 { cli_workers } else { recipe.max_workers }
+    let max_provider = if cli_max_provider > 0 {
+        cli_max_provider
+    } else if recipe.max_provider_inflight > 0 {
+        recipe.max_provider_inflight
+    } else {
+        max_workers
+    }
+    let max_builds = if cli_max_builds > 0 { cli_max_builds } else { recipe.max_build_permits }
+    let budget_micro = if cli_budget_micro >= 0 { cli_budget_micro } else { recipe.budget_micro_usd }
+    let max_turns_per_worker = if cli_max_turns > 0 { cli_max_turns } else { max(recipe.max_turns_per_worker, 1) }
+    let eff_max_tokens = if cli_max_tokens > 0 {
+        cli_max_tokens
+    } else if recipe.max_tokens > 0 {
+        recipe.max_tokens
+    } else {
+        16384
+    }
+    let verify_cmd = if cli_verify_cmd != "" { cli_verify_cmd } else { recipe.verify_cmd }
+    let peer_review_enabled = cli_peer_review or recipe.peer_review
+    let eff_watchdog_ms = if cli_watchdog_ms > 0 { cli_watchdog_ms } else if recipe.watchdog_ms > 0 { recipe.watchdog_ms } else { 15000 }
+    let eff_budget_wait_ms = if cli_budget_wait_ms > 0 { cli_budget_wait_ms } else if recipe.budget_wait_timeout_ms > 0 { recipe.budget_wait_timeout_ms } else { 30000 }
+    let eff_provider_ignore = merge_str_lists(recipe.provider_ignore, cli_provider_ignore)
+    let eff_resume_root = if cli_resume_worktree != "" { cli_resume_worktree } else { recipe.resume_worktree }
+    let eff_extra_turns = if cli_extra_turns > 0 { cli_extra_turns } else { recipe.extra_turns }
+
+    let (base_branch, base_sha) = configure_repo_magic_merge(recipe.repo_dir)?
+
+    let stamp = now_ms()
+    let run_id = f"team_{stamp}"
+    let wt_root = f"/tmp/mage_wt_{stamp}"
+    fs_mkdir_all(wt_root)?
+
+    let total_tasks = recipe.tasks.len()
+    let num_workers = min(max_workers, total_tasks)
+    let max_total_turns = max(max(total_tasks, max_workers) * (max_turns_per_worker + max(eff_extra_turns, 0) + 6) * 2, 1)
+
+    let coord = coordinator_new(budget_micro, max_total_turns, max_workers, max_provider, max_builds)?
+    let wd = watchdog_new(stamp, total_tasks, eff_provider_ignore, 90000, 180000)
+    let oracle_mu = Mutex.new(empty_oracle_report())
+    let wt_setup_mu = Mutex.new(0)
+    let rem_workers_mu = Mutex.new(num_workers)
+    let trace_handle = trace_new_with_run_id(trace_path, run_id, stamp)?
+
+    let task_ch: Channel<Option<WorkerJob>> = chan(total_tasks + num_workers + 1)
+    let report_ch: Channel<WorkerTaskReport> = chan(total_tasks + 1)
+
+    let res_base = if eff_resume_root != "" { path_basename(eff_resume_root) } else { "" }
+    for t in recipe.tasks {
+        let m = resolve_task_model(recipe.roles, t.role, cli_model)
+        let mut t_resume = t.resume_worktree
+        if t_resume == "" and eff_resume_root != "" {
+            if total_tasks == 1 or sanitize_id(t.id) == res_base or t.id == res_base {
+                t_resume = eff_resume_root
+            }
+        }
+        let t_extra = if t.extra_turns > 0 { t.extra_turns } else { eff_extra_turns }
+        send(task_ch, Some(WorkerJob(
+            task: QueuedTeamTask(
+                id: t.id,
+                role: t.role,
+                model: m,
+                prompt: t.prompt,
+                owned_files: t.owned_files,
+                allow_noop: t.allow_noop
+            ),
+            resume_worktree: t_resume,
+            extra_turns: t_extra,
+            contract_summary: t.prompt,
+            allow_contract_edit: true
+        )))
+    }
+    let mut s_i: i64 = 0
+    while s_i < num_workers {
+        send(task_ch, None)
+        s_i += 1
+    }
+
+    scope {
+        spawn watchdog_ticker_loop(wd, trace_handle, eff_watchdog_ms)
+        let mut w_i: i64 = 0
+        while w_i < num_workers {
+            spawn team_worker_loop(
+                w_i + 1,
+                stamp,
+                recipe.repo_dir,
+                wt_root,
+                base_sha,
+                api_url,
+                api_key,
+                max_turns_per_worker,
+                eff_max_tokens,
+                eff_budget_wait_ms,
+                verify_cmd,
+                peer_review_enabled,
+                "",
+                0,
+                coord,
+                wd,
+                oracle_mu,
+                wt_setup_mu,
+                rem_workers_mu,
+                trace_handle,
+                task_ch,
+                report_ch
+            )
+            w_i += 1
+        }
+    }
+    watchdog_mark_done(wd)
+
+    let mut reports: [WorkerTaskReport] = []
+    let mut merged: i64 = 0
+    let mut failed: i64 = 0
+    let mut preserved_count: i64 = 0
+    let mut r_i: i64 = 0
+    while r_i < total_tasks {
+        let rep = recv(report_ch)
+        if rep.merge_ok {
+            merged += 1
+        } else {
+            failed += 1
+            if rep.preserved_worktree != "" {
+                preserved_count += 1
+            }
+        }
+        reports.push(rep)
+        r_i += 1
+    }
+
+    let mut preserved_root = ""
+    if preserved_count == 0 {
+        remove_dir_recursive(wt_root)
+    } else {
+        preserved_root = wt_root
+    }
+
+    let run_sum = trace_emit_summary(trace_handle, num_workers)
+    let snap = coord_snapshot(coord)
+    let wd_snap = watchdog_tick_scan(wd, now_ms(), run_sum.total_cost_micro_usd)
+    let summary = TeamRunSummary(
+        ok: failed == 0 and merged == total_tasks and not snap.refinery_poisoned,
+        run_id: run_id,
+        repo_dir: recipe.repo_dir,
+        base_branch: base_branch,
+        workers: num_workers,
+        max_provider_inflight: max_provider,
+        max_build_permits: max_builds,
+        tasks_total: total_tasks,
+        tasks_merged: merged,
+        tasks_failed: failed,
+        trt_ms: run_sum.trt_ms,
+        sum_worker_llm_ms: run_sum.sum_worker_llm_ms,
+        sum_worker_wall_ms: run_sum.sum_worker_wall_ms,
+        concurrency_factor: run_sum.concurrency_factor,
+        avg_cache_hit_pct: run_sum.avg_cache_hit_pct,
+        avg_decode_tps: run_sum.avg_decode_tps,
+        total_cost_micro_usd: run_sum.total_cost_micro_usd,
+        overrun_micro_usd: snap.overrun_units,
+        forfeited_micro_usd: snap.total_forfeited_units,
+        remaining_budget_micro_usd: snap.remaining_units,
+        refinery_poisoned: snap.refinery_poisoned,
+        peer_review_enabled: peer_review_enabled,
+        excluded_providers: wd_snap.excluded_providers,
+        watchdog_alerts: wd_snap.total_alerts,
+        preserved_worktrees_root: preserved_root,
+        trace_path: trace_path,
+        reports: reports
+    )
+    print(json_encode(summary))
+    if not summary.ok {
+        return Err(f"team run finished with {failed} failed tasks")
+    }
+    return Ok(0)
+}
+
+priv fn cmd_repair(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async } {
+    let mut repo_dir = ""
+    let mut oracle_cmd = ""
+    let mut api_url = "https://openrouter.ai/api/v1/chat/completions"
+    let mut api_key = ""
+    let mut model = ""
+    let mut max_waves: i64 = 3
+    let mut max_workers: i64 = 4
+    let mut max_provider: i64 = 0
+    let mut max_builds: i64 = 2
+    let mut max_turns: i64 = 15
+    let mut max_tokens: i64 = 16384
+    let mut budget_micro: i64 = 500000
+    let mut budget_wait_ms: i64 = 30000
+    let mut peer_review_enabled = false
+    let mut watchdog_ms: i64 = 15000
+    let mut provider_ignore: [str] = []
+    let mut verify_cmd = ""
+    let mut trace_path = ""
+
+    let mut i: i64 = 1
+    while i < argv.len() {
+        let flag = argv[i]
+        if flag == "--peer-review" {
+            peer_review_enabled = true
+            i += 1
+            continue
+        }
+        if i + 1 >= argv.len() {
+            return Err(f"missing value for flag: {flag}")
+        }
+        let val = argv[i + 1]
+        if flag == "--repo" {
+            repo_dir = val
+        } else if flag == "--oracle-cmd" {
+            oracle_cmd = val
+        } else if flag == "--api-url" {
+            api_url = val
+        } else if flag == "--api-key" {
+            api_key = val
+        } else if flag == "--api-key-file" {
+            api_key = fs_read_text(val)?.trim()
+        } else if flag == "--model" {
+            model = val
+        } else if flag == "--max-waves" {
+            max_waves = match val.parse_i64() { Some(n) => n, None => return Err("invalid --max-waves") }
+        } else if flag == "--workers" {
+            max_workers = match val.parse_i64() { Some(n) => n, None => return Err("invalid --workers") }
+        } else if flag == "--max-provider" {
+            max_provider = match val.parse_i64() { Some(n) => n, None => return Err("invalid --max-provider") }
+        } else if flag == "--max-builds" {
+            max_builds = match val.parse_i64() { Some(n) => n, None => return Err("invalid --max-builds") }
+        } else if flag == "--max-turns" {
+            max_turns = match val.parse_i64() { Some(n) => n, None => return Err("invalid --max-turns") }
+        } else if flag == "--max-tokens" {
+            max_tokens = match val.parse_i64() { Some(n) => n, None => return Err("invalid --max-tokens") }
+        } else if flag == "--budget-micro-usd" {
+            budget_micro = match val.parse_i64() { Some(n) => n, None => return Err("invalid --budget-micro-usd") }
+        } else if flag == "--budget-usd" {
+            budget_micro = parse_usd_to_micro(val)?
+        } else if flag == "--budget-wait-ms" {
+            budget_wait_ms = match val.parse_i64() { Some(n) => n, None => return Err("invalid --budget-wait-ms") }
+        } else if flag == "--watchdog-ms" {
+            watchdog_ms = match val.parse_i64() { Some(n) => n, None => return Err("invalid --watchdog-ms") }
+        } else if flag == "--provider-ignore" {
+            provider_ignore = merge_str_lists(provider_ignore, parse_csv_list(val))
+        } else if flag == "--verify-cmd" {
+            verify_cmd = val
+        } else if flag == "--trace" {
+            trace_path = val
+        } else {
+            return Err(f"unknown flag for repair: {flag}")
+        }
+        i += 2
+    }
+
+    if repo_dir == "" or oracle_cmd == "" or model == "" {
+        return Err("usage: mage repair --repo <dir> --oracle-cmd \"<cmd>\" --api-url <url> --api-key-file <path> --model <m> [--max-waves 3] [--workers 4] [--max-turns 15] [--max-tokens 16384] [--budget-micro-usd N | --budget-usd 0.50] [--peer-review] [--watchdog-ms 15000] [--provider-ignore A,B] [--verify-cmd \"<cmd>\"] [--trace <path>]")
+    }
+    if max_waves <= 0 or max_workers <= 0 or max_turns <= 0 {
+        return Err("repair: --max-waves, --workers, and --max-turns must be > 0")
+    }
+
+    let eff_provider = if max_provider > 0 { max_provider } else { max_workers }
+    let eff_builds = if max_builds > 0 { max_builds } else { 2 }
+    let eff_verify = if verify_cmd.trim() != "" { verify_cmd.trim() } else { auto_detect_verify_cmd(repo_dir) }
+
+    let (base_branch, _) = configure_repo_magic_merge(repo_dir)?
+
+    let stamp = now_ms()
+    let run_id = f"repair_{stamp}"
+    let wt_root = f"/tmp/mage_repair_{stamp}"
+    fs_mkdir_all(wt_root)?
+
+    let max_total_turns = max(max_waves * max_workers * (max_turns + 6) * 2, 1)
+    let coord = coordinator_new(budget_micro, max_total_turns, max_workers, eff_provider, eff_builds)?
+    let wd = watchdog_new(stamp, 0, provider_ignore, 90000, 180000)
+    let trace_handle = trace_new_with_run_id(trace_path, run_id, stamp)?
+
+    let (init_oracle, init_dur) = run_oracle_cmd(repo_dir, oracle_cmd, coord)?
+    trace_emit_oracle_eval(
+        trace_handle,
+        "wave_0_baseline",
+        0,
+        init_oracle.score,
+        init_oracle.total,
+        init_oracle.holdout_score,
+        init_oracle.holdout_total,
+        init_oracle.zero_loss,
+        0,
+        true,
+        init_dur
+    )
+
+    let oracle_mu = Mutex.new(init_oracle)
+    let mut current_oracle = init_oracle
+    let mut waves_summaries: [RepairWaveSummary] = []
+    let mut waves_run: i64 = 0
+    let mut stop_reason = "max_waves_reached"
+    let mut total_preserved: i64 = 0
+
+    let mut wave: i64 = 1
+    while wave <= max_waves {
+        if oracle_is_complete(max(current_oracle.score, 0), max(current_oracle.total, 0), max(current_oracle.holdout_score, 0), max(current_oracle.holdout_total, 0)) {
+            stop_reason = "oracle_100_pct"
+            break
+        }
+        if current_oracle.total > 0 and current_oracle.score >= current_oracle.total and current_oracle.clusters.len() == 0 {
+            stop_reason = "visible_100_pct"
+            break
+        }
+        if current_oracle.clusters.len() == 0 {
+            stop_reason = "no_clusters_reported"
+            break
+        }
+        let snap_pre = coord_snapshot(coord)
+        if snap_pre.remaining_units <= 0 {
+            stop_reason = "budget_exhausted"
+            break
+        }
+        if snap_pre.refinery_poisoned {
+            stop_reason = "refinery_poisoned"
+            break
+        }
+
+        let (hd_rc, hd_out, hd_err) = git_exec(repo_dir, ["rev-parse", "HEAD"], 10000)?
+        if hd_rc != 0 {
+            return Err(f"repair: git rev-parse HEAD failed: {hd_err.trim()}")
+        }
+        let wave_base_sha = hd_out.trim()
+
+        let mut raw_selected: [OracleCluster] = []
+        let mut ci: i64 = 0
+        while ci < current_oracle.clusters.len() and ci < max_workers {
+            raw_selected.push(current_oracle.clusters[ci])
+            ci += 1
+        }
+        let selected = enforce_single_contract_owner(raw_selected)
+        let n_clusters = selected.len()
+        let num_workers = min(max_workers, n_clusters)
+
+        waves_run = wave
+        watchdog_reset_wave(wd, n_clusters)
+        let wt_setup_mu = Mutex.new(0)
+        let rem_workers_mu = Mutex.new(num_workers)
+        let wave_wt_root = f"{wt_root}/wave_{wave}"
+        fs_mkdir_all(wave_wt_root)?
+
+        let task_ch: Channel<Option<WorkerJob>> = chan(n_clusters + num_workers + 1)
+        let report_ch: Channel<WorkerTaskReport> = chan(n_clusters + 1)
+
+        for cl in selected {
+            let prompt = build_repair_cluster_prompt(cl, wave, eff_verify)
+            send(task_ch, Some(WorkerJob(
+                task: QueuedTeamTask(
+                    id: f"w{wave}_{cl.id}",
+                    role: "repair",
+                    model: model,
+                    prompt: prompt,
+                    owned_files: cl.files,
+                    allow_noop: false
+                ),
+                resume_worktree: "",
+                extra_turns: 0,
+                contract_summary: f"Repair cluster {cl.id}: {cl.summary}",
+                allow_contract_edit: cl.allow_contract_edit
+            )))
+        }
+        let mut si: i64 = 0
+        while si < num_workers {
+            send(task_ch, None)
+            si += 1
+        }
+
+        let start_score = current_oracle.score
+        let start_holdout = current_oracle.holdout_score
+
+        scope {
+            spawn watchdog_ticker_loop(wd, trace_handle, watchdog_ms)
+            let mut wi: i64 = 0
+            while wi < num_workers {
+                spawn team_worker_loop(
+                    wi + 1,
+                    stamp + wave,
+                    repo_dir,
+                    wave_wt_root,
+                    wave_base_sha,
+                    api_url,
+                    api_key,
+                    max_turns,
+                    max_tokens,
+                    budget_wait_ms,
+                    eff_verify,
+                    peer_review_enabled,
+                    oracle_cmd,
+                    wave,
+                    coord,
+                    wd,
+                    oracle_mu,
+                    wt_setup_mu,
+                    rem_workers_mu,
+                    trace_handle,
+                    task_ch,
+                    report_ch
+                )
+                wi += 1
+            }
+        }
+        watchdog_mark_done(wd)
+
+        let mut wave_reports: [WorkerTaskReport] = []
+        let mut wave_merged: i64 = 0
+        let mut wave_failed: i64 = 0
+        let mut ri: i64 = 0
+        while ri < n_clusters {
+            let rep = recv(report_ch)
+            if rep.merge_ok {
+                wave_merged += 1
+            } else {
+                wave_failed += 1
+                if rep.preserved_worktree != "" {
+                    total_preserved += 1
+                }
+            }
+            wave_reports.push(rep)
+            ri += 1
+        }
+
+        lock oracle_mu as cur_or {
+            current_oracle = cur_or
+        }
+
+        waves_summaries.push(RepairWaveSummary(
+            wave: wave,
+            start_score: start_score,
+            end_score: current_oracle.score,
+            total: current_oracle.total,
+            start_holdout_score: start_holdout,
+            end_holdout_score: current_oracle.holdout_score,
+            holdout_total: current_oracle.holdout_total,
+            clusters_attempted: n_clusters,
+            merges_ok: wave_merged,
+            merges_failed: wave_failed,
+            reports: wave_reports
+        ))
+
+        if oracle_is_complete(max(current_oracle.score, 0), max(current_oracle.total, 0), max(current_oracle.holdout_score, 0), max(current_oracle.holdout_total, 0)) {
+            stop_reason = "oracle_100_pct"
+            break
+        }
+        if current_oracle.total > 0 and current_oracle.score >= current_oracle.total and current_oracle.clusters.len() == 0 {
+            stop_reason = "visible_100_pct"
+            break
+        }
+        if wave_merged == 0 {
+            stop_reason = "zero_progress_wave"
+            break
+        }
+        wave += 1
+    }
+
+    let mut preserved_root = ""
+    if total_preserved == 0 {
+        remove_dir_recursive(wt_root)
+    } else {
+        preserved_root = wt_root
+    }
+
+    let run_sum = trace_emit_summary(trace_handle, max_workers)
+    let snap = coord_snapshot(coord)
+    let wd_snap = watchdog_tick_scan(wd, now_ms(), run_sum.total_cost_micro_usd)
+    let is_complete = oracle_is_complete(
+        max(current_oracle.score, 0),
+        max(current_oracle.total, 0),
+        max(current_oracle.holdout_score, 0),
+        max(current_oracle.holdout_total, 0)
+    ) or (current_oracle.total > 0 and current_oracle.score >= current_oracle.total and current_oracle.clusters.len() == 0)
+
+    let summary = RepairRunSummary(
+        ok: is_complete and not snap.refinery_poisoned,
+        run_id: run_id,
+        repo_dir: repo_dir,
+        base_branch: base_branch,
+        waves_run: waves_run,
+        max_waves: max_waves,
+        initial_score: init_oracle.score,
+        final_score: current_oracle.score,
+        total: current_oracle.total,
+        initial_holdout_score: init_oracle.holdout_score,
+        final_holdout_score: current_oracle.holdout_score,
+        holdout_total: current_oracle.holdout_total,
+        stop_reason: stop_reason,
+        total_cost_micro_usd: run_sum.total_cost_micro_usd,
+        overrun_micro_usd: snap.overrun_units,
+        forfeited_micro_usd: snap.total_forfeited_units,
+        remaining_budget_micro_usd: snap.remaining_units,
+        refinery_poisoned: snap.refinery_poisoned,
+        peer_review_enabled: peer_review_enabled,
+        excluded_providers: wd_snap.excluded_providers,
+        watchdog_alerts: wd_snap.total_alerts,
+        preserved_worktrees_root: preserved_root,
+        trace_path: trace_path,
+        waves: waves_summaries
+    )
+    print(json_encode(summary))
+    if not summary.ok {
+        return Err(f"repair finished with score={current_oracle.score}/{current_oracle.total} stop_reason={stop_reason}")
+    }
+    return Ok(0)
+}
+
+priv fn read_proc_rss_kb() -> (i64, str) needs { fs } {
+    let text = match fs_read_text("/proc/self/status") {
+        Ok(s) => s
+        Err(_) => return (-1, "unavailable")
+    }
+    for line in text.lines() {
+        if line.starts_with("VmRSS:") {
+            let trimmed = line[6..].trim()
+            let parts = trimmed.split(" ")
+            let kb = parts[0].trim().to_int()
+            return (kb, trimmed)
+        }
+    }
+    return (-1, "not_found")
+}
+
+fn cmd_bench_mem() -> Result<i64, str> needs { io, fs } {
+    let (rss_before_kb, rss_before_str) = read_proc_rss_kb()
+    let target_sessions: i64 = 1000
+    let t0 = clock_us()
+
+    let mut sessions: [AgentSession] = []
+    let mut i: i64 = 0
+    while i < target_sessions {
+        let b = match budget_new(500, 25) {
+            Ok(v) => v
+            Err(code) => return Err(budget_err_msg(code))
+        }
+        let s = AgentSession(
+            id: i + 1,
+            status: 1,
+            budget: b,
+            mailbox: [f"task: fix issue #{i} in workspace"],
+            cursor: i * 4,
+            recent_summaries: ["read src/lib.mg rev=a1b2c3d4e5f6", "tests green (12 passed)"],
+            workdir: f"/workspace/repo_{i % 16}",
+            model: "claude-sonnet-4-20250514",
+            last_rev: "a1b2c3d4e5f6",
+            failure_hashes: []
+        )
+        sessions.push(s)
+        i += 1
+    }
+
+    let elapsed_us = clock_us() - t0
+    let (rss_after_kb, rss_after_str) = read_proc_rss_kb()
+
+    let mut checksum: i64 = 0
+    for s in sessions {
+        checksum += s.id + s.cursor + s.budget.cap_cents + s.mailbox.len() + s.recent_summaries.len()
+    }
+
+    let delta_kb = max(rss_after_kb - rss_before_kb, 0)
+    let elapsed_ms = elapsed_us / 1000
+    let bytes_per_session = if rss_after_kb > 0 { rss_after_kb * 1024 / target_sessions } else { 0 }
+
+    print("mage bench-mem:")
+    print(f"  sessions_allocated={sessions.len()}")
+    print(f"  elapsed_us={elapsed_us} ({elapsed_ms} ms)")
+    print(f"  vm_rss_before={rss_before_str} ({rss_before_kb} kB)")
+    print(f"  vm_rss_after={rss_after_str} ({rss_after_kb} kB)")
+    print(f"  vm_rss_delta_kb={delta_kb} kB")
+    print(f"  total_rss_per_session_bytes={bytes_per_session}")
+    print(f"  live_checksum={checksum}")
+    return Ok(0)
+}
+
+priv fn mock_anthropic_server(srv: i64, report_ch: chan<str>) needs { net, async } {
+    let mut observed_rev = ""
+    let mut saw_cache_control = true
+    let mut saw_stale_rejection = false
+    let mut saw_cas_edit_ok = false
+    let mut saw_oppi_truncation = false
+    let mut turns_served: i64 = 0
+
+    let mut turn: i64 = 1
+    while turn <= 5 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"shutdown\":true}")
+            break
+        }
+        let req_body = http_req_body(conn)
+        turns_served += 1
+        if not req_body.contains("cache_control") {
+            saw_cache_control = false
+        }
+
+        let mut resp_json = ""
+        if turn == 1 {
+            resp_json = "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"text\",\"text\":\"Reading app.txt to inspect current revision.\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\",\"input\":{\"path\":\"app.txt\",\"start_line\":1,\"max_lines\":50}}],\"usage\":{\"input_tokens\":920,\"output_tokens\":65,\"cache_creation_input_tokens\":820,\"cache_read_input_tokens\":0}}"
+        } else if turn == 2 {
+            observed_rev = extract_rev_token(req_body)
+            resp_json = "{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"text\",\"text\":\"Attempting edit with stale revision to verify CAS safety.\"},{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"edit\",\"input\":{\"path\":\"app.txt\",\"expected_rev\":\"000000000000\",\"old_text\":\"mode = \\\"debug\\\"\",\"new_text\":\"mode = \\\"release\\\"\"}}],\"usage\":{\"input_tokens\":180,\"output_tokens\":80,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":820}}"
+        } else if turn == 3 {
+            if req_body.contains("stale_revision") {
+                saw_stale_rejection = true
+            }
+            resp_json = f"{{\"id\":\"msg_3\",\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{{\"type\":\"text\",\"text\":\"Retrying edit with current MVCC revision.\"}},{{\"type\":\"tool_use\",\"id\":\"toolu_3\",\"name\":\"edit\",\"input\":{{\"path\":\"app.txt\",\"expected_rev\":{json_escape(observed_rev)},\"old_text\":\"mode = \\\"debug\\\"\",\"new_text\":\"mode = \\\"release\\\"\"}}}}],\"usage\":{{\"input_tokens\":210,\"output_tokens\":85,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":1000}}}}"
+        } else if turn == 4 {
+            if req_body.contains("ok path=app.txt rev=") {
+                saw_cas_edit_ok = true
+            }
+            let sh_script = "i=1; while [ $i -le 450 ]; do printf 'log_line_%04d: abcdefghijklmnopqrstuvwxyz0123456789abcdefghij\\n' $i; i=$((i+1)); done"
+            resp_json = f"{{\"id\":\"msg_4\",\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{{\"type\":\"text\",\"text\":\"Running verbose command to verify Oppi 12k truncation and spill artifact.\"}},{{\"type\":\"tool_use\",\"id\":\"toolu_4\",\"name\":\"run\",\"input\":{{\"cmd\":\"sh\",\"args\":[\"-c\",{json_escape(sh_script)}],\"timeout_ms\":15000}}}}],\"usage\":{{\"input_tokens\":240,\"output_tokens\":90,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":1210}}}}"
+        } else {
+            if req_body.contains("truncated=true") and req_body.contains("artifact=step_4_c0.log") {
+                saw_oppi_truncation = true
+            }
+            resp_json = "{\"id\":\"msg_5\",\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"text\",\"text\":\"Inspecting spilled artifact lines 220-224 and submitting.\"},{\"type\":\"tool_use\",\"id\":\"toolu_5a\",\"name\":\"artifact\",\"input\":{\"artifact\":\"step_4_c0.log\",\"start_line\":220,\"max_lines\":5}},{\"type\":\"tool_use\",\"id\":\"toolu_5b\",\"name\":\"submit\",\"input\":{\"summary\":\"Updated app.txt mode to release with MVCC CAS, verified stale_revision rejection, 12k Oppi truncation, and spilled artifact read.\"}}],\"usage\":{\"input_tokens\":310,\"output_tokens\":110,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":1450}}"
+        }
+
+        let _ = http_respond(conn, 200, "application/json", resp_json)
+        turn += 1
+    }
+
+    let report = f"turns_served={turns_served} observed_rev={observed_rev} cache_control={saw_cache_control} stale_rejected={saw_stale_rejection} cas_edit_ok={saw_cas_edit_ok} oppi_truncated={saw_oppi_truncation}"
+    send(report_ch, report)
+}
+
+fn cmd_demo_mock() -> Result<i64, str> needs { io, fs, net, exec, env, clock, async } {
+    let stamp = now_ms()
+    let workdir = f"/tmp/mage_demo_mock_{stamp}"
+    fs_mkdir_all(workdir)?
+    let initial_content = "target = mage\nversion = 1\nmode = \"debug\"\ngreeting = \"hello from mage\"\n"
+    fs_write_text(f"{workdir}/app.txt", initial_content)?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let api_url = f"http://127.0.0.1:{port}/v1/messages"
+    let report_ch: chan<str> = chan(1)
+
+    let mut loop_res: Result<RunResult, str> = Err("uninitialized")
+    scope {
+        spawn mock_anthropic_server(srv, report_ch)
+        loop_res = run_agent_loop(
+            api_url,
+            "mock-key",
+            "claude-sonnet-4-20250514",
+            workdir,
+            "Update mode in app.txt to release and verify logs.",
+            100,
+            10
+        )
+        match loop_res {
+            Ok(r) {
+                if r.turns < 5 {
+                    let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+                }
+            }
+            Err(_) {
+                let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+            }
+        }
+    }
+
+    let server_report = recv(report_ch)
+    let r = loop_res?
+
+    let final_file = fs_read_text(f"{workdir}/app.txt")?
+    let final_rev = file_rev(final_file)
+    let wal_entries = wal_read_all(r.wal_path)?
+    let cp = load_checkpoint(r.checkpoint_path)?
+    let spill_size = fs_stat_size(f"{workdir}/.mage/spill/step_4_c0.log")?
+
+    let file_updated = final_file.contains("mode = \"release\"")
+    let artifact_has_mid = r.last_artifact_preview.contains("log_line_0220:")
+    let checks_ok = (r.status == "submitted" and r.turns == 5 and r.reserved_cents == 0 and wal_entries.len() == 5 and file_updated and spill_size > 25000 and artifact_has_mid and server_report.contains("stale_rejected=true") and server_report.contains("cas_edit_ok=true") and server_report.contains("oppi_truncated=true") and cp.turns_used == 5)
+
+    print("mage demo-mock:")
+    print(f"  workdir={workdir}")
+    print(f"  mock_server: {server_report}")
+    print(f"  status={r.status} turns={r.turns} cost_cents={r.cost_cents} remaining_cents={r.remaining_cents} reserved_cents={r.reserved_cents}")
+    print(f"  tokens: in={r.input_tokens} out={r.output_tokens} cache_read={r.cache_read_tokens} cache_write={r.cache_write_tokens} cache_hit_pct={r.cache_hit_pct}%")
+    print(f"  file_updated={file_updated} final_rev={final_rev}")
+    print(f"  spill_log_bytes={spill_size} artifact_mid_line_ok={artifact_has_mid}")
+    print(f"  wal_entries={wal_entries.len()} wal_path={r.wal_path}")
+    print(f"  checkpoint_turns={cp.turns_used} checkpoint_spent_cents={cp.spent_cents}")
+    print(f"  summary_json={json_encode(r)}")
+    print(f"  all_checks_passed={checks_ok}")
+
+    remove_dir_recursive(workdir)
+    if not checks_ok {
+        return Err("demo-mock verification failed")
+    }
+    return Ok(0)
+}
+
+priv fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async } {
+    let mut api_url = "https://api.anthropic.com/v1/messages"
+    let mut api_key = ""
+    let mut model = "claude-sonnet-4-20250514"
+    let mut workdir = "."
+    let mut resume_worktree = ""
+    let mut task = ""
+    let mut budget_cents: i64 = 100
+    let mut max_turns: i64 = 20
+    let mut extra_turns: i64 = 0
+    let mut budget_wait_ms: i64 = 30000
+    let mut provider_ignore: [str] = []
+    let mut trace_path = ""
+
+    let mut i: i64 = 1
+    while i < argv.len() {
+        let flag = argv[i]
+        if i + 1 >= argv.len() {
+            return Err(f"missing value for flag: {flag}")
+        }
+        let val = argv[i + 1]
+        if flag == "--api-url" {
+            api_url = val
+        } else if flag == "--api-key" {
+            api_key = val
+        } else if flag == "--api-key-file" {
+            api_key = fs_read_text(val)?.trim()
+        } else if flag == "--model" {
+            model = val
+        } else if flag == "--workdir" {
+            workdir = val
+        } else if flag == "--resume-worktree" {
+            resume_worktree = val
+        } else if flag == "--task" {
+            task = val
+        } else if flag == "--budget-cents" {
+            budget_cents = match val.parse_i64() {
+                Some(n) => n
+                None => return Err("invalid --budget-cents")
+            }
+        } else if flag == "--budget-wait-ms" {
+            budget_wait_ms = match val.parse_i64() {
+                Some(n) => n
+                None => return Err("invalid --budget-wait-ms")
+            }
+        } else if flag == "--max-turns" {
+            max_turns = match val.parse_i64() {
+                Some(n) => n
+                None => return Err("invalid --max-turns")
+            }
+        } else if flag == "--extra-turns" {
+            extra_turns = match val.parse_i64() {
+                Some(n) => n
+                None => return Err("invalid --extra-turns")
+            }
+        } else if flag == "--provider-ignore" {
+            provider_ignore = merge_str_lists(provider_ignore, parse_csv_list(val))
+        } else if flag == "--trace" {
+            trace_path = val
+        } else {
+            return Err(f"unknown flag: {flag}")
+        }
+        i += 2
+    }
+
+    if resume_worktree != "" {
+        workdir = resume_worktree
+        if task.trim() == "" {
+            match load_checkpoint(f"{workdir}/.mage/checkpoint.json") {
+                Ok(cp) {
+                    task = cp.task
+                }
+                Err(_) {}
+            }
+        }
+        if extra_turns > 0 {
+            max_turns = extra_turns
+        }
+    }
+
+    if task.trim() == "" {
+        return Err("usage: mage run --api-url <url> --api-key <key> --model <m> --workdir <dir> --task <prompt> [--resume-worktree <path>] [--extra-turns N] [--budget-cents 100] [--max-turns 20] [--provider-ignore A,B] [--trace <path.jsonl>]")
+    }
+
+    let eff_task = if resume_worktree != "" { task + build_resume_context(workdir) } else { task }
+    let t0 = now_ms()
+    let coord = coordinator_new(budget_cents, max(max_turns * 2, 1), 1, 1, 1)?
+    let wd = watchdog_new(t0, 1, provider_ignore, 90000, 180000)
+    let trace_handle = trace_new(trace_path, t0)?
+    let no_owned: [str] = []
+    let r = run_agent_worker_wd(
+        "single",
+        "worker-1",
+        api_url,
+        api_key,
+        model,
+        workdir,
+        "",
+        no_owned,
+        true,
+        false,
+        eff_task,
+        max_turns,
+        16384,
+        budget_wait_ms,
+        false,
+        coord,
+        wd,
+        trace_handle
+    )?
+    let _ = trace_emit_summary(trace_handle, 1)
+    print(json_encode(r))
+    return Ok(0)
+}
+
+fn usage() needs { io } {
+    print("mage - Self-Correcting Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("")
+    print("Commands:")
+    print("  mage run --api-url <url> --api-key-file <path> --model <m> --workdir <dir> --task <prompt> [--resume-worktree <path>] [--extra-turns N] [--budget-cents 100] [--max-turns 20] [--provider-ignore A,B] [--trace <path.jsonl>]")
+    print("  mage team --recipe <path.json> [--api-url <url>] [--api-key-file <path>] [--model <m>] [--workers N] [--max-provider N] [--max-builds N] [--max-tokens N] [--budget-micro-usd N | --budget-usd 0.05] [--budget-wait-ms 30000] [--watchdog-ms 15000] [--provider-ignore A,B] [--peer-review] [--resume-worktree <path>] [--extra-turns N] [--trace <path.jsonl>]")
+    print("  mage repair --repo <dir> --oracle-cmd \"<cmd>\" --api-url <url> --api-key-file <path> --model <m> [--max-waves 3] [--workers 4] [--max-turns 15] [--max-tokens 16384] [--budget-micro-usd N | --budget-usd 0.50] [--peer-review] [--watchdog-ms 15000] [--provider-ignore A,B] [--verify-cmd \"<cmd>\"] [--trace <path.jsonl>]")
+    print("  mage bench-mem")
+    print("  mage demo-mock")
+}
+
+fn main() needs { io, fs, net, exec, env, clock, async } {
+    let argv = match args() {
+        Ok(xs) => xs
+        Err(e) {
+            let _ = eprint(f"error reading args: {e}")
+            exit(1)
+            return
+        }
+    }
+    if argv.len() == 0 {
+        usage()
+        return
+    }
+    let sub = argv[0]
+    let mut res: Result<i64, str> = Ok(0)
+    if sub == "bench-mem" {
+        res = cmd_bench_mem()
+    } else if sub == "demo-mock" {
+        res = cmd_demo_mock()
+    } else if sub == "run" {
+        res = cmd_run(argv)
+    } else if sub == "team" {
+        res = cmd_team(argv)
+    } else if sub == "repair" {
+        res = cmd_repair(argv)
+    } else {
+        usage()
+    }
+    match res {
+        Ok(_) {}
+        Err(e) {
+            let _ = eprint(f"mage error: {e}")
+            exit(1)
+        }
+    }
+}

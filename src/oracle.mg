@@ -1,0 +1,342 @@
+struct OracleCluster {
+    id: str
+    summary: str
+    @json("files", default: [])
+    files: [str]
+    @json("diff_excerpt", default: "")
+    diff_excerpt: str
+    @json("allow_contract_edit", default: false)
+    allow_contract_edit: bool
+}
+
+struct OracleReport {
+    score: i64
+    total: i64
+    @json("holdout_score", default: 0)
+    holdout_score: i64
+    @json("holdout_total", default: 0)
+    holdout_total: i64
+    @json("zero_loss", default: 0)
+    zero_loss: i64
+    @json("passing_fixtures", default: [])
+    passing_fixtures: [str]
+    @json("regressed_count", default: 0)
+    regressed_count: i64
+    @json("clusters", default: [])
+    clusters: [OracleCluster]
+}
+
+struct BestCheckpoint {
+    best_turn: i64
+    best_mutations: i64
+    best_test_pass_count: i64
+    best_check_ok: bool
+    best_commit_sha: str
+    updated_at_ms: i64
+}
+
+fn oracle_accept_merge(
+    prev_score: i64,
+    new_score: i64,
+    prev_zero_loss: i64,
+    new_zero_loss: i64,
+    prev_holdout_score: i64,
+    new_holdout_score: i64,
+    regressed_count: i64
+) -> bool {
+    requires prev_score >= 0 and new_score >= 0
+    requires prev_zero_loss >= 0 and new_zero_loss >= 0
+    requires prev_holdout_score >= 0 and new_holdout_score >= 0
+    requires regressed_count >= 0
+    ensures result => regressed_count == 0
+    ensures result => new_holdout_score >= prev_holdout_score
+    ensures result => (new_score > prev_score or (new_score >= prev_score and new_zero_loss > prev_zero_loss))
+    ensures regressed_count > 0 => not result
+    ensures new_holdout_score < prev_holdout_score => not result
+    if regressed_count > 0 {
+        return false
+    }
+    if new_holdout_score < prev_holdout_score {
+        return false
+    }
+    if new_score > prev_score {
+        return true
+    }
+    if new_score >= prev_score and new_zero_loss > prev_zero_loss {
+        return true
+    }
+    return false
+}
+
+fn oracle_is_complete(score: i64, total: i64, holdout_score: i64, holdout_total: i64) -> bool {
+    requires score >= 0 and total >= 0
+    requires holdout_score >= 0 and holdout_total >= 0
+    ensures total == 0 => not result
+    ensures result => score >= total and (holdout_total == 0 or holdout_score >= holdout_total)
+    if total == 0 {
+        return false
+    }
+    if score < total {
+        return false
+    }
+    if holdout_total > 0 and holdout_score < holdout_total {
+        return false
+    }
+    return true
+}
+
+fn is_better_checkpoint(
+    prev_tests: i64,
+    prev_check_ok: bool,
+    prev_mutations: i64,
+    new_tests: i64,
+    new_check_ok: bool,
+    new_mutations: i64
+) -> bool {
+    requires prev_tests >= -1 and new_tests >= -1
+    requires prev_mutations >= 0 and new_mutations >= 0
+    ensures new_tests > prev_tests => result
+    ensures new_tests < prev_tests => not result
+    if new_tests > prev_tests {
+        return true
+    }
+    if new_tests < prev_tests {
+        return false
+    }
+    if new_check_ok and not prev_check_ok and new_mutations > 0 {
+        return true
+    }
+    if new_check_ok and new_mutations > prev_mutations {
+        return true
+    }
+    return false
+}
+
+priv fn fixture_in_list(xs: [str], target: str) -> bool {
+    for item in xs {
+        if item == target {
+            return true
+        }
+    }
+    return false
+}
+
+fn combine_regression_counts(reported: i64, missing: i64, score_drop: i64) -> i64 {
+    requires reported >= 0 and missing >= 0 and score_drop >= 0
+    ensures result >= reported and result >= missing and result >= score_drop
+    ensures result >= 0
+    let mut reg = reported
+    if missing > reg {
+        reg = missing
+    }
+    if score_drop > reg {
+        reg = score_drop
+    }
+    return reg
+}
+
+fn count_passing_regressions(prev_passing: [str], new_passing: [str]) -> i64 {
+    let mut reg: i64 = 0
+    for item in prev_passing {
+        if not fixture_in_list(new_passing, item) {
+            reg += 1
+        }
+    }
+    return reg
+}
+
+fn compute_effective_regressions(prev: OracleReport, next: OracleReport) -> i64 {
+    let rep = max(next.regressed_count, 0)
+    let missing = if prev.passing_fixtures.len() > 0 {
+        count_passing_regressions(prev.passing_fixtures, next.passing_fixtures)
+    } else {
+        0
+    }
+    let drop = if next.score < prev.score { prev.score - next.score } else { 0 }
+    return combine_regression_counts(rep, max(missing, 0), max(drop, 0))
+}
+
+fn is_shared_contract_file(rel_path: str) -> bool {
+    let low = rel_path.trim().to_lower()
+    if low == "magic.toml" or low.ends_with("/magic.toml") {
+        return true
+    }
+    if low == "types.mg" or low.ends_with("/types.mg") {
+        return true
+    }
+    if low == "contract.mg" or low.ends_with("/contract.mg") or low == "contracts.mg" or low.ends_with("/contracts.mg") {
+        return true
+    }
+    return false
+}
+
+fn filter_cluster_files(files: [str], allow_contract_edit: bool) -> [str] {
+    if allow_contract_edit {
+        return files
+    }
+    let mut out: [str] = []
+    for f in files {
+        if not is_shared_contract_file(f) {
+            out.push(f)
+        }
+    }
+    return out
+}
+
+fn enforce_single_contract_owner(clusters: [OracleCluster]) -> [OracleCluster] {
+    let mut out: [OracleCluster] = []
+    let mut assigned = false
+    for c in clusters {
+        let mut can_edit = false
+        if c.allow_contract_edit and not assigned {
+            can_edit = true
+            assigned = true
+        }
+        let eff_files = filter_cluster_files(c.files, can_edit)
+        out.push(OracleCluster(
+            id: c.id,
+            summary: c.summary,
+            files: eff_files,
+            diff_excerpt: c.diff_excerpt,
+            allow_contract_edit: can_edit
+        ))
+    }
+    return out
+}
+
+priv fn extract_last_json_object(raw: str) -> str {
+    let trimmed = raw.trim()
+    if json_valid(trimmed) and trimmed.starts_with("{") {
+        return trimmed
+    }
+    let lines = raw.lines()
+    let mut idx = lines.len() - 1
+    while idx >= 0 {
+        let cand = lines[idx].trim()
+        if cand.starts_with("{") and cand.ends_with("}") and json_valid(cand) {
+            return cand
+        }
+        idx -= 1
+    }
+    let start = raw.find("{")
+    if start < 0 {
+        return trimmed
+    }
+    let mut end = raw.len() - 1
+    while end > start {
+        if raw.byte_at(end) == 125 {
+            let slice = raw[start..end + 1]
+            if json_valid(slice) {
+                return slice
+            }
+        }
+        end -= 1
+    }
+    return trimmed
+}
+
+fn parse_oracle_report(raw_stdout: str) -> Result<OracleReport, str> {
+    let json_text = extract_last_json_object(raw_stdout)
+    if not json_valid(json_text) {
+        let clip = if raw_stdout.len() > 240 { raw_stdout[..240] } else { raw_stdout }
+        return Err(f"oracle: invalid JSON report: {clip}")
+    }
+    let rep = json_decode<OracleReport>(json_text)?
+    if rep.score < 0 or rep.total < 0 or rep.holdout_score < 0 or rep.holdout_total < 0 {
+        return Err("oracle: scores and totals must be >= 0")
+    }
+    return Ok(rep)
+}
+
+priv fn parse_number_before(text: str, end_pos: i64) -> i64 {
+    let mut pos = end_pos - 1
+    while pos >= 0 and text.byte_at(pos) == 32 {
+        pos -= 1
+    }
+    let mut start = pos
+    while start >= 0 {
+        let b = text.byte_at(start)
+        if b < 48 or b > 57 {
+            break
+        }
+        start -= 1
+    }
+    let num_start = start + 1
+    if num_start > pos {
+        return -1
+    }
+    return match text[num_start..pos + 1].parse_i64() {
+        Some(v) => v
+        None => -1
+    }
+}
+
+fn parse_test_pass_count(output: str) -> i64 {
+    let mut best: i64 = -1
+    let mut offset: i64 = 0
+    while offset < output.len() {
+        let rest = output[offset..]
+        let idx = rest.find(" passed")
+        if idx < 0 {
+            break
+        }
+        let abs_idx = offset + idx
+        let n = parse_number_before(output, abs_idx)
+        if n > best {
+            best = n
+        }
+        offset = abs_idx + 7
+    }
+    if best >= 0 {
+        return best
+    }
+    let p_idx = output.find("passed=")
+    if p_idx >= 0 {
+        let start = p_idx + 7
+        let mut end = start
+        while end < output.len() {
+            let b = output.byte_at(end)
+            if b < 48 or b > 57 {
+                break
+            }
+            end += 1
+        }
+        if end > start {
+            match output[start..end].parse_i64() {
+                Some(v) => return v
+                None {}
+            }
+        }
+    }
+    return -1
+}
+
+priv fn parent_dir_of_cp(path: str) -> str {
+    let mut last_slash: i64 = -1
+    let mut i: i64 = 0
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            last_slash = i
+        }
+        i += 1
+    }
+    if last_slash <= 0 {
+        return ""
+    }
+    return path[..last_slash]
+}
+
+fn save_best_checkpoint(path: str, cp: BestCheckpoint) -> Result<void, str> needs { fs } {
+    let parent = parent_dir_of_cp(path)
+    if parent != "" {
+        fs_mkdir_all(parent)?
+    }
+    let body = json_encode(cp) + "\n"
+    let _ = fs_write_atomic(path, str_to_bytes(body))?
+    return Ok()
+}
+
+fn load_best_checkpoint(path: str) -> Result<BestCheckpoint, str> needs { fs } {
+    let raw = fs_read_text(path)?
+    return json_decode<BestCheckpoint>(raw)
+}

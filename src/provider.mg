@@ -1,0 +1,1551 @@
+import std/http as http
+
+struct ToolCall {
+    id: str
+    name: str
+    input_json: str
+}
+
+struct TokenUsage {
+    input_tokens: i64
+    output_tokens: i64
+    cache_read_tokens: i64
+    cache_write_tokens: i64
+}
+
+struct ProviderResponse {
+    stop_reason: str
+    assistant_text: str
+    tool_calls: [ToolCall]
+    raw_content_json: str
+    usage: TokenUsage
+    http_status: i64
+    request_bytes: i64
+    start_ms: i64
+    end_ms: i64
+    ttft_ms: i64
+    decode_ms: i64
+    total_ms: i64
+    decode_tps: i64
+    cache_hit_pct: i64
+    provider_name: str
+    was_streamed: bool
+    reasoning_chunks: i64
+    reasoning_chars: i64
+}
+
+struct ProviderError {
+    kind: str
+    http_status: i64
+    retry_after_ms: i64
+    confirmed_pre_gen: bool
+    request_bytes: i64
+    start_ms: i64
+    end_ms: i64
+    provider_name: str
+    message: str
+}
+
+struct OpenAiStreamAcc {
+    text_parts: [str]
+    tc_ids: [str]
+    tc_names: [str]
+    tc_args: [str]
+    stop_reason: str
+    saw_done: bool
+    saw_finish_reason: bool
+    provider_name: str
+    input_tokens: i64
+    output_tokens: i64
+    cache_read_tokens: i64
+    reasoning_chunks: i64
+    reasoning_chars: i64
+}
+
+struct AnthropicStreamAcc {
+    block_types: [str]
+    block_ids: [str]
+    block_names: [str]
+    block_texts: [str]
+    stop_reason: str
+    saw_message_stop: bool
+    saw_stop_reason: bool
+    input_tokens: i64
+    output_tokens: i64
+    cache_read_tokens: i64
+    cache_write_tokens: i64
+}
+
+fn compute_openai_cache_hit_pct(prompt_tokens: i64, cached_tokens: i64) -> i64 {
+    requires prompt_tokens >= 0 and prompt_tokens <= 100000000
+    requires cached_tokens >= 0 and cached_tokens <= 100000000
+    ensures result >= 0 and result <= 100
+    if prompt_tokens <= 0 or cached_tokens <= 0 {
+        return 0
+    }
+    if cached_tokens >= prompt_tokens {
+        return 100
+    }
+    return cached_tokens * 100 / prompt_tokens
+}
+
+fn compute_anthropic_cache_hit_pct(input_tokens: i64, cache_read_tokens: i64, cache_write_tokens: i64) -> i64 {
+    requires input_tokens >= 0 and input_tokens <= 100000000
+    requires cache_read_tokens >= 0 and cache_read_tokens <= 100000000
+    requires cache_write_tokens >= 0 and cache_write_tokens <= 100000000
+    ensures result >= 0 and result <= 100
+    let denom = input_tokens + cache_read_tokens + cache_write_tokens
+    if denom <= 0 or cache_read_tokens <= 0 {
+        return 0
+    }
+    let pct = cache_read_tokens * 100 / denom
+    if pct > 100 {
+        return 100
+    }
+    return pct
+}
+
+fn compute_decode_tps(output_tokens: i64, decode_ms: i64) -> i64 {
+    requires output_tokens >= 0 and output_tokens <= 100000000
+    requires decode_ms >= 0
+    ensures result >= 0
+    if output_tokens <= 0 {
+        return 0
+    }
+    let denom = if decode_ms > 0 { decode_ms } else { 1 }
+    return output_tokens * 1000 / denom
+}
+
+fn parse_retry_after_ms(header_val: str) -> i64 {
+    let clean = header_val.trim()
+    if clean == "" {
+        return 0
+    }
+    match clean.parse_i64() {
+        Some(secs) {
+            if secs <= 0 {
+                return 50
+            }
+            return clamp(secs * 1000, 50, 30000)
+        }
+        None {}
+    }
+    match clean.parse_f64() {
+        Some(secs_f) {
+            if secs_f <= 0.0 {
+                return 50
+            }
+            let ms = i64(secs_f * 1000.0 + 0.5)
+            return clamp(ms, 50, 30000)
+        }
+        None => return 0
+    }
+}
+
+priv fn extract_error_provider_name(err_body: str) -> str {
+    let trimmed = err_body.trim()
+    if trimmed == "" or not json_valid(trimmed) {
+        return ""
+    }
+    match json_get_str(trimmed, "provider") {
+        Ok(p) {
+            if p.trim() != "" {
+                return p.trim()
+            }
+        }
+        Err(_) {}
+    }
+    match json_get_raw(trimmed, "error") {
+        Ok(eobj) {
+            match json_get_str(eobj, "provider") {
+                Ok(p) {
+                    if p.trim() != "" {
+                        return p.trim()
+                    }
+                }
+                Err(_) {}
+            }
+            match json_get_raw(eobj, "metadata") {
+                Ok(meta) {
+                    match json_get_str(meta, "provider_name") {
+                        Ok(p) {
+                            if p.trim() != "" {
+                                return p.trim()
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    return ""
+}
+
+fn classify_http_error(status: i64, retry_after_hdr: str, err_body: str, req_bytes: i64, t0: i64, t1: i64) -> ProviderError {
+    let preview = if err_body.len() > 300 { err_body[..300] } else { err_body }
+    let ra_ms = parse_retry_after_ms(retry_after_hdr)
+    let prov = extract_error_provider_name(err_body)
+    if status == 429 {
+        return ProviderError(
+            kind: "retryable_rate_limit",
+            http_status: status,
+            retry_after_ms: ra_ms,
+            confirmed_pre_gen: true,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: t1,
+            provider_name: prov,
+            message: f"http_status_429: {preview}"
+        )
+    }
+    if status == 502 or status == 503 or status == 504 or status == 529 or status >= 500 {
+        return ProviderError(
+            kind: "retryable_server",
+            http_status: status,
+            retry_after_ms: ra_ms,
+            confirmed_pre_gen: true,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: t1,
+            provider_name: prov,
+            message: f"http_status_{status}: {preview}"
+        )
+    }
+    if status == 401 or status == 403 {
+        return ProviderError(
+            kind: "auth_fatal",
+            http_status: status,
+            retry_after_ms: 0,
+            confirmed_pre_gen: true,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: t1,
+            provider_name: prov,
+            message: f"http_status_{status}: {preview}"
+        )
+    }
+    if status >= 400 and status < 500 {
+        return ProviderError(
+            kind: "bad_request",
+            http_status: status,
+            retry_after_ms: 0,
+            confirmed_pre_gen: true,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: t1,
+            provider_name: prov,
+            message: f"http_status_{status}: {preview}"
+        )
+    }
+    return ProviderError(
+        kind: "ambiguous_transport",
+        http_status: status,
+        retry_after_ms: 0,
+        confirmed_pre_gen: false,
+        request_bytes: req_bytes,
+        start_ms: t0,
+        end_ms: t1,
+        provider_name: prov,
+        message: f"http_status_{status}: {preview}"
+    )
+}
+
+fn canonical_system_prompt() -> str {
+    return "You are mage, a disciplined surgical coding agent operating inside a sandboxed workspace. Follow these rules strictly:\n1. Always read files before editing (owned files <= 24 KB are preloaded in Turn 1 with Hashlines). `read` returns Hashline-tagged lines (`<line>:<2-hex>| <content>`) plus `rev` (12-hex) and `file_sha256`, and automatically tracks the file revision for subsequent edits/writes.\n2. Prefer Hashline `edit` with `start_anchor` (e.g. `42:f1`), `end_anchor` (e.g. `48:9a`), and `replacement` (or classic `old_text`/`new_text`). `expected_sha256`/`expected_rev` is auto-filled from your last preload/read/edit/write if omitted, or you may pass it explicitly.\n3. Editing or writing a `.mg` file automatically runs `magic check --json` and returns inline `check_status`, diagnostics (`line`, `fn`, `code`, `message`, `hint`), and source line excerpts.\n4. Use `write` to create a new file or replace an existing file you have already read/preloaded (`expected_rev` is auto-tracked if omitted; unread existing files are rejected until read).\n5. Use `run` to execute tests or build commands (shell syntax works even when `args` is omitted). Long outputs spill to disk and truncate to 12,000 chars (4,000 head + 8,000 tail); use `artifact` to inspect spilled log ranges.\n6. Never repeat an identical failing tool call; inspect errors and adapt.\n7. Batch independent read/search calls in the same turn; they run in parallel. Once verified, call `submit` with a concise summary."
+}
+
+fn canonical_anthropic_tools_json() -> str {
+    return r#"[{"name":"read","description":"Read Hashline-formatted lines (<line>:<2-hex>| content) plus rev and file_sha256 (max 200 lines / 8000 chars). Automatically records the file revision for subsequent edit/write calls.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"]}},{"name":"search","description":"Bounded literal substring search across workspace files, skipping .git and target.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"max_matches":{"type":"integer"}},"required":["pattern"]}},{"name":"edit","description":"Atomic MVCC edit supporting Hashline mode (start_anchor, end_anchor, replacement) or exact replace (old_text, new_text). Automatically uses this worker's tracked revision from preload/read/edit/write when expected_sha256/expected_rev is omitted (rejects unread files); explicit expected_sha256 or expected_rev is also supported. Runs inline magic check on .mg files.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"start_anchor":{"type":"string"},"end_anchor":{"type":"string"},"replacement":{"type":"string"},"expected_sha256":{"type":"string"},"expected_rev":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"]}},{"name":"write","description":"Create a new file or version-checked atomic replace of an existing file. Automatically uses this worker's tracked revision from preload/read/edit/write when expected_rev is omitted (rejects unread existing files); explicit expected_rev is also supported. Runs inline magic check on .mg files.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"expected_rev":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},{"name":"run","description":"Execute a command in workdir with timeout (shell fallback if args omitted) and spill full output to an artifact log.","input_schema":{"type":"object","properties":{"cmd":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}},"required":["cmd"]}},{"name":"artifact","description":"Read numbered line slices from a spilled command output log.","input_schema":{"type":"object","properties":{"artifact":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["artifact"]}},{"name":"submit","description":"Complete the task and return a concise structured summary.","input_schema":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]},"cache_control":{"type":"ephemeral"}}]"#
+}
+
+fn canonical_openai_tools_json() -> str {
+    return r#"[{"type":"function","function":{"name":"read","description":"Read Hashline-formatted lines (<line>:<2-hex>| content) plus rev and file_sha256 (max 200 lines / 8000 chars). Automatically records the file revision for subsequent edit/write calls.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"]}}},{"type":"function","function":{"name":"search","description":"Bounded literal substring search across workspace files, skipping .git and target.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"max_matches":{"type":"integer"}},"required":["pattern"]}}},{"type":"function","function":{"name":"edit","description":"Atomic MVCC edit supporting Hashline mode (start_anchor, end_anchor, replacement) or exact replace (old_text, new_text). Automatically uses this worker's tracked revision from preload/read/edit/write when expected_sha256/expected_rev is omitted (rejects unread files); explicit expected_sha256 or expected_rev is also supported. Runs inline magic check on .mg files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_anchor":{"type":"string"},"end_anchor":{"type":"string"},"replacement":{"type":"string"},"expected_sha256":{"type":"string"},"expected_rev":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"write","description":"Create a new file or version-checked atomic replace of an existing file. Automatically uses this worker's tracked revision from preload/read/edit/write when expected_rev is omitted (rejects unread existing files); explicit expected_rev is also supported. Runs inline magic check on .mg files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"expected_rev":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"run","description":"Execute a command in workdir with timeout (shell fallback if args omitted) and spill full output to an artifact log.","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}},"required":["cmd"]}}},{"type":"function","function":{"name":"artifact","description":"Read numbered line slices from a spilled command output log.","parameters":{"type":"object","properties":{"artifact":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["artifact"]}}},{"type":"function","function":{"name":"submit","description":"Complete the task and return a concise structured summary.","parameters":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}}]"#
+}
+
+fn make_user_text_message(text: str) -> str {
+    return f"{{\"role\":\"user\",\"content\":{json_escape(text)}}}"
+}
+
+fn make_assistant_message_raw(raw_content_json: str) -> str {
+    return f"{{\"role\":\"assistant\",\"content\":{raw_content_json}}}"
+}
+
+fn make_tool_result_block(tool_use_id: str, content: str, is_error: bool) -> str {
+    let err_flag = if is_error { "true" } else { "false" }
+    return f"{{\"type\":\"tool_result\",\"tool_use_id\":{json_escape(tool_use_id)},\"content\":{json_escape(content)},\"is_error\":{err_flag}}}"
+}
+
+fn make_user_tool_results_message(result_blocks: [str]) -> str {
+    let joined = str_join(result_blocks, ",")
+    return f"{{\"role\":\"user\",\"content\":[{joined}]}}"
+}
+
+fn make_openai_tool_result_message(tool_call_id: str, content: str) -> str {
+    return f"{{\"role\":\"tool\",\"tool_call_id\":{json_escape(tool_call_id)},\"content\":{json_escape(content)}}}"
+}
+
+fn build_anthropic_request_ex(model: str, max_tokens: i64, messages_json: [str], stream: bool) -> str {
+    let sb = StrBuf.new(4096)
+    sb.push("{\"model\":")
+    sb.push(json_escape(model))
+    sb.push(",\"max_tokens\":")
+    sb.push_i64(max_tokens)
+    if stream {
+        sb.push(",\"stream\":true")
+    }
+    sb.push(",\"system\":[{\"type\":\"text\",\"text\":")
+    sb.push(json_escape(canonical_system_prompt()))
+    sb.push(",\"cache_control\":{\"type\":\"ephemeral\"}}],\"tools\":")
+    sb.push(canonical_anthropic_tools_json())
+    sb.push(",\"messages\":[")
+    let mut i: i64 = 0
+    while i < messages_json.len() {
+        if i > 0 {
+            sb.push(",")
+        }
+        sb.push(messages_json[i])
+        i += 1
+    }
+    sb.push("]}")
+    return sb.to_str()
+}
+
+fn build_anthropic_request(model: str, max_tokens: i64, messages_json: [str]) -> str {
+    return build_anthropic_request_ex(model, max_tokens, messages_json, false)
+}
+
+priv fn append_provider_ignore_json(sb: StrBuf, provider_ignore: [str]) {
+    let mut clean: [str] = []
+    for p in provider_ignore {
+        let tr = p.trim()
+        if tr != "" {
+            clean.push(tr)
+        }
+    }
+    if clean.len() == 0 {
+        return
+    }
+    sb.push(",\"provider\":{\"ignore\":[")
+    let mut i: i64 = 0
+    while i < clean.len() {
+        if i > 0 {
+            sb.push(",")
+        }
+        sb.push(json_escape(clean[i]))
+        i += 1
+    }
+    sb.push("]}")
+}
+
+fn build_openai_request_with_ignore(
+    model: str,
+    max_tokens: i64,
+    messages_json: [str],
+    stream: bool,
+    provider_ignore: [str]
+) -> str {
+    let sb = StrBuf.new(4096)
+    sb.push("{\"model\":")
+    sb.push(json_escape(model))
+    sb.push(",\"max_tokens\":")
+    sb.push_i64(max_tokens)
+    if stream {
+        sb.push(",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    }
+    append_provider_ignore_json(sb, provider_ignore)
+    sb.push(",\"tools\":")
+    sb.push(canonical_openai_tools_json())
+    sb.push(",\"tool_choice\":\"auto\",\"messages\":[{\"role\":\"system\",\"content\":")
+    sb.push(json_escape(canonical_system_prompt()))
+    sb.push("}")
+    for m in messages_json {
+        sb.push(",")
+        sb.push(m)
+    }
+    sb.push("]}")
+    return sb.to_str()
+}
+
+fn build_openai_request_ex(model: str, max_tokens: i64, messages_json: [str], stream: bool) -> str {
+    let empty: [str] = []
+    return build_openai_request_with_ignore(model, max_tokens, messages_json, stream, empty)
+}
+
+fn build_openai_request(model: str, max_tokens: i64, messages_json: [str]) -> str {
+    return build_openai_request_ex(model, max_tokens, messages_json, false)
+}
+
+fn build_openai_raw_chat_request(
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: i64,
+    provider_ignore: [str]
+) -> str {
+    let sb = StrBuf.new(2048)
+    sb.push("{\"model\":")
+    sb.push(json_escape(model))
+    sb.push(",\"max_tokens\":")
+    sb.push_i64(max_tokens)
+    append_provider_ignore_json(sb, provider_ignore)
+    sb.push(",\"messages\":[{\"role\":\"system\",\"content\":")
+    sb.push(json_escape(system_prompt))
+    sb.push("},{\"role\":\"user\",\"content\":")
+    sb.push(json_escape(user_prompt))
+    sb.push("}]}")
+    return sb.to_str()
+}
+
+fn build_anthropic_raw_chat_request(
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: i64
+) -> str {
+    let sb = StrBuf.new(2048)
+    sb.push("{\"model\":")
+    sb.push(json_escape(model))
+    sb.push(",\"max_tokens\":")
+    sb.push_i64(max_tokens)
+    sb.push(",\"system\":")
+    sb.push(json_escape(system_prompt))
+    sb.push(",\"messages\":[{\"role\":\"user\",\"content\":")
+    sb.push(json_escape(user_prompt))
+    sb.push("}]}")
+    return sb.to_str()
+}
+
+fn openai_stream_acc_new() -> OpenAiStreamAcc {
+    return OpenAiStreamAcc(
+        text_parts: [],
+        tc_ids: [],
+        tc_names: [],
+        tc_args: [],
+        stop_reason: "",
+        saw_done: false,
+        saw_finish_reason: false,
+        provider_name: "",
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        reasoning_chunks: 0,
+        reasoning_chars: 0
+    )
+}
+
+fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bool, str> {
+    let trimmed = data_json.trim()
+    if trimmed == "" {
+        return Ok(false)
+    }
+    if trimmed == "[DONE]" {
+        acc.saw_done = true
+        return Ok(false)
+    }
+    if not json_valid(trimmed) {
+        let clip = if trimmed.len() > 200 { trimmed[..200] } else { trimmed }
+        return Err(f"sse_malformed_json: {clip}")
+    }
+    match json_get_raw(trimmed, "error") {
+        Ok(err_raw) {
+            if err_raw != "null" and err_raw != "" {
+                let clip = if err_raw.len() > 240 { err_raw[..240] } else { err_raw }
+                return Err(f"sse_provider_error: {clip}")
+            }
+        }
+        Err(_) {}
+    }
+    match json_get_str(trimmed, "provider") {
+        Ok(p) {
+            if p != "" {
+                acc.provider_name = p
+            }
+        }
+        Err(_) {}
+    }
+    match json_get_raw(trimmed, "usage") {
+        Ok(u) {
+            if u != "null" and u != "" {
+                match json_get_i64(u, "prompt_tokens") {
+                    Ok(v) { acc.input_tokens = v }
+                    Err(_) {}
+                }
+                match json_get_i64(u, "completion_tokens") {
+                    Ok(v) { acc.output_tokens = v }
+                    Err(_) {}
+                }
+                match json_get_raw(u, "prompt_tokens_details") {
+                    Ok(d) {
+                        if d != "null" and d != "" {
+                            match json_get_i64(d, "cached_tokens") {
+                                Ok(v) { acc.cache_read_tokens = v }
+                                Err(_) {}
+                            }
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+    let mut got_token = false
+    match json_get_raw(trimmed, "choices") {
+        Ok(choices_raw) {
+            match json_array_items(choices_raw) {
+                Ok(choices) {
+                    if choices.len() > 0 {
+                        let c0 = choices[0]
+                        match json_get_str(c0, "finish_reason") {
+                            Ok(fr) {
+                                if fr != "" and fr != "null" {
+                                    acc.stop_reason = fr
+                                    acc.saw_finish_reason = true
+                                }
+                            }
+                            Err(_) {}
+                        }
+                        match json_get_raw(c0, "delta") {
+                            Ok(delta) {
+                                let mut r_chars: i64 = 0
+                                match json_get_str(delta, "reasoning") {
+                                    Ok(rtxt) {
+                                        if rtxt != "" {
+                                            r_chars = rtxt.len()
+                                            got_token = true
+                                        }
+                                    }
+                                    Err(_) {}
+                                }
+                                if r_chars == 0 {
+                                    match json_get_str(delta, "reasoning_content") {
+                                        Ok(rtxt) {
+                                            if rtxt != "" {
+                                                r_chars = rtxt.len()
+                                                got_token = true
+                                            }
+                                        }
+                                        Err(_) {}
+                                    }
+                                }
+                                if r_chars == 0 {
+                                    match json_get_raw(delta, "reasoning_details") {
+                                        Ok(rd_raw) {
+                                            match json_array_items(rd_raw) {
+                                                Ok(rds) {
+                                                    for rd in rds {
+                                                        match json_get_str(rd, "text") {
+                                                            Ok(rtxt) {
+                                                                if rtxt != "" {
+                                                                    r_chars = r_chars + rtxt.len()
+                                                                    got_token = true
+                                                                }
+                                                            }
+                                                            Err(_) {}
+                                                        }
+                                                    }
+                                                }
+                                                Err(_) {}
+                                            }
+                                        }
+                                        Err(_) {}
+                                    }
+                                }
+                                if r_chars > 0 {
+                                    acc.reasoning_chunks = acc.reasoning_chunks + 1
+                                    acc.reasoning_chars = acc.reasoning_chars + r_chars
+                                }
+                                match json_get_str(delta, "content") {
+                                    Ok(txt) {
+                                        if txt != "" {
+                                            acc.text_parts.push(txt)
+                                            got_token = true
+                                        }
+                                    }
+                                    Err(_) {}
+                                }
+                                match json_get_raw(delta, "tool_calls") {
+                                    Ok(tcs_raw) {
+                                        match json_array_items(tcs_raw) {
+                                            Ok(tcs) {
+                                                for tc in tcs {
+                                                    let idx = match json_get_i64(tc, "index") {
+                                                        Ok(v) => if v >= 0 { v } else { 0 }
+                                                        Err(_) => 0
+                                                    }
+                                                    while acc.tc_ids.len() <= idx {
+                                                        acc.tc_ids.push("")
+                                                        acc.tc_names.push("")
+                                                        acc.tc_args.push("")
+                                                    }
+                                                    match json_get_str(tc, "id") {
+                                                        Ok(id) {
+                                                            if id != "" {
+                                                                acc.tc_ids[idx] = id
+                                                                got_token = true
+                                                            }
+                                                        }
+                                                        Err(_) {}
+                                                    }
+                                                    match json_get_raw(tc, "function") {
+                                                        Ok(fobj) {
+                                                            match json_get_str(fobj, "name") {
+                                                                Ok(nm) {
+                                                                    if nm != "" {
+                                                                        acc.tc_names[idx] = acc.tc_names[idx] + nm
+                                                                        got_token = true
+                                                                    }
+                                                                }
+                                                                Err(_) {}
+                                                            }
+                                                            match json_get_str(fobj, "arguments") {
+                                                                Ok(ag) {
+                                                                    if ag != "" {
+                                                                        acc.tc_args[idx] = acc.tc_args[idx] + ag
+                                                                        got_token = true
+                                                                    }
+                                                                }
+                                                                Err(_) {}
+                                                            }
+                                                        }
+                                                        Err(_) {}
+                                                    }
+                                                }
+                                            }
+                                            Err(_) {}
+                                        }
+                                    }
+                                    Err(_) {}
+                                }
+                            }
+                            Err(_) {}
+                        }
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    return Ok(got_token)
+}
+
+priv fn build_openai_assistant_raw(assistant_text: str, calls: [ToolCall]) -> str {
+    let sb = StrBuf.new(512)
+    sb.push("{\"role\":\"assistant\",\"content\":")
+    sb.push(json_escape(assistant_text))
+    if calls.len() > 0 {
+        sb.push(",\"tool_calls\":[")
+        let mut i: i64 = 0
+        while i < calls.len() {
+            if i > 0 {
+                sb.push(",")
+            }
+            sb.push("{\"id\":")
+            sb.push(json_escape(calls[i].id))
+            sb.push(",\"type\":\"function\",\"function\":{\"name\":")
+            sb.push(json_escape(calls[i].name))
+            sb.push(",\"arguments\":")
+            sb.push(json_escape(calls[i].input_json))
+            sb.push("}}")
+            i += 1
+        }
+        sb.push("]")
+    }
+    sb.push("}")
+    return sb.to_str()
+}
+
+fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, total_ms: i64) -> Result<ProviderResponse, str> {
+    if not acc.saw_done and not acc.saw_finish_reason {
+        return Err("sse_incomplete: stream ended without [DONE] or finish_reason")
+    }
+    let text = str_join(acc.text_parts, "")
+    let mut calls: [ToolCall] = []
+    let mut truncated_tc = false
+    let mut i: i64 = 0
+    while i < acc.tc_names.len() {
+        let nm = acc.tc_names[i]
+        if nm != "" {
+            let cid = if acc.tc_ids[i] != "" { acc.tc_ids[i] } else { f"call_{i}" }
+            let raw_args = if acc.tc_args[i] != "" { acc.tc_args[i] } else { "{}" }
+            if not json_valid(raw_args) {
+                if acc.stop_reason == "length" {
+                    truncated_tc = true
+                    break
+                }
+                return Err(f"sse_incomplete: malformed tool_call arguments JSON for `{nm}`")
+            }
+            calls.push(ToolCall(id: cid, name: nm, input_json: raw_args))
+        }
+        i += 1
+    }
+    if truncated_tc {
+        calls = []
+    }
+    let mut eff_stop = acc.stop_reason
+    if eff_stop == "" {
+        if calls.len() > 0 {
+            eff_stop = "tool_calls"
+        } else if text != "" {
+            eff_stop = "stop"
+        } else {
+            return Err("sse_incomplete: empty stream without finish_reason")
+        }
+    }
+    let safe_in = clamp(acc.input_tokens, 0, 100000000)
+    let safe_out = clamp(acc.output_tokens, 0, 100000000)
+    let safe_cr = clamp(acc.cache_read_tokens, 0, 100000000)
+    let safe_dec = if decode_ms > 0 { decode_ms } else { 1 }
+    let hit_pct = compute_openai_cache_hit_pct(safe_in, safe_cr)
+    let tps = compute_decode_tps(safe_out, safe_dec)
+    let raw_msg = build_openai_assistant_raw(text, calls)
+    return Ok(ProviderResponse(
+        stop_reason: eff_stop,
+        assistant_text: text,
+        tool_calls: calls,
+        raw_content_json: raw_msg,
+        usage: TokenUsage(
+            input_tokens: safe_in,
+            output_tokens: safe_out,
+            cache_read_tokens: safe_cr,
+            cache_write_tokens: 0
+        ),
+        http_status: 200,
+        request_bytes: 0,
+        start_ms: 0,
+        end_ms: 0,
+        ttft_ms: max(ttft_ms, 0),
+        decode_ms: safe_dec,
+        total_ms: max(total_ms, 1),
+        decode_tps: tps,
+        cache_hit_pct: hit_pct,
+        provider_name: acc.provider_name,
+        was_streamed: true,
+        reasoning_chunks: acc.reasoning_chunks,
+        reasoning_chars: acc.reasoning_chars
+    ))
+}
+
+fn anthropic_stream_acc_new() -> AnthropicStreamAcc {
+    return AnthropicStreamAcc(
+        block_types: [],
+        block_ids: [],
+        block_names: [],
+        block_texts: [],
+        stop_reason: "",
+        saw_message_stop: false,
+        saw_stop_reason: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0
+    )
+}
+
+fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_json: str) -> Result<bool, str> {
+    if ev_name == "error" {
+        let clip = if data_json.len() > 240 { data_json[..240] } else { data_json }
+        return Err(f"sse_provider_error: {clip}")
+    }
+    let trimmed = data_json.trim()
+    if trimmed == "" {
+        if ev_name == "message_stop" {
+            acc.saw_message_stop = true
+        }
+        return Ok(false)
+    }
+    if not json_valid(trimmed) {
+        let clip = if trimmed.len() > 200 { trimmed[..200] } else { trimmed }
+        return Err(f"sse_malformed_json: {clip}")
+    }
+    match json_get_raw(trimmed, "error") {
+        Ok(err_raw) {
+            if err_raw != "null" and err_raw != "" {
+                let clip = if err_raw.len() > 240 { err_raw[..240] } else { err_raw }
+                return Err(f"sse_provider_error: {clip}")
+            }
+        }
+        Err(_) {}
+    }
+    let kind = match json_get_str(trimmed, "type") {
+        Ok(k) => k
+        Err(_) => ev_name
+    }
+    if kind == "error" {
+        let clip = if trimmed.len() > 240 { trimmed[..240] } else { trimmed }
+        return Err(f"sse_provider_error: {clip}")
+    }
+    if kind == "message_stop" or ev_name == "message_stop" {
+        acc.saw_message_stop = true
+        return Ok(false)
+    }
+    if kind == "message_start" {
+        match json_get_raw(trimmed, "message") {
+            Ok(msg) {
+                match json_get_raw(msg, "usage") {
+                    Ok(u) {
+                        acc.input_tokens = match json_get_i64(u, "input_tokens") { Ok(v) => v, Err(_) => acc.input_tokens }
+                        acc.cache_read_tokens = match json_get_i64(u, "cache_read_input_tokens") { Ok(v) => v, Err(_) => acc.cache_read_tokens }
+                        acc.cache_write_tokens = match json_get_i64(u, "cache_creation_input_tokens") { Ok(v) => v, Err(_) => acc.cache_write_tokens }
+                    }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+        return Ok(false)
+    }
+    if kind == "content_block_start" {
+        let idx = match json_get_i64(trimmed, "index") { Ok(v) => max(v, 0), Err(_) => 0 }
+        while acc.block_types.len() <= idx {
+            acc.block_types.push("")
+            acc.block_ids.push("")
+            acc.block_names.push("")
+            acc.block_texts.push("")
+        }
+        match json_get_raw(trimmed, "content_block") {
+            Ok(cb) {
+                let btype = match json_get_str(cb, "type") { Ok(s) => s, Err(_) => "" }
+                acc.block_types[idx] = btype
+                if btype == "tool_use" {
+                    acc.block_ids[idx] = match json_get_str(cb, "id") { Ok(s) => s, Err(_) => f"tu_{idx}" }
+                    acc.block_names[idx] = match json_get_str(cb, "name") { Ok(s) => s, Err(_) => "" }
+                    return Ok(true)
+                }
+                if btype == "text" {
+                    let t = match json_get_str(cb, "text") { Ok(s) => s, Err(_) => "" }
+                    if t != "" {
+                        acc.block_texts[idx] = acc.block_texts[idx] + t
+                        return Ok(true)
+                    }
+                }
+            }
+            Err(_) {}
+        }
+        return Ok(false)
+    }
+    if kind == "content_block_delta" {
+        let idx = match json_get_i64(trimmed, "index") { Ok(v) => max(v, 0), Err(_) => 0 }
+        while acc.block_types.len() <= idx {
+            acc.block_types.push("text")
+            acc.block_ids.push("")
+            acc.block_names.push("")
+            acc.block_texts.push("")
+        }
+        match json_get_raw(trimmed, "delta") {
+            Ok(d) {
+                let dtype = match json_get_str(d, "type") { Ok(s) => s, Err(_) => "" }
+                if dtype == "text_delta" {
+                    let t = match json_get_str(d, "text") { Ok(s) => s, Err(_) => "" }
+                    if t != "" {
+                        acc.block_texts[idx] = acc.block_texts[idx] + t
+                        return Ok(true)
+                    }
+                } else if dtype == "input_json_delta" {
+                    let pj = match json_get_str(d, "partial_json") { Ok(s) => s, Err(_) => "" }
+                    if pj != "" {
+                        acc.block_texts[idx] = acc.block_texts[idx] + pj
+                        return Ok(true)
+                    }
+                } else if dtype == "thinking_delta" {
+                    let th = match json_get_str(d, "thinking") { Ok(s) => s, Err(_) => "" }
+                    if th != "" {
+                        return Ok(true)
+                    }
+                }
+            }
+            Err(_) {}
+        }
+        return Ok(false)
+    }
+    if kind == "message_delta" {
+        match json_get_raw(trimmed, "delta") {
+            Ok(d) {
+                match json_get_str(d, "stop_reason") {
+                    Ok(sr) {
+                        if sr != "" and sr != "null" {
+                            acc.stop_reason = sr
+                            acc.saw_stop_reason = true
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+        match json_get_raw(trimmed, "usage") {
+            Ok(u) {
+                match json_get_i64(u, "output_tokens") {
+                    Ok(v) { acc.output_tokens = v }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+        return Ok(false)
+    }
+    return Ok(false)
+}
+
+fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms: i64, total_ms: i64) -> Result<ProviderResponse, str> {
+    if not acc.saw_message_stop and not acc.saw_stop_reason {
+        return Err("sse_incomplete: anthropic stream ended without message_stop or stop_reason")
+    }
+    let text_buf = StrBuf.new(256)
+    let raw_buf = StrBuf.new(512)
+    raw_buf.push("[")
+    let mut calls: [ToolCall] = []
+    let mut emitted: i64 = 0
+    let mut i: i64 = 0
+    while i < acc.block_types.len() {
+        let bt = acc.block_types[i]
+        if bt == "text" {
+            let txt = acc.block_texts[i]
+            if text_buf.len() > 0 {
+                text_buf.push("\n")
+            }
+            text_buf.push(txt)
+            if emitted > 0 {
+                raw_buf.push(",")
+            }
+            raw_buf.push("{\"type\":\"text\",\"text\":")
+            raw_buf.push(json_escape(txt))
+            raw_buf.push("}")
+            emitted += 1
+        } else if bt == "tool_use" {
+            let cid = acc.block_ids[i]
+            let cname = acc.block_names[i]
+            let raw_in = if acc.block_texts[i] != "" { acc.block_texts[i] } else { "{}" }
+            if not json_valid(raw_in) {
+                if acc.stop_reason == "max_tokens" or acc.stop_reason == "length" {
+                    i += 1
+                    continue
+                }
+                return Err(f"sse_incomplete: malformed tool_use input JSON for `{cname}`")
+            }
+            calls.push(ToolCall(id: cid, name: cname, input_json: raw_in))
+            if emitted > 0 {
+                raw_buf.push(",")
+            }
+            raw_buf.push("{\"type\":\"tool_use\",\"id\":")
+            raw_buf.push(json_escape(cid))
+            raw_buf.push(",\"name\":")
+            raw_buf.push(json_escape(cname))
+            raw_buf.push(",\"input\":")
+            raw_buf.push(raw_in)
+            raw_buf.push("}")
+            emitted += 1
+        }
+        i += 1
+    }
+    raw_buf.push("]")
+    let eff_stop = if acc.stop_reason != "" { acc.stop_reason } else if calls.len() > 0 { "tool_use" } else { "end_turn" }
+    let safe_in = clamp(acc.input_tokens, 0, 100000000)
+    let safe_out = clamp(acc.output_tokens, 0, 100000000)
+    let safe_cr = clamp(acc.cache_read_tokens, 0, 100000000)
+    let safe_cw = clamp(acc.cache_write_tokens, 0, 100000000)
+    let safe_dec = if decode_ms > 0 { decode_ms } else { 1 }
+    let hit_pct = compute_anthropic_cache_hit_pct(safe_in, safe_cr, safe_cw)
+    let tps = compute_decode_tps(safe_out, safe_dec)
+    return Ok(ProviderResponse(
+        stop_reason: eff_stop,
+        assistant_text: text_buf.to_str(),
+        tool_calls: calls,
+        raw_content_json: raw_buf.to_str(),
+        usage: TokenUsage(
+            input_tokens: safe_in,
+            output_tokens: safe_out,
+            cache_read_tokens: safe_cr,
+            cache_write_tokens: safe_cw
+        ),
+        http_status: 200,
+        request_bytes: 0,
+        start_ms: 0,
+        end_ms: 0,
+        ttft_ms: max(ttft_ms, 0),
+        decode_ms: safe_dec,
+        total_ms: max(total_ms, 1),
+        decode_tps: tps,
+        cache_hit_pct: hit_pct,
+        provider_name: "Anthropic",
+        was_streamed: true,
+        reasoning_chunks: 0,
+        reasoning_chars: 0
+    ))
+}
+
+fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
+    if not json_valid(body) {
+        return Err("provider: invalid json response")
+    }
+    match json_get_raw(body, "error") {
+        Ok(err_raw) {
+            if err_raw != "null" and err_raw != "" {
+                return Err(f"provider_error: {err_raw}")
+            }
+        }
+        Err(_) {}
+    }
+    let stop_reason = match json_get_str(body, "stop_reason") {
+        Ok(s) => s
+        Err(_) => "end_turn"
+    }
+    let raw_content = json_get_raw(body, "content")?
+    let blocks = json_array_items(raw_content)?
+
+    let text_buf = StrBuf.new(256)
+    let mut calls: [ToolCall] = []
+    for blk in blocks {
+        let kind = match json_get_str(blk, "type") {
+            Ok(k) => k
+            Err(_) => continue
+        }
+        if kind == "text" {
+            match json_get_str(blk, "text") {
+                Ok(t) {
+                    if text_buf.len() > 0 {
+                        text_buf.push("\n")
+                    }
+                    text_buf.push(t)
+                }
+                Err(_) {}
+            }
+        } else if kind == "tool_use" {
+            let id = json_get_str(blk, "id")?
+            let name = json_get_str(blk, "name")?
+            let input_json = match json_get_raw(blk, "input") {
+                Ok(r) => r
+                Err(_) => "{}"
+            }
+            calls.push(ToolCall(id: id, name: name, input_json: input_json))
+        }
+    }
+
+    let mut inp: i64 = 0
+    let mut outp: i64 = 0
+    let mut cr: i64 = 0
+    let mut cw: i64 = 0
+    match json_get_raw(body, "usage") {
+        Ok(u) {
+            inp = match json_get_i64(u, "input_tokens") { Ok(v) => v, Err(_) => 0 }
+            outp = match json_get_i64(u, "output_tokens") { Ok(v) => v, Err(_) => 0 }
+            cr = match json_get_i64(u, "cache_read_input_tokens") { Ok(v) => v, Err(_) => 0 }
+            cw = match json_get_i64(u, "cache_creation_input_tokens") { Ok(v) => v, Err(_) => 0 }
+        }
+        Err(_) {}
+    }
+
+    let safe_in = clamp(inp, 0, 100000000)
+    let safe_out = clamp(outp, 0, 100000000)
+    let safe_cr = clamp(cr, 0, 100000000)
+    let safe_cw = clamp(cw, 0, 100000000)
+    let hit_pct = compute_anthropic_cache_hit_pct(safe_in, safe_cr, safe_cw)
+
+    return Ok(ProviderResponse(
+        stop_reason: stop_reason,
+        assistant_text: text_buf.to_str(),
+        tool_calls: calls,
+        raw_content_json: raw_content,
+        usage: TokenUsage(
+            input_tokens: safe_in,
+            output_tokens: safe_out,
+            cache_read_tokens: safe_cr,
+            cache_write_tokens: safe_cw
+        ),
+        http_status: 200,
+        request_bytes: 0,
+        start_ms: 0,
+        end_ms: 0,
+        ttft_ms: 0,
+        decode_ms: 1,
+        total_ms: 1,
+        decode_tps: 0,
+        cache_hit_pct: hit_pct,
+        provider_name: "Anthropic",
+        was_streamed: false,
+        reasoning_chunks: 0,
+        reasoning_chars: 0
+    ))
+}
+
+fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
+    if not json_valid(body) {
+        return Err("provider: invalid openai json response")
+    }
+    match json_get_raw(body, "error") {
+        Ok(err_raw) {
+            if err_raw != "null" and err_raw != "" {
+                return Err(f"provider_error: {err_raw}")
+            }
+        }
+        Err(_) {}
+    }
+    let prov = match json_get_str(body, "provider") {
+        Ok(p) => p
+        Err(_) => ""
+    }
+    let choices_raw = json_get_raw(body, "choices")?
+    let choices = json_array_items(choices_raw)?
+    if choices.len() == 0 {
+        return Err("provider: empty choices")
+    }
+    let choice0 = choices[0]
+    let stop_reason = match json_get_str(choice0, "finish_reason") {
+        Ok(s) => s
+        Err(_) => "stop"
+    }
+    let msg = json_get_raw(choice0, "message")?
+    let assistant_text = match json_get_str(msg, "content") {
+        Ok(s) => s
+        Err(_) => ""
+    }
+    let mut calls: [ToolCall] = []
+    let mut truncated_tc = false
+    match json_get_raw(msg, "tool_calls") {
+        Ok(tcs_raw) {
+            match json_array_items(tcs_raw) {
+                Ok(tcs) {
+                    for tc in tcs {
+                        let id = match json_get_str(tc, "id") { Ok(s) => s, Err(_) => "call_0" }
+                        let fn_obj = json_get_raw(tc, "function")?
+                        let name = json_get_str(fn_obj, "name")?
+                        let args_str = match json_get_str(fn_obj, "arguments") {
+                            Ok(s) => s
+                            Err(_) => "{}"
+                        }
+                        if stop_reason == "length" and not json_valid(args_str) {
+                            truncated_tc = true
+                            break
+                        }
+                        calls.push(ToolCall(id: id, name: name, input_json: args_str))
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    if truncated_tc {
+        calls = []
+    }
+
+    let mut inp: i64 = 0
+    let mut outp: i64 = 0
+    let mut cr: i64 = 0
+    match json_get_raw(body, "usage") {
+        Ok(u) {
+            inp = match json_get_i64(u, "prompt_tokens") { Ok(v) => v, Err(_) => 0 }
+            outp = match json_get_i64(u, "completion_tokens") { Ok(v) => v, Err(_) => 0 }
+            match json_get_raw(u, "prompt_tokens_details") {
+                Ok(d) {
+                    cr = match json_get_i64(d, "cached_tokens") { Ok(v) => v, Err(_) => 0 }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+
+    let safe_in = clamp(inp, 0, 100000000)
+    let safe_out = clamp(outp, 0, 100000000)
+    let safe_cr = clamp(cr, 0, 100000000)
+    let hit_pct = compute_openai_cache_hit_pct(safe_in, safe_cr)
+
+    return Ok(ProviderResponse(
+        stop_reason: stop_reason,
+        assistant_text: assistant_text,
+        tool_calls: calls,
+        raw_content_json: msg,
+        usage: TokenUsage(
+            input_tokens: safe_in,
+            output_tokens: safe_out,
+            cache_read_tokens: safe_cr,
+            cache_write_tokens: 0
+        ),
+        http_status: 200,
+        request_bytes: 0,
+        start_ms: 0,
+        end_ms: 0,
+        ttft_ms: 0,
+        decode_ms: 1,
+        total_ms: 1,
+        decode_tps: 0,
+        cache_hit_pct: hit_pct,
+        provider_name: prov,
+        was_streamed: false,
+        reasoning_chunks: 0,
+        reasoning_chars: 0
+    ))
+}
+
+fn is_openai_endpoint(api_url: str) -> bool {
+    return api_url.contains("/chat/completions")
+}
+
+priv fn read_stream_all_text_deadline(stream: http.StreamResponse, deadline_ms: i64) -> Result<str, str> needs { net, clock } {
+    let mut buf: [u8] = []
+    while true {
+        let rem = deadline_ms - now_ms()
+        if rem <= 0 {
+            return Err("request_deadline_exceeded")
+        }
+        let chunk = stream.read_chunk(8192, rem)?
+        if chunk.len() == 0 {
+            break
+        }
+        let mut i: i64 = 0
+        while i < chunk.len() {
+            buf.push(chunk[i])
+            i += 1
+        }
+    }
+    return bytes_to_str(buf)
+}
+
+priv fn execute_provider_http(
+    api_url: str,
+    api_key: str,
+    payload: str,
+    use_openai: bool,
+    timeout_ms: i64
+) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
+    let eff_timeout = if timeout_ms <= 0 { 60000 } else { timeout_ms }
+    let req_bytes = payload.len()
+
+    let headers: Map<str, str> = {}
+    headers.set("content-type", "application/json")
+    headers.set("accept", "text/event-stream, application/json")
+    if use_openai {
+        if api_key != "" {
+            headers.set("authorization", f"Bearer {api_key}")
+        }
+    } else {
+        if api_key != "" {
+            headers.set("x-api-key", api_key)
+        }
+        headers.set("anthropic-version", "2023-06-01")
+        headers.set("anthropic-beta", "prompt-caching-2024-07-31")
+    }
+
+    let t0 = now_ms()
+    let deadline_ms = t0 + eff_timeout
+    let mut stream = match http.open_stream("POST", api_url, headers, payload, eff_timeout) {
+        Ok(s) => s
+        Err(e) => return Err(ProviderError(
+            kind: "ambiguous_transport",
+            http_status: 0,
+            retry_after_ms: 0,
+            confirmed_pre_gen: false,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: now_ms(),
+            provider_name: "",
+            message: f"transport_open_error: {e}"
+        ))
+    }
+    defer stream.close()
+
+    if stream.status < 200 or stream.status >= 300 {
+        let ra_hdr = stream.header("retry-after")
+        let err_deadline = min(deadline_ms, now_ms() + 5000)
+        let err_body = match read_stream_all_text_deadline(stream, err_deadline) {
+            Ok(s) => s
+            Err(_) => ""
+        }
+        return Err(classify_http_error(stream.status, ra_hdr, err_body, req_bytes, t0, now_ms()))
+    }
+
+    let ctype = stream.header("content-type").to_lower()
+    if ctype.contains("text/event-stream") {
+        let mut first_token_ms: i64 = -1
+        if use_openai {
+            let mut acc = openai_stream_acc_new()
+            while true {
+                let rem = deadline_ms - now_ms()
+                if rem <= 0 {
+                    return Err(ProviderError(
+                        kind: "ambiguous_transport",
+                        http_status: stream.status,
+                        retry_after_ms: 0,
+                        confirmed_pre_gen: false,
+                        request_bytes: req_bytes,
+                        start_ms: t0,
+                        end_ms: now_ms(),
+                        provider_name: acc.provider_name,
+                        message: "request_deadline_exceeded"
+                    ))
+                }
+                let maybe_ev = match stream.next_sse(rem) {
+                    Ok(ev) => ev
+                    Err(e) => return Err(ProviderError(
+                        kind: "ambiguous_transport",
+                        http_status: stream.status,
+                        retry_after_ms: 0,
+                        confirmed_pre_gen: false,
+                        request_bytes: req_bytes,
+                        start_ms: t0,
+                        end_ms: now_ms(),
+                        provider_name: acc.provider_name,
+                        message: f"sse_read_error: {e}"
+                    ))
+                }
+                match maybe_ev {
+                    None => break
+                    Some(ev) {
+                        if ev.event == "error" {
+                            let ev_prov = if acc.provider_name != "" { acc.provider_name } else { extract_error_provider_name(ev.data) }
+                            return Err(ProviderError(
+                                kind: "ambiguous_transport",
+                                http_status: stream.status,
+                                retry_after_ms: 0,
+                                confirmed_pre_gen: false,
+                                request_bytes: req_bytes,
+                                start_ms: t0,
+                                end_ms: now_ms(),
+                                provider_name: ev_prov,
+                                message: f"sse_event_error: {ev.data}"
+                            ))
+                        }
+                        let d = ev.data.trim()
+                        match openai_stream_acc_feed(mut acc, d) {
+                            Err(feed_err) {
+                                let ev_prov = if acc.provider_name != "" { acc.provider_name } else { extract_error_provider_name(d) }
+                                return Err(ProviderError(
+                                    kind: "ambiguous_transport",
+                                    http_status: stream.status,
+                                    retry_after_ms: 0,
+                                    confirmed_pre_gen: false,
+                                    request_bytes: req_bytes,
+                                    start_ms: t0,
+                                    end_ms: now_ms(),
+                                    provider_name: ev_prov,
+                                    message: feed_err
+                                ))
+                            }
+                            Ok(got_tok) {
+                                if got_tok and first_token_ms < 0 {
+                                    first_token_ms = now_ms()
+                                }
+                            }
+                        }
+                        if acc.saw_done {
+                            break
+                        }
+                    }
+                }
+            }
+            let end_ms = now_ms()
+            let total_ms = max(end_ms - t0, 1)
+            let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
+            let decode_ms = if first_token_ms >= 0 { max(end_ms - first_token_ms, 1) } else { 1 }
+            let mut resp = match openai_stream_acc_finish(acc, ttft_ms, decode_ms, total_ms) {
+                Ok(r) => r
+                Err(fin_err) => return Err(ProviderError(
+                    kind: "ambiguous_transport",
+                    http_status: stream.status,
+                    retry_after_ms: 0,
+                    confirmed_pre_gen: false,
+                    request_bytes: req_bytes,
+                    start_ms: t0,
+                    end_ms: end_ms,
+                    provider_name: acc.provider_name,
+                    message: fin_err
+                ))
+            }
+            resp.http_status = stream.status
+            resp.request_bytes = req_bytes
+            resp.start_ms = t0
+            resp.end_ms = end_ms
+            return Ok(resp)
+        } else {
+            let mut acc = anthropic_stream_acc_new()
+            while true {
+                let rem = deadline_ms - now_ms()
+                if rem <= 0 {
+                    return Err(ProviderError(
+                        kind: "ambiguous_transport",
+                        http_status: stream.status,
+                        retry_after_ms: 0,
+                        confirmed_pre_gen: false,
+                        request_bytes: req_bytes,
+                        start_ms: t0,
+                        end_ms: now_ms(),
+                        provider_name: "Anthropic",
+                        message: "request_deadline_exceeded"
+                    ))
+                }
+                let maybe_ev = match stream.next_sse(rem) {
+                    Ok(ev) => ev
+                    Err(e) => return Err(ProviderError(
+                        kind: "ambiguous_transport",
+                        http_status: stream.status,
+                        retry_after_ms: 0,
+                        confirmed_pre_gen: false,
+                        request_bytes: req_bytes,
+                        start_ms: t0,
+                        end_ms: now_ms(),
+                        provider_name: "Anthropic",
+                        message: f"sse_read_error: {e}"
+                    ))
+                }
+                match maybe_ev {
+                    None => break
+                    Some(ev) {
+                        match anthropic_stream_acc_feed(mut acc, ev.event, ev.data) {
+                            Err(feed_err) => return Err(ProviderError(
+                                kind: "ambiguous_transport",
+                                http_status: stream.status,
+                                retry_after_ms: 0,
+                                confirmed_pre_gen: false,
+                                request_bytes: req_bytes,
+                                start_ms: t0,
+                                end_ms: now_ms(),
+                                provider_name: "Anthropic",
+                                message: feed_err
+                            ))
+                            Ok(got_tok) {
+                                if got_tok and first_token_ms < 0 {
+                                    first_token_ms = now_ms()
+                                }
+                            }
+                        }
+                        if acc.saw_message_stop {
+                            break
+                        }
+                    }
+                }
+            }
+            let end_ms = now_ms()
+            let total_ms = max(end_ms - t0, 1)
+            let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
+            let decode_ms = if first_token_ms >= 0 { max(end_ms - first_token_ms, 1) } else { 1 }
+            let mut resp = match anthropic_stream_acc_finish(acc, ttft_ms, decode_ms, total_ms) {
+                Ok(r) => r
+                Err(fin_err) => return Err(ProviderError(
+                    kind: "ambiguous_transport",
+                    http_status: stream.status,
+                    retry_after_ms: 0,
+                    confirmed_pre_gen: false,
+                    request_bytes: req_bytes,
+                    start_ms: t0,
+                    end_ms: end_ms,
+                    provider_name: "Anthropic",
+                    message: fin_err
+                ))
+            }
+            resp.http_status = stream.status
+            resp.request_bytes = req_bytes
+            resp.start_ms = t0
+            resp.end_ms = end_ms
+            return Ok(resp)
+        }
+    }
+
+    let resp_body = match read_stream_all_text_deadline(stream, deadline_ms) {
+        Ok(b) => b
+        Err(e) => return Err(ProviderError(
+            kind: "ambiguous_transport",
+            http_status: stream.status,
+            retry_after_ms: 0,
+            confirmed_pre_gen: false,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: now_ms(),
+            provider_name: "",
+            message: f"body_read_error: {e}"
+        ))
+    }
+    let end_ms = now_ms()
+    let total_ms = max(end_ms - t0, 1)
+    let parse_res = if use_openai {
+        parse_openai_response(resp_body)
+    } else {
+        parse_anthropic_response(resp_body)
+    }
+    let mut parsed = match parse_res {
+        Ok(p) => p
+        Err(e) => return Err(ProviderError(
+            kind: "ambiguous_transport",
+            http_status: stream.status,
+            retry_after_ms: 0,
+            confirmed_pre_gen: false,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: end_ms,
+            provider_name: extract_error_provider_name(resp_body),
+            message: e
+        ))
+    }
+    parsed.http_status = stream.status
+    parsed.request_bytes = req_bytes
+    parsed.start_ms = t0
+    parsed.end_ms = end_ms
+    parsed.ttft_ms = total_ms
+    parsed.decode_ms = total_ms
+    parsed.total_ms = total_ms
+    parsed.decode_tps = compute_decode_tps(parsed.usage.output_tokens, total_ms)
+    parsed.was_streamed = false
+    return Ok(parsed)
+}
+
+fn call_provider_with_ignore(
+    api_url: str,
+    api_key: str,
+    model: str,
+    messages_json: [str],
+    max_tokens: i64,
+    timeout_ms: i64,
+    provider_ignore: [str]
+) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
+    let eff_max_tokens = if max_tokens <= 0 { 16384 } else { max_tokens }
+    let use_openai = is_openai_endpoint(api_url)
+    let payload = if use_openai {
+        build_openai_request_with_ignore(model, eff_max_tokens, messages_json, true, provider_ignore)
+    } else {
+        build_anthropic_request_ex(model, eff_max_tokens, messages_json, true)
+    }
+    return execute_provider_http(api_url, api_key, payload, use_openai, timeout_ms)
+}
+
+fn call_provider_raw_chat(
+    api_url: str,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: i64,
+    timeout_ms: i64,
+    provider_ignore: [str]
+) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
+    let eff_max_tokens = if max_tokens <= 0 { 1024 } else { max_tokens }
+    let use_openai = is_openai_endpoint(api_url)
+    let payload = if use_openai {
+        build_openai_raw_chat_request(model, system_prompt, user_prompt, eff_max_tokens, provider_ignore)
+    } else {
+        build_anthropic_raw_chat_request(model, system_prompt, user_prompt, eff_max_tokens)
+    }
+    return execute_provider_http(api_url, api_key, payload, use_openai, timeout_ms)
+}
+
+fn call_provider_ex(
+    api_url: str,
+    api_key: str,
+    model: str,
+    messages_json: [str],
+    max_tokens: i64,
+    timeout_ms: i64
+) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
+    let empty: [str] = []
+    return call_provider_with_ignore(api_url, api_key, model, messages_json, max_tokens, timeout_ms, empty)
+}
+
+fn call_provider(api_url: str, api_key: str, model: str, messages_json: [str], timeout_ms: i64) -> Result<ProviderResponse, str> needs { net, clock } {
+    return match call_provider_ex(api_url, api_key, model, messages_json, 16384, timeout_ms) {
+        Ok(r) => Ok(r)
+        Err(e) => Err(f"{e.kind}: {e.message}")
+    }
+}

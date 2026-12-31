@@ -1,0 +1,546 @@
+import budget
+
+struct PermitPool {
+    max_workers: i64
+    active_workers: i64
+    max_provider_inflight: i64
+    provider_inflight: i64
+    max_build_permits: i64
+    build_inflight: i64
+    refinery_busy: bool
+    invariant max_workers > 0 and active_workers >= 0 and active_workers <= max_workers and max_provider_inflight > 0 and provider_inflight >= 0 and provider_inflight <= max_provider_inflight and max_build_permits > 0 and build_inflight >= 0 and build_inflight <= max_build_permits
+}
+
+fn permit_pool_new(max_workers: i64, max_provider_inflight: i64, max_build_permits: i64) -> Result<PermitPool, str> {
+    if max_workers <= 0 or max_provider_inflight <= 0 or max_build_permits <= 0 {
+        return Err("coordinator: permit limits must be > 0")
+    }
+    return Ok(PermitPool(
+        max_workers: max_workers,
+        active_workers: 0,
+        max_provider_inflight: max_provider_inflight,
+        provider_inflight: 0,
+        max_build_permits: max_build_permits,
+        build_inflight: 0,
+        refinery_busy: false
+    ))
+}
+
+fn try_acquire_worker(mut p: PermitPool) -> bool {
+    ensures result => p.active_workers == old(p.active_workers) + 1
+    ensures not result => p.active_workers == old(p.active_workers)
+    if p.active_workers >= p.max_workers {
+        return false
+    }
+    p.active_workers = p.active_workers + 1
+    return true
+}
+
+fn release_worker(mut p: PermitPool) {
+    requires p.active_workers > 0
+    ensures p.active_workers == old(p.active_workers) - 1
+    p.active_workers = p.active_workers - 1
+}
+
+fn try_acquire_provider(mut p: PermitPool) -> bool {
+    ensures result => p.provider_inflight == old(p.provider_inflight) + 1
+    ensures not result => p.provider_inflight == old(p.provider_inflight)
+    if p.provider_inflight >= p.max_provider_inflight {
+        return false
+    }
+    p.provider_inflight = p.provider_inflight + 1
+    return true
+}
+
+fn release_provider(mut p: PermitPool) {
+    requires p.provider_inflight > 0
+    ensures p.provider_inflight == old(p.provider_inflight) - 1
+    p.provider_inflight = p.provider_inflight - 1
+}
+
+fn try_acquire_build(mut p: PermitPool) -> bool {
+    ensures result => p.build_inflight == old(p.build_inflight) + 1
+    ensures not result => p.build_inflight == old(p.build_inflight)
+    if p.build_inflight >= p.max_build_permits {
+        return false
+    }
+    p.build_inflight = p.build_inflight + 1
+    return true
+}
+
+fn release_build(mut p: PermitPool) {
+    requires p.build_inflight > 0
+    ensures p.build_inflight == old(p.build_inflight) - 1
+    p.build_inflight = p.build_inflight - 1
+}
+
+fn try_acquire_refinery(mut p: PermitPool) -> bool {
+    ensures result => p.refinery_busy and not old(p.refinery_busy)
+    ensures not result => p.refinery_busy == old(p.refinery_busy)
+    if p.refinery_busy {
+        return false
+    }
+    p.refinery_busy = true
+    return true
+}
+
+fn release_refinery(mut p: PermitPool) {
+    ensures not p.refinery_busy
+    p.refinery_busy = false
+}
+
+struct Coordinator {
+    budget: Budget
+    permits: PermitPool
+    next_session_id: i64
+    total_merges_ok: i64
+    total_merges_failed: i64
+    total_ambiguous_forfeits: i64
+    total_forfeited_units: i64
+    total_refunds: i64
+    refinery_poisoned: bool
+    poison_reason: str
+}
+
+struct CoordinatorSnapshot {
+    cap_units: i64
+    spent_units: i64
+    overrun_units: i64
+    total_spent_units: i64
+    reserved_units: i64
+    remaining_units: i64
+    turns_used: i64
+    active_workers: i64
+    provider_inflight: i64
+    build_inflight: i64
+    total_merges_ok: i64
+    total_merges_failed: i64
+    total_ambiguous_forfeits: i64
+    total_forfeited_units: i64
+    total_refunds: i64
+    refinery_poisoned: bool
+    poison_reason: str
+}
+
+struct TeamTask {
+    id: str
+    @json("role", default: "default")
+    role: str
+    prompt: str
+    @json("owned_files", default: [])
+    owned_files: [str]
+    @json("allow_noop", default: false)
+    allow_noop: bool
+    @json("resume_worktree", default: "")
+    resume_worktree: str
+    @json("extra_turns", default: 0)
+    extra_turns: i64
+}
+
+struct TeamRecipe {
+    @json("repo_dir", default: ".")
+    repo_dir: str
+    @json("max_workers", default: 4)
+    max_workers: i64
+    @json("max_provider_inflight", default: 0)
+    max_provider_inflight: i64
+    @json("max_build_permits", default: 2)
+    max_build_permits: i64
+    @json("budget_micro_usd", default: 50000)
+    budget_micro_usd: i64
+    @json("max_turns_per_worker", default: 12)
+    max_turns_per_worker: i64
+    @json("max_tokens", default: 16384)
+    max_tokens: i64
+    @json("verify_cmd", default: "")
+    verify_cmd: str
+    @json("roles", default: {})
+    roles: Map<str, str>
+    @json("provider_ignore", default: [])
+    provider_ignore: [str]
+    @json("peer_review", default: false)
+    peer_review: bool
+    @json("budget_wait_timeout_ms", default: 30000)
+    budget_wait_timeout_ms: i64
+    @json("watchdog_ms", default: 15000)
+    watchdog_ms: i64
+    @json("resume_worktree", default: "")
+    resume_worktree: str
+    @json("extra_turns", default: 0)
+    extra_turns: i64
+    tasks: [TeamTask]
+}
+
+fn resolve_task_model(roles: Map<str, str>, role: str, cli_model: str) -> str {
+    if role != "" {
+        match roles.get(role) {
+            Some(m) {
+                if m.trim() != "" {
+                    return m.trim()
+                }
+            }
+            None {}
+        }
+    }
+    match roles.get("default") {
+        Some(m) {
+            if m.trim() != "" {
+                return m.trim()
+            }
+        }
+        None {}
+    }
+    return cli_model
+}
+
+fn parse_team_recipe(raw_json: str) -> Result<TeamRecipe, str> {
+    let recipe = json_decode<TeamRecipe>(raw_json)?
+    if recipe.tasks.len() == 0 {
+        return Err("recipe: tasks list cannot be empty")
+    }
+    if recipe.max_workers <= 0 or recipe.max_build_permits <= 0 {
+        return Err("recipe: worker and build limits must be > 0")
+    }
+    if recipe.max_provider_inflight < 0 {
+        return Err("recipe: max_provider_inflight must be >= 0")
+    }
+    if recipe.budget_micro_usd < 0 {
+        return Err("recipe: budget_micro_usd must be >= 0")
+    }
+    if recipe.max_tokens < 0 {
+        return Err("recipe: max_tokens must be >= 0")
+    }
+    return Ok(recipe)
+}
+
+fn coordinator_new(
+    budget_cap_units: i64,
+    max_total_turns: i64,
+    max_workers: i64,
+    max_provider_inflight: i64,
+    max_build_permits: i64
+) -> Result<Mutex<Coordinator>, str> {
+    let b = match budget_new(budget_cap_units, max_total_turns) {
+        Ok(v) => v
+        Err(code) => return Err(budget_err_msg(code))
+    }
+    let p = permit_pool_new(max_workers, max_provider_inflight, max_build_permits)?
+    return Ok(Mutex.new(Coordinator(
+        budget: b,
+        permits: p,
+        next_session_id: 0,
+        total_merges_ok: 0,
+        total_merges_failed: 0,
+        total_ambiguous_forfeits: 0,
+        total_forfeited_units: 0,
+        total_refunds: 0,
+        refinery_poisoned: false,
+        poison_reason: ""
+    )))
+}
+
+fn coord_acquire_worker(coord: Mutex<Coordinator>) -> i64 needs { clock } {
+    let t0 = now_ms()
+    while true {
+        let mut got = false
+        lock coord as mut c {
+            got = try_acquire_worker(mut c.permits)
+        }
+        if got {
+            return max(now_ms() - t0, 0)
+        }
+        sleep_ms(5)
+    }
+    return 0
+}
+
+fn coord_release_worker(coord: Mutex<Coordinator>) {
+    lock coord as mut c {
+        if c.permits.active_workers > 0 {
+            release_worker(mut c.permits)
+        }
+    }
+}
+
+fn coord_acquire_provider_turn_ex(
+    coord: Mutex<Coordinator>,
+    want_hold: i64,
+    budget_wait_timeout_ms: i64
+) -> Result<(TurnLease, i64, i64), str> needs { clock } {
+    if want_hold <= 0 {
+        return Err("invalid_lease_hold")
+    }
+    let eff_wait_limit = if budget_wait_timeout_ms <= 0 { 30000 } else { budget_wait_timeout_ms }
+    let t0 = now_ms()
+    let mut budget_wait_start: i64 = -1
+    while true {
+        let mut acquired = false
+        let mut waiting_inflight_budget = false
+        let mut err_msg = ""
+        let mut sid: i64 = 0
+        let mut hold: i64 = 0
+        lock coord as mut c {
+            if c.budget.turns_used >= c.budget.max_turns {
+                err_msg = "max_turns_reached"
+            } else {
+                match compute_turn_hold(c.budget, want_hold) {
+                    Err(code) {
+                        if code == 6 {
+                            waiting_inflight_budget = true
+                        } else {
+                            err_msg = budget_err_msg(code)
+                        }
+                    }
+                    Ok(h) {
+                        if c.permits.provider_inflight < c.permits.max_provider_inflight {
+                            match reserve_turn(mut c.budget, h) {
+                                Ok(_) {
+                                    let _ = try_acquire_provider(mut c.permits)
+                                    c.next_session_id = c.next_session_id + 1
+                                    sid = c.next_session_id
+                                    hold = h
+                                    acquired = true
+                                }
+                                Err(code) {
+                                    err_msg = budget_err_msg(code)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if err_msg != "" {
+            return Err(err_msg)
+        }
+        if acquired {
+            let wait_ms = max(now_ms() - t0, 0)
+            if hold <= 0 {
+                return Err("invalid_lease_hold")
+            }
+            return Ok((open_turn_lease(sid, hold), wait_ms, hold))
+        }
+        if waiting_inflight_budget {
+            let now = now_ms()
+            if budget_wait_start < 0 {
+                budget_wait_start = now
+            }
+            if now - budget_wait_start >= eff_wait_limit {
+                return Err("budget_exhausted")
+            }
+        } else {
+            budget_wait_start = -1
+        }
+        sleep_ms(5)
+    }
+    return Err("coordinator: unreachable")
+}
+
+fn coord_acquire_provider_turn(coord: Mutex<Coordinator>, want_hold: i64) -> Result<(TurnLease, i64), str> needs { clock } {
+    let (lease, wait_ms, _) = coord_acquire_provider_turn_ex(coord, want_hold, 30000)?
+    return Ok((lease, wait_ms))
+}
+
+fn coord_settle_provider_turn_ex(
+    coord: Mutex<Coordinator>,
+    move lease: TurnLease,
+    actual_units: i64,
+    ambiguous_failed_after_send: bool
+) -> Result<(i64, i64, i64), str> {
+    let hold = lease.hold_cents
+    let mut rem_out: i64 = 0
+    let mut overrun_out: i64 = 0
+    let mut forfeited_out: i64 = 0
+    let mut err_code: i64 = 0
+    lock coord as mut c {
+        if c.permits.provider_inflight > 0 {
+            release_provider(mut c.permits)
+        }
+        if ambiguous_failed_after_send {
+            c.total_ambiguous_forfeits = c.total_ambiguous_forfeits + 1
+            c.total_forfeited_units = c.total_forfeited_units + hold
+            forfeited_out = hold
+            match forfeit_turn_lease(move lease, mut c.budget) {
+                Ok(rem) { rem_out = rem }
+                Err(code) { err_code = code }
+            }
+        } else {
+            match settle_turn_lease(move lease, mut c.budget, actual_units) {
+                Ok(pair) {
+                    let (rem, over) = pair
+                    rem_out = rem
+                    overrun_out = over
+                }
+                Err(code) { err_code = code }
+            }
+        }
+    }
+    if err_code != 0 {
+        return Err(budget_err_msg(err_code))
+    }
+    return Ok((rem_out, overrun_out, forfeited_out))
+}
+
+fn coord_settle_provider_turn(
+    coord: Mutex<Coordinator>,
+    move lease: TurnLease,
+    actual_units: i64,
+    ambiguous_failed_after_send: bool
+) -> Result<i64, str> {
+    let (rem, _, _) = coord_settle_provider_turn_ex(coord, move lease, actual_units, ambiguous_failed_after_send)?
+    return Ok(rem)
+}
+
+fn coord_forfeit_provider_retry_ex(
+    coord: Mutex<Coordinator>,
+    move lease: TurnLease
+) -> Result<(i64, i64, i64), str> {
+    let hold = lease.hold_cents
+    let mut rem_out: i64 = 0
+    let mut err_code: i64 = 0
+    lock coord as mut c {
+        if c.permits.provider_inflight > 0 {
+            release_provider(mut c.permits)
+        }
+        c.total_ambiguous_forfeits = c.total_ambiguous_forfeits + 1
+        c.total_forfeited_units = c.total_forfeited_units + hold
+        match forfeit_turn_lease_retry(move lease, mut c.budget) {
+            Ok(rem) { rem_out = rem }
+            Err(code) { err_code = code }
+        }
+    }
+    if err_code != 0 {
+        return Err(budget_err_msg(err_code))
+    }
+    return Ok((rem_out, 0, hold))
+}
+
+fn coord_refund_provider_turn(
+    coord: Mutex<Coordinator>,
+    move lease: TurnLease
+) -> Result<i64, str> {
+    let mut res: Result<i64, i64> = Ok(0)
+    lock coord as mut c {
+        if c.permits.provider_inflight > 0 {
+            release_provider(mut c.permits)
+        }
+        c.total_refunds = c.total_refunds + 1
+        res = refund_turn_lease_pre_gen(move lease, mut c.budget)
+    }
+    return match res {
+        Ok(rem) => Ok(rem)
+        Err(code) => Err(budget_err_msg(code))
+    }
+}
+
+fn coord_acquire_build(coord: Mutex<Coordinator>) -> i64 needs { clock } {
+    let t0 = now_ms()
+    while true {
+        let mut got = false
+        lock coord as mut c {
+            got = try_acquire_build(mut c.permits)
+        }
+        if got {
+            return max(now_ms() - t0, 0)
+        }
+        sleep_ms(5)
+    }
+    return 0
+}
+
+fn coord_release_build(coord: Mutex<Coordinator>) {
+    lock coord as mut c {
+        if c.permits.build_inflight > 0 {
+            release_build(mut c.permits)
+        }
+    }
+}
+
+fn coord_acquire_refinery(coord: Mutex<Coordinator>) -> i64 needs { clock } {
+    let t0 = now_ms()
+    while true {
+        let mut got = false
+        lock coord as mut c {
+            got = try_acquire_refinery(mut c.permits)
+        }
+        if got {
+            return max(now_ms() - t0, 0)
+        }
+        sleep_ms(5)
+    }
+    return 0
+}
+
+fn coord_release_refinery(coord: Mutex<Coordinator>, merge_ok: bool) {
+    lock coord as mut c {
+        release_refinery(mut c.permits)
+        if merge_ok {
+            c.total_merges_ok = c.total_merges_ok + 1
+        } else {
+            c.total_merges_failed = c.total_merges_failed + 1
+        }
+    }
+}
+
+fn coord_mark_refinery_poisoned(coord: Mutex<Coordinator>, reason: str) {
+    lock coord as mut c {
+        c.refinery_poisoned = true
+        if c.poison_reason == "" {
+            c.poison_reason = reason
+        }
+    }
+}
+
+fn coord_is_refinery_poisoned(coord: Mutex<Coordinator>) -> (bool, str) {
+    let mut poisoned = false
+    let mut reason = ""
+    lock coord as c {
+        poisoned = c.refinery_poisoned
+        reason = c.poison_reason
+    }
+    return (poisoned, reason)
+}
+
+fn coord_snapshot(coord: Mutex<Coordinator>) -> CoordinatorSnapshot {
+    let mut snap = CoordinatorSnapshot(
+        cap_units: 0,
+        spent_units: 0,
+        overrun_units: 0,
+        total_spent_units: 0,
+        reserved_units: 0,
+        remaining_units: 0,
+        turns_used: 0,
+        active_workers: 0,
+        provider_inflight: 0,
+        build_inflight: 0,
+        total_merges_ok: 0,
+        total_merges_failed: 0,
+        total_ambiguous_forfeits: 0,
+        total_forfeited_units: 0,
+        total_refunds: 0,
+        refinery_poisoned: false,
+        poison_reason: ""
+    )
+    lock coord as c {
+        snap = CoordinatorSnapshot(
+            cap_units: c.budget.cap_cents,
+            spent_units: c.budget.spent_cents,
+            overrun_units: c.budget.overrun_cents,
+            total_spent_units: budget_total_spent_cents(c.budget),
+            reserved_units: c.budget.reserved_cents,
+            remaining_units: budget_remaining_cents(c.budget),
+            turns_used: c.budget.turns_used,
+            active_workers: c.permits.active_workers,
+            provider_inflight: c.permits.provider_inflight,
+            build_inflight: c.permits.build_inflight,
+            total_merges_ok: c.total_merges_ok,
+            total_merges_failed: c.total_merges_failed,
+            total_ambiguous_forfeits: c.total_ambiguous_forfeits,
+            total_forfeited_units: c.total_forfeited_units,
+            total_refunds: c.total_refunds,
+            refinery_poisoned: c.refinery_poisoned,
+            poison_reason: c.poison_reason
+        )
+    }
+    return snap
+}

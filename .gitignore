@@ -1,0 +1,8 @@
+/mage
+/main
+mage.bin
+.mage/
+*.tmp
+target/
+*.o
+*.c

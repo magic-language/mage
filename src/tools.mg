@@ -1,0 +1,1032 @@
+fn file_sha256(content: str) -> str {
+    return sha256_hex(content)
+}
+
+fn file_rev(content: str) -> str {
+    let h = sha256_hex(content)
+    return h[..12]
+}
+
+fn line_hash2(line: str) -> str {
+    let h = sha256_hex(line)
+    return h[..2]
+}
+
+fn resolve_magic_bin() -> str needs { env, fs } {
+    match env_get("MAGIC_BIN") {
+        Some(p) {
+            let trimmed = p.trim()
+            if trimmed != "" {
+                return trimmed
+            }
+        }
+        None {}
+    }
+    let default_bin = "/home/ubuntu/.t3/projects/exp-lab/magic/target/release/magic"
+    match fs_exists(default_bin) {
+        Ok(exists) {
+            if exists {
+                return default_bin
+            }
+        }
+        Err(_) {}
+    }
+    return "magic"
+}
+
+priv fn strip_trailing_slashes(p: str) -> str {
+    let mut end = p.len()
+    while end > 1 and p.byte_at(end - 1) == 47 {
+        end -= 1
+    }
+    return p[..end]
+}
+
+priv fn parent_dir_of_path(path: str) -> str {
+    let mut last_slash: i64 = -1
+    let mut i: i64 = 0
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            last_slash = i
+        }
+        i += 1
+    }
+    if last_slash <= 0 {
+        return ""
+    }
+    return path[..last_slash]
+}
+
+fn normalize_rel_path(rel_path: str) -> Result<str, str> {
+    let rel = rel_path.trim()
+    if rel == "" {
+        return Err("path_sandbox: empty path")
+    }
+    if rel.starts_with("/") or rel.starts_with("\\") or rel.starts_with("~") {
+        return Err("path_sandbox: absolute_path_rejected")
+    }
+    if rel.contains("\\") {
+        return Err("path_sandbox: backslash_rejected")
+    }
+    let mut i: i64 = 0
+    while i < rel.len() {
+        if rel.byte_at(i) == 0 {
+            return Err("path_sandbox: nul_byte_rejected")
+        }
+        i += 1
+    }
+    let mut clean_parts: [str] = []
+    for seg in rel.split("/") {
+        if seg == "" or seg == "." {
+            continue
+        }
+        if seg == ".." {
+            return Err("path_sandbox: path_traversal_rejected")
+        }
+        clean_parts.push(seg)
+    }
+    if clean_parts.len() == 0 {
+        return Err("path_sandbox: path_resolves_to_workdir_root")
+    }
+    return Ok(str_join(clean_parts, "/"))
+}
+
+fn safe_resolve_path(workdir: str, rel_path: str) -> Result<str, str> {
+    let base = strip_trailing_slashes(workdir.trim())
+    if base == "" {
+        return Err("path_sandbox: empty workdir")
+    }
+    let joined = normalize_rel_path(rel_path)?
+    return Ok(f"{base}/{joined}")
+}
+
+fn path_matches_owned(rel_path: str, owned_files: [str]) -> bool {
+    if owned_files.len() == 0 {
+        return true
+    }
+    let norm = match normalize_rel_path(rel_path) {
+        Ok(p) => p
+        Err(_) => return false
+    }
+    for own in owned_files {
+        let trimmed = own.trim()
+        if trimmed == "" {
+            continue
+        }
+        if trimmed.ends_with("/") {
+            let mut prefix = trimmed
+            while prefix.starts_with("./") {
+                prefix = prefix[2..]
+            }
+            if norm.starts_with(prefix) {
+                return true
+            }
+        } else {
+            match normalize_rel_path(trimmed) {
+                Ok(own_norm) {
+                    if norm == own_norm {
+                        return true
+                    }
+                }
+                Err(_) {}
+            }
+        }
+    }
+    return false
+}
+
+fn truncate_oppi(raw: str, max_chars: i64) -> (str, bool, i64) {
+    let limit = if max_chars < 300 { 300 } else { max_chars }
+    let total = raw.len()
+    if total <= limit {
+        return (raw, false, 0)
+    }
+    let head_len = limit / 3
+    let tail_len = limit - head_len
+    let omitted = total - head_len - tail_len
+    let head = raw[..head_len]
+    let tail = raw[total - tail_len..]
+    let sb = StrBuf.new(limit + 128)
+    sb.push(head)
+    sb.push("\n... [truncated ")
+    sb.push_i64(omitted)
+    sb.push(" chars; head=")
+    sb.push_i64(head_len)
+    sb.push(" tail=")
+    sb.push_i64(tail_len)
+    sb.push("] ...\n")
+    sb.push(tail)
+    return (sb.to_str(), true, omitted)
+}
+
+priv fn atomic_write_file(full_path: str, content: str) -> Result<void, str> needs { fs } {
+    let parent = parent_dir_of_path(full_path)
+    if parent != "" {
+        fs_mkdir_all(parent)?
+    }
+    let _ = fs_write_atomic(full_path, str_to_bytes(content))?
+    return Ok()
+}
+
+priv fn count_lines_before(text: str, byte_offset: i64) -> i64 {
+    let mut line_no: i64 = 1
+    let mut i: i64 = 0
+    let limit = min(byte_offset, text.len())
+    while i < limit {
+        if text.byte_at(i) == 10 {
+            line_no += 1
+        }
+        i += 1
+    }
+    return line_no
+}
+
+priv fn format_concise_diff(rel_path: str, start_line: i64, old_text: str, new_text: str, max_chars: i64) -> str {
+    let sb = StrBuf.new(512)
+    sb.push("--- a/")
+    sb.push(rel_path)
+    sb.push("\n+++ b/")
+    sb.push(rel_path)
+    sb.push("\n@@ line ")
+    sb.push_i64(start_line)
+    sb.push(" @@\n")
+    let mut ln = start_line
+    for line in old_text.lines() {
+        sb.push("-")
+        sb.push_i64(ln)
+        sb.push("| ")
+        sb.push(line)
+        sb.push("\n")
+        ln += 1
+        if sb.len() >= max_chars {
+            break
+        }
+    }
+    ln = start_line
+    for line in new_text.lines() {
+        if sb.len() >= max_chars {
+            break
+        }
+        sb.push("+")
+        sb.push_i64(ln)
+        sb.push("| ")
+        sb.push(line)
+        sb.push("\n")
+        ln += 1
+    }
+    let raw = sb.to_str()
+    if raw.len() > max_chars {
+        return raw[..max_chars] + "\n... [diff truncated]"
+    }
+    return raw
+}
+
+priv fn format_source_excerpt(all_lines: [str], target_line: i64) -> str {
+    let total = all_lines.len()
+    if total == 0 or target_line < 1 or target_line > total {
+        return ""
+    }
+    let start_ln = max(target_line - 1, 1)
+    let end_ln = min(target_line + 1, total)
+    let sb = StrBuf.new(256)
+    let mut ln = start_ln
+    while ln <= end_ln {
+        let content = all_lines[ln - 1]
+        let h2 = line_hash2(content)
+        let marker = if ln == target_line { ">" } else { " " }
+        sb.push(f"\n    {marker} {ln}:{h2}| {content}")
+        ln += 1
+    }
+    return sb.to_str()
+}
+
+priv fn extract_line_number_from_text(msg: str) -> i64 {
+    let idx = msg.find("line ")
+    if idx < 0 {
+        return 0
+    }
+    let start = idx + 5
+    let mut end = start
+    while end < msg.len() {
+        let b = msg.byte_at(end)
+        if b < 48 or b > 57 {
+            break
+        }
+        end += 1
+    }
+    if end <= start {
+        return 0
+    }
+    return match msg[start..end].parse_i64() {
+        Some(n) => n
+        None => 0
+    }
+}
+
+fn format_magic_check_json_with_source(raw_json: str, stderr_text: str, source_text: str) -> (bool, str) {
+    let trimmed = raw_json.trim()
+    if trimmed == "" or not json_valid(trimmed) {
+        let fb = if stderr_text.trim() != "" { stderr_text.trim() } else { trimmed }
+        let clipped = if fb.len() > 1200 { fb[..1200] + "..." } else { fb }
+        return (false, f"check_status=failed\n{clipped}")
+    }
+    let is_ok = match json_get_bool(trimmed, "ok") {
+        Ok(b) => b
+        Err(_) => false
+    }
+    if is_ok {
+        let mut proof_count: i64 = 0
+        let mut total_obs: i64 = 0
+        match json_get_raw(trimmed, "proofs") {
+            Ok(pr) {
+                match json_array_items(pr) {
+                    Ok(items) {
+                        proof_count = items.len()
+                        for item in items {
+                            let obs = match json_get_i64(item, "obligations") { Ok(n) => n, Err(_) => 0 }
+                            total_obs += obs
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+        let mut warn_count: i64 = 0
+        let warn_buf = StrBuf.new(128)
+        match json_get_raw(trimmed, "warnings") {
+            Ok(wr) {
+                match json_array_items(wr) {
+                    Ok(items) {
+                        warn_count = items.len()
+                        for item in items {
+                            let msg = match json_get_str(item, "message") { Ok(s) => s, Err(_) => item }
+                            warn_buf.push("\n  warn: ")
+                            warn_buf.push(msg)
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+        let hdr = f"check_status=ok proofs={proof_count} obligations={total_obs} warnings={warn_count}"
+        if warn_count > 0 {
+            return (true, f"{hdr}{warn_buf.to_str()}")
+        }
+        return (true, hdr)
+    }
+
+    let all_lines = if source_text != "" { source_text.lines() } else { [] }
+    let sb = StrBuf.new(1024)
+    sb.push("check_status=failed")
+    let mut found_detail = false
+    match json_get_raw(trimmed, "diagnostics") {
+        Ok(dr) {
+            match json_array_items(dr) {
+                Ok(items) {
+                    for item in items {
+                        let line = match json_get_i64(item, "line") { Ok(n) => n, Err(_) => 0 }
+                        let fn_name = match json_get_str(item, "fn") { Ok(s) => s, Err(_) => "" }
+                        let code = match json_get_str(item, "code") { Ok(s) => s, Err(_) => "error" }
+                        let msg = match json_get_str(item, "message") { Ok(s) => s, Err(_) => item }
+                        let hint = match json_get_str(item, "hint") { Ok(s) => s, Err(_) => "" }
+                        sb.push("\n  line ")
+                        sb.push_i64(line)
+                        if fn_name != "" {
+                            sb.push(" fn=")
+                            sb.push(fn_name)
+                        }
+                        sb.push(" [")
+                        sb.push(code)
+                        sb.push("]: ")
+                        sb.push(msg)
+                        if hint != "" {
+                            sb.push("\n    hint: ")
+                            sb.push(hint)
+                        }
+                        if line >= 1 and all_lines.len() > 0 {
+                            sb.push(format_source_excerpt(all_lines, line))
+                        }
+                        found_detail = true
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    match json_get_str(trimmed, "error") {
+        Ok(err_str) {
+            if err_str != "" {
+                let stage = match json_get_str(trimmed, "stage") { Ok(s) => s, Err(_) => "error" }
+                sb.push(f"\n  [{stage}]: {err_str}")
+                let err_line = extract_line_number_from_text(err_str)
+                if err_line >= 1 and all_lines.len() > 0 {
+                    sb.push(format_source_excerpt(all_lines, err_line))
+                }
+                found_detail = true
+            }
+        }
+        Err(_) {}
+    }
+    match json_get_raw(trimmed, "proofs") {
+        Ok(pr) {
+            match json_array_items(pr) {
+                Ok(items) {
+                    for item in items {
+                        let passed = match json_get_bool(item, "passed") { Ok(b) => b, Err(_) => true }
+                        if not passed {
+                            let fn_name = match json_get_str(item, "fn") { Ok(s) => s, Err(_) => "?" }
+                            let reason = match json_get_str(item, "reason") { Ok(s) => s, Err(_) => "proof failed" }
+                            let cex = match json_get_raw(item, "counterexample") { Ok(s) => s, Err(_) => "{}" }
+                            sb.push("\n  proof_failed fn=")
+                            sb.push(fn_name)
+                            sb.push(": ")
+                            sb.push(reason)
+                            sb.push(" counterexample=")
+                            sb.push(cex)
+                            let p_line = extract_line_number_from_text(reason)
+                            if p_line >= 1 and all_lines.len() > 0 {
+                                sb.push(format_source_excerpt(all_lines, p_line))
+                            }
+                            found_detail = true
+                        }
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    if not found_detail {
+        let clip = if trimmed.len() > 1000 { trimmed[..1000] + "..." } else { trimmed }
+        sb.push("\n  ")
+        sb.push(clip)
+    }
+    let out = sb.to_str()
+    if out.len() > 3600 {
+        return (false, out[..3600] + "\n... [check output truncated]")
+    }
+    return (false, out)
+}
+
+fn format_magic_check_json(raw_json: str, stderr_text: str) -> (bool, str) {
+    return format_magic_check_json_with_source(raw_json, stderr_text, "")
+}
+
+fn run_inline_magic_check_ex(workdir: str, rel_path: str) -> (bool, bool, i64, str) needs { exec, env, fs } {
+    if not rel_path.ends_with(".mg") {
+        return (false, true, 0, "")
+    }
+    let magic_bin = resolve_magic_bin()
+    let env_map: Map<str, str> = {}
+    let source_text = match safe_resolve_path(workdir, rel_path) {
+        Ok(full) => match fs_read_text(full) {
+            Ok(s) => s
+            Err(_) => ""
+        }
+        Err(_) => ""
+    }
+    let run_res = exec_run_ex(magic_bin, ["check", "--json", rel_path], workdir, env_map, "", 10000)
+    match run_res {
+        Err(e) => return (true, false, -1, f"check_status=error ({e})")
+        Ok(tup) {
+            let (rc, stdout, stderr) = tup
+            let (ok, summary) = format_magic_check_json_with_source(stdout, stderr, source_text)
+            return (true, ok, rc, summary)
+        }
+    }
+}
+
+fn preload_file_priority(rel_path: str) -> i64 {
+    let low = rel_path.trim().to_lower()
+    let is_test = low.starts_with("tests/") or low.contains("/tests/") or low.starts_with("test/") or low.contains("/test/") or low.ends_with("_test.mg") or low.ends_with("_tests.mg")
+    if is_test {
+        return 2
+    }
+    if low.starts_with("src/") {
+        return 0
+    }
+    return 1
+}
+
+priv fn str_vec_contains_path(xs: [str], target: str) -> bool {
+    for item in xs {
+        if item == target {
+            return true
+        }
+    }
+    return false
+}
+
+fn preload_owned_files(workdir: str, owned_files: [str], mut known_revs: Map<str, str>) -> str needs { fs } {
+    if owned_files.len() == 0 {
+        return ""
+    }
+    let max_preload_bytes: i64 = 32768
+    let mut tier0: [str] = []
+    let mut tier1: [str] = []
+    let mut tier2: [str] = []
+    let mut seen: [str] = []
+    for raw_path in owned_files {
+        let trimmed = raw_path.trim()
+        if trimmed == "" or trimmed.ends_with("/") {
+            continue
+        }
+        let norm = match normalize_rel_path(trimmed) {
+            Ok(p) => p
+            Err(_) => continue
+        }
+        if str_vec_contains_path(seen, norm) {
+            continue
+        }
+        seen.push(norm)
+        let prio = preload_file_priority(norm)
+        if prio == 0 {
+            tier0.push(norm)
+        } else if prio == 1 {
+            tier1.push(norm)
+        } else {
+            tier2.push(norm)
+        }
+    }
+    let mut ordered: [str] = []
+    for p in tier0 {
+        ordered.push(p)
+    }
+    for p in tier1 {
+        ordered.push(p)
+    }
+    for p in tier2 {
+        ordered.push(p)
+    }
+
+    let sb = StrBuf.new(2048)
+    let mut preloaded_any = false
+    let mut total_preloaded_bytes: i64 = 0
+    let mut omitted: [str] = []
+    for norm in ordered {
+        let full = match safe_resolve_path(workdir, norm) {
+            Ok(p) => p
+            Err(_) => continue
+        }
+        let exists = match fs_exists(full) {
+            Ok(b) => b
+            Err(_) => false
+        }
+        if not exists or fs_is_dir(full) {
+            continue
+        }
+        let content = match fs_read_text(full) {
+            Ok(c) => c
+            Err(_) => continue
+        }
+        let all_lines = content.lines()
+        let total_lines = all_lines.len()
+        if content.len() > max_preload_bytes {
+            omitted.push(f"- {norm} ({total_lines} lines, {content.len()} bytes)")
+            continue
+        }
+        let full_sha = file_sha256(content)
+        let rev = full_sha[..12]
+        let file_sb = StrBuf.new(content.len() + total_lines * 8 + 160)
+        file_sb.push(f"=== FILE: {norm} rev={rev} file_sha256={full_sha} lines=1-{total_lines}/{total_lines} ===\n")
+        let mut idx: i64 = 0
+        while idx < total_lines {
+            let line_no = idx + 1
+            let h2 = line_hash2(all_lines[idx])
+            file_sb.push(f"{line_no}:{h2}| {all_lines[idx]}\n")
+            idx += 1
+        }
+        file_sb.push(f"=== END FILE: {norm} ===\n")
+        let block = file_sb.to_str()
+        if total_preloaded_bytes + block.len() > max_preload_bytes {
+            omitted.push(f"- {norm} ({total_lines} lines, {content.len()} bytes)")
+            continue
+        }
+        known_revs.set(norm, rev)
+        if not preloaded_any {
+            sb.push("\n\nPreloaded owned files (revisions are automatically tracked for edit/write):\n")
+            preloaded_any = true
+        } else {
+            sb.push("\n")
+        }
+        sb.push(block)
+        total_preloaded_bytes += block.len()
+    }
+    if omitted.len() > 0 {
+        if preloaded_any {
+            sb.push("\n")
+        } else {
+            sb.push("\n\n")
+        }
+        sb.push("Remaining owned files not preloaded (32 KB preload cap; all remain writable, use `read` with line ranges on demand):\n")
+        for item in omitted {
+            sb.push(item)
+            sb.push("\n")
+        }
+    }
+    return sb.to_str()
+}
+
+fn run_inline_magic_check(workdir: str, rel_path: str) -> (bool, bool, str) needs { exec, env, fs } {
+    let (did, ok, _, summary) = run_inline_magic_check_ex(workdir, rel_path)
+    return (did, ok, summary)
+}
+
+fn parse_hashline_anchor(anchor: str) -> Result<(i64, str), str> {
+    let clean = anchor.trim()
+    let colon = clean.find(":")
+    if colon <= 0 {
+        return Err(f"hashline: invalid anchor `{anchor}` (expected <line>:<2-hex>)")
+    }
+    let line_part = clean[..colon].trim()
+    let hash_part = clean[colon + 1..].trim().to_lower()
+    let line_no = match line_part.parse_i64() {
+        Some(n) => n
+        None => return Err(f"hashline: invalid line number in anchor `{anchor}`")
+    }
+    if line_no < 1 {
+        return Err(f"hashline: line number must be >= 1 in anchor `{anchor}`")
+    }
+    if hash_part.len() != 2 {
+        return Err(f"hashline: hash must be 2 hex chars in anchor `{anchor}`")
+    }
+    return Ok((line_no, hash_part))
+}
+
+fn tool_read(workdir: str, rel_path: str, start_line: i64, max_lines: i64) -> Result<str, str> needs { fs } {
+    let full = safe_resolve_path(workdir, rel_path)?
+    let content = fs_read_text(full)?
+    let full_sha = file_sha256(content)
+    let rev = full_sha[..12]
+    let all_lines = content.lines()
+    let total_lines = all_lines.len()
+    let start = if start_line < 1 { 1 } else { start_line }
+    let req_max = if max_lines <= 0 { 200 } else { max_lines }
+    let limit = clamp(req_max, 1, 200)
+    let max_chars: i64 = 8000
+
+    let body = StrBuf.new(2048)
+    let mut shown: i64 = 0
+    let mut truncated_chars = false
+    let mut idx = start - 1
+    while idx < total_lines and shown < limit {
+        let line_no = idx + 1
+        let h2 = line_hash2(all_lines[idx])
+        let formatted = f"{line_no}:{h2}| {all_lines[idx]}\n"
+        if body.len() + formatted.len() > max_chars and shown > 0 {
+            truncated_chars = true
+            break
+        }
+        body.push(formatted)
+        shown += 1
+        idx += 1
+    }
+    let end_line = if shown == 0 { start - 1 } else { start + shown - 1 }
+    let sb = StrBuf.new(body.len() + 320)
+    sb.push("path=")
+    sb.push(rel_path)
+    sb.push(" rev=")
+    sb.push(rev)
+    sb.push(" file_sha256=")
+    sb.push(full_sha)
+    sb.push(" lines=")
+    sb.push_i64(start)
+    sb.push("-")
+    sb.push_i64(end_line)
+    sb.push("/")
+    sb.push_i64(total_lines)
+    if truncated_chars or end_line < total_lines {
+        sb.push(" truncated=true")
+    }
+    sb.push("\n")
+    sb.push(body.to_str())
+    return Ok(sb.to_str())
+}
+
+fn tool_list_dir(workdir: str, rel_path: str) -> Result<str, str> needs { fs } {
+    let base = strip_trailing_slashes(workdir.trim())
+    let target = if rel_path.trim() == "" or rel_path.trim() == "." {
+        base
+    } else {
+        safe_resolve_path(workdir, rel_path)?
+    }
+    let entries = fs_list_dir(target)?
+    let sb = StrBuf.new(512)
+    sb.push("dir=")
+    sb.push(if rel_path.trim() == "" { "." } else { rel_path.trim() })
+    sb.push(" entries=")
+    sb.push_i64(entries.len())
+    sb.push("\n")
+    for name in entries {
+        if name == ".git" or name == "target" or name == ".mage" {
+            continue
+        }
+        let child = f"{target}/{name}"
+        if fs_is_dir(child) {
+            sb.push(f"{name}/\n")
+        } else {
+            sb.push(f"{name}\n")
+        }
+    }
+    return Ok(sb.to_str())
+}
+
+fn tool_search_ex(workdir: str, pattern: str, max_matches: i64) -> Result<(str, i64, i64, i64), str> needs { fs } {
+    if pattern == "" {
+        return Err("search: empty pattern")
+    }
+    let base = strip_trailing_slashes(workdir.trim())
+    if base == "" or not fs_is_dir(base) {
+        return Err("search: invalid workdir")
+    }
+    let cap_matches = clamp(if max_matches <= 0 { 50 } else { max_matches }, 1, 100)
+    let max_chars: i64 = 8000
+
+    let mut stack: [str] = [""]
+    let out = StrBuf.new(2048)
+    let mut matches: i64 = 0
+    let mut files_scanned: i64 = 0
+    let mut bytes_scanned: i64 = 0
+    let mut hit_cap = false
+
+    while stack.len() > 0 and not hit_cap {
+        let last_idx = stack.len() - 1
+        let cur_rel = stack[last_idx]
+        stack = stack[..last_idx]
+        let cur_full = if cur_rel == "" { base } else { f"{base}/{cur_rel}" }
+        let entries = match fs_list_dir(cur_full) {
+            Ok(xs) => xs
+            Err(_) => continue
+        }
+        let mut subdirs: [str] = []
+        for name in entries {
+            if name == ".git" or name == "target" or name == ".mage" or name == "node_modules" {
+                continue
+            }
+            let child_rel = if cur_rel == "" { name } else { f"{cur_rel}/{name}" }
+            let child_full = f"{base}/{child_rel}"
+            if fs_is_dir(child_full) {
+                subdirs.push(child_rel)
+            } else {
+                files_scanned += 1
+                let text = match fs_read_text(child_full) {
+                    Ok(t) => t
+                    Err(_) => continue
+                }
+                bytes_scanned += text.len()
+                let mut line_no: i64 = 1
+                for line in text.lines() {
+                    if line.contains(pattern) {
+                        let clipped = if line.len() > 240 { line[..240] + "..." } else { line }
+                        let h2 = line_hash2(line)
+                        let row = f"{child_rel}:{line_no}:{h2}: {clipped}\n"
+                        if out.len() + row.len() > max_chars {
+                            hit_cap = true
+                            break
+                        }
+                        out.push(row)
+                        matches += 1
+                        if matches >= cap_matches {
+                            hit_cap = true
+                            break
+                        }
+                    }
+                    line_no += 1
+                }
+                if hit_cap {
+                    break
+                }
+            }
+        }
+        let mut k = subdirs.len() - 1
+        while k >= 0 {
+            stack.push(subdirs[k])
+            k -= 1
+        }
+    }
+
+    let hdr = StrBuf.new(out.len() + 160)
+    hdr.push("matches=")
+    hdr.push_i64(matches)
+    hdr.push(" files_scanned=")
+    hdr.push_i64(files_scanned)
+    hdr.push(" bytes_scanned=")
+    hdr.push_i64(bytes_scanned)
+    if hit_cap {
+        hdr.push(" truncated=true")
+    }
+    hdr.push("\n")
+    hdr.push(out.to_str())
+    return Ok((hdr.to_str(), matches, files_scanned, bytes_scanned))
+}
+
+fn tool_search(workdir: str, pattern: str, max_matches: i64) -> Result<str, str> needs { fs } {
+    let (out, _, _, _) = tool_search_ex(workdir, pattern, max_matches)?
+    return Ok(out)
+}
+
+priv fn check_expected_version_required(expected: str, cur_rev: str, cur_sha: str) -> Result<void, str> {
+    let clean = expected.trim()
+    if clean == "" {
+        return Err(f"missing_revision: file has not been read yet; call `read` first or supply expected_sha256/expected_rev (current={cur_rev} file_sha256={cur_sha})")
+    }
+    if clean == cur_rev or clean == cur_sha {
+        return Ok()
+    }
+    return Err(f"stale_revision: expected={clean} current={cur_rev} file_sha256={cur_sha}")
+}
+
+fn tool_edit_hashline(
+    workdir: str,
+    rel_path: str,
+    start_anchor: str,
+    end_anchor: str,
+    replacement: str,
+    expected_sha256: str
+) -> Result<str, str> needs { fs } {
+    let full = safe_resolve_path(workdir, rel_path)?
+    let content = fs_read_text(full)?
+    let cur_sha = file_sha256(content)
+    let cur_rev = cur_sha[..12]
+    check_expected_version_required(expected_sha256, cur_rev, cur_sha)?
+
+    let (s_line, s_hash) = parse_hashline_anchor(start_anchor)?
+    let eff_end_anchor = if end_anchor.trim() == "" { start_anchor } else { end_anchor }
+    let (e_line, e_hash) = parse_hashline_anchor(eff_end_anchor)?
+    if e_line < s_line {
+        return Err(f"hashline: end_anchor line {e_line} < start_anchor line {s_line}")
+    }
+
+    let all_lines = content.lines()
+    let total_lines = all_lines.len()
+    if s_line > total_lines or e_line > total_lines {
+        return Err(f"hashline: anchor out of range (file has {total_lines} lines)")
+    }
+
+    let actual_start_h = line_hash2(all_lines[s_line - 1])
+    if actual_start_h != s_hash {
+        return Err(f"stale_anchor: start_anchor {start_anchor} mismatch; actual is {s_line}:{actual_start_h}| {all_lines[s_line - 1]}")
+    }
+    let actual_end_h = line_hash2(all_lines[e_line - 1])
+    if actual_end_h != e_hash {
+        return Err(f"stale_anchor: end_anchor {eff_end_anchor} mismatch; actual is {e_line}:{actual_end_h}| {all_lines[e_line - 1]}")
+    }
+
+    let had_trailing_nl = content.ends_with("\n")
+    let mut new_lines: [str] = []
+    let mut old_slice_lines: [str] = []
+    let mut i: i64 = 0
+    while i < s_line - 1 {
+        new_lines.push(all_lines[i])
+        i += 1
+    }
+    let mut j = s_line - 1
+    while j < e_line {
+        old_slice_lines.push(all_lines[j])
+        j += 1
+    }
+    if replacement != "" {
+        let mut rep_clean = replacement
+        if rep_clean.ends_with("\n") {
+            rep_clean = rep_clean[..rep_clean.len() - 1]
+        }
+        for rl in rep_clean.split("\n") {
+            new_lines.push(rl)
+        }
+    }
+    let mut k = e_line
+    while k < total_lines {
+        new_lines.push(all_lines[k])
+        k += 1
+    }
+
+    let mut updated = str_join(new_lines, "\n")
+    if had_trailing_nl and updated != "" and not updated.ends_with("\n") {
+        updated = updated + "\n"
+    }
+    atomic_write_file(full, updated)?
+    let new_sha = file_sha256(updated)
+    let new_rev = new_sha[..12]
+    let old_text = str_join(old_slice_lines, "\n")
+    let diff = format_concise_diff(rel_path, s_line, old_text, replacement, 3000)
+    return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha}\n{diff}")
+}
+
+fn tool_edit(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_text: str) -> Result<str, str> needs { fs } {
+    let full = safe_resolve_path(workdir, rel_path)?
+    if old_text == "" {
+        return Err("edit: old_text cannot be empty")
+    }
+    let content = fs_read_text(full)?
+    let cur_sha = file_sha256(content)
+    let cur_rev = cur_sha[..12]
+    check_expected_version_required(expected_rev, cur_rev, cur_sha)?
+    let pos = content.find(old_text)
+    if pos < 0 {
+        return Err("edit: old_text_not_found")
+    }
+    let rest_start = pos + old_text.len()
+    let rest = content[rest_start..]
+    if rest.find(old_text) >= 0 {
+        return Err("edit: old_text_not_unique")
+    }
+    let updated = content[..pos] + new_text + rest
+    atomic_write_file(full, updated)?
+    let new_sha = file_sha256(updated)
+    let new_rev = new_sha[..12]
+    let start_line = count_lines_before(content, pos)
+    let diff = format_concise_diff(rel_path, start_line, old_text, new_text, 3000)
+    return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha}\n{diff}")
+}
+
+fn tool_write(workdir: str, rel_path: str, expected_rev: str, content: str) -> Result<str, str> needs { fs } {
+    let full = safe_resolve_path(workdir, rel_path)?
+    let exists = fs_exists(full)?
+    if expected_rev == "" {
+        if exists {
+            let cur = fs_read_text(full)?
+            let cur_rev = file_rev(cur)
+            return Err(f"file_exists: `{rel_path}` already exists on disk and was not read by this worker; call `read` on `{rel_path}` first or supply expected_rev={cur_rev}")
+        }
+    } else {
+        if not exists {
+            return Err(f"file_not_found: expected_rev={expected_rev}")
+        }
+        let cur = fs_read_text(full)?
+        let cur_sha = file_sha256(cur)
+        let cur_rev = cur_sha[..12]
+        if cur_rev != expected_rev and cur_sha != expected_rev {
+            return Err(f"stale_revision: expected={expected_rev} current={cur_rev}")
+        }
+    }
+    atomic_write_file(full, content)?
+    let new_sha = file_sha256(content)
+    let new_rev = new_sha[..12]
+    return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha} bytes={content.len()}")
+}
+
+fn needs_shell_fallback(cmd: str) -> bool {
+    return cmd.contains(" ") or cmd.contains("\t") or cmd.contains("&&") or cmd.contains("|") or cmd.contains(">") or cmd.contains("<") or cmd.contains(";") or cmd.contains("\n") or cmd.contains("$")
+}
+
+priv fn tool_run_named(workdir: str, spill_dir: str, artifact_name: str, cmd: str, args: [str], timeout_ms: i64) -> Result<(i64, str), str> needs { fs, exec } {
+    let clean_cmd = cmd.trim()
+    if clean_cmd == "" {
+        return Err("run: empty command")
+    }
+    fs_mkdir_all(spill_dir)?
+    let eff_timeout = if timeout_ms <= 0 { 30000 } else { clamp(timeout_ms, 100, 300000) }
+    let env_map: Map<str, str> = {}
+    let spill_path = f"{strip_trailing_slashes(spill_dir)}/{artifact_name}"
+
+    let mut eff_cmd = clean_cmd
+    let mut eff_args = args
+    if eff_args.len() == 0 and needs_shell_fallback(clean_cmd) {
+        eff_cmd = "/bin/sh"
+        eff_args = ["-c", clean_cmd]
+    }
+
+    let run_res = exec_run_ex(eff_cmd, eff_args, workdir, env_map, "", eff_timeout)
+    match run_res {
+        Err(e) {
+            let timeout_msg = f"command_failed: {e}\ncmd={clean_cmd}\n"
+            fs_write_text(spill_path, timeout_msg)?
+            return Err(f"run_error: {e} artifact={artifact_name} spill_path={spill_path}")
+        }
+        Ok(tup) {
+            let (exit_code, stdout, stderr) = tup
+            let raw_buf = StrBuf.new(stdout.len() + stderr.len() + 32)
+            raw_buf.push(stdout)
+            if stderr != "" {
+                if stdout != "" and not stdout.ends_with("\n") {
+                    raw_buf.push("\n")
+                }
+                raw_buf.push("--- stderr ---\n")
+                raw_buf.push(stderr)
+            }
+            let full_raw = raw_buf.to_str()
+            fs_write_text(spill_path, full_raw)?
+
+            let (view, was_truncated, omitted) = truncate_oppi(full_raw, 12000)
+            let out = StrBuf.new(view.len() + 256)
+            out.push("exit_code=")
+            out.push_i64(exit_code)
+            out.push(" total_chars=")
+            out.push_i64(full_raw.len())
+            out.push(" truncated=")
+            if was_truncated {
+                out.push("true omitted_chars=")
+                out.push_i64(omitted)
+            } else {
+                out.push("false")
+            }
+            out.push(" artifact=")
+            out.push(artifact_name)
+            out.push(" spill_path=")
+            out.push(spill_path)
+            out.push("\n")
+            out.push(view)
+            return Ok((exit_code, out.to_str()))
+        }
+    }
+}
+
+fn tool_run_ex(workdir: str, spill_dir: str, step_id: i64, call_idx: i64, cmd: str, args: [str], timeout_ms: i64) -> Result<(i64, str), str> needs { fs, exec } {
+    let artifact_name = f"step_{step_id}_c{call_idx}.log"
+    return tool_run_named(workdir, spill_dir, artifact_name, cmd, args, timeout_ms)
+}
+
+fn tool_run(workdir: str, spill_dir: str, step_id: i64, cmd: str, args: [str], timeout_ms: i64) -> Result<str, str> needs { fs, exec } {
+    let artifact_name = f"step_{step_id}.log"
+    let (_, out) = tool_run_named(workdir, spill_dir, artifact_name, cmd, args, timeout_ms)?
+    return Ok(out)
+}
+
+fn tool_artifact(spill_dir: str, artifact_name: str, start_line: i64, max_lines: i64) -> Result<str, str> needs { fs } {
+    let full = safe_resolve_path(spill_dir, artifact_name)?
+    let content = fs_read_text(full)?
+    let all_lines = content.lines()
+    let total_lines = all_lines.len()
+    let start = if start_line < 1 { 1 } else { start_line }
+    let req_max = if max_lines <= 0 { 100 } else { max_lines }
+    let limit = clamp(req_max, 1, 200)
+    let max_chars: i64 = 8000
+
+    let body = StrBuf.new(2048)
+    let mut shown: i64 = 0
+    let mut idx = start - 1
+    while idx < total_lines and shown < limit {
+        let line_no = idx + 1
+        let row = f"{line_no}| {all_lines[idx]}\n"
+        if body.len() + row.len() > max_chars and shown > 0 {
+            break
+        }
+        body.push(row)
+        shown += 1
+        idx += 1
+    }
+    let end_line = if shown == 0 { start - 1 } else { start + shown - 1 }
+    let hdr = StrBuf.new(body.len() + 128)
+    hdr.push("artifact=")
+    hdr.push(artifact_name)
+    hdr.push(" lines=")
+    hdr.push_i64(start)
+    hdr.push("-")
+    hdr.push_i64(end_line)
+    hdr.push("/")
+    hdr.push_i64(total_lines)
+    hdr.push("\n")
+    hdr.push(body.to_str())
+    return Ok(hdr.to_str())
+}
+
+fn tool_submit(summary: str) -> Result<str, str> {
+    let clean = summary.trim()
+    if clean == "" {
+        return Err("submit: summary cannot be empty")
+    }
+    return Ok(f"submitted: {clean}")
+}
