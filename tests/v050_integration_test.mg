@@ -1138,3 +1138,358 @@ test "v050 soft-timeout supervisor charges coordinator budget and emits llm_turn
     assert tr.contains("\"outcome\":\"ok\"")
     assert tr.contains("soft_timeout_check_denied")
 }
+
+priv fn mock_429_any_server(srv: i64, report_ch: chan<str>) needs { net, async } {
+    let mut calls: i64 = 0
+    while calls < 5 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        let body = http_req_body(conn)
+        if body.len() > 0 {
+            calls += 1
+        }
+        let _ = http_respond(conn, 429, "application/json", "{\"error\":{\"message\":\"rate limited\"}}")
+    }
+    send(report_ch, f"calls={calls}")
+}
+
+priv fn g1_hold_permit_until_release(coord: Mutex<Coordinator>, ready: chan<i64>, release: chan<i64>) needs { clock, async } {
+    match coord_acquire_provider_turn_ex(coord, 1000, 100) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            send(ready, 1)
+            let _ = recv(release)
+            let _ = coord_refund_provider_turn(coord, move lease)
+        }
+        Err(_) => send(ready, 0)
+    }
+}
+
+priv fn g1_hold_permit_then_release_after(coord: Mutex<Coordinator>, ready: chan<i64>, delay_ms: i64) needs { clock, async } {
+    match coord_acquire_provider_turn_ex(coord, 1000, 100) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            send(ready, 1)
+            sleep_ms(delay_ms)
+            let _ = coord_refund_provider_turn(coord, move lease)
+        }
+        Err(_) => send(ready, 0)
+    }
+}
+
+priv fn g1_supervisor_probe_real(
+    coord: Mutex<Coordinator>,
+    bmode: BillingMode,
+    route: ModelRoute,
+    trace_handle: TraceHandle,
+    workdir: str,
+    hard_ms: i64,
+    done: chan<str>
+) needs { net, exec, fs, clock, env, async } {
+    let chk_req = TurnRequest(
+        system_prompt: "You are a concise supervisor deciding whether a running coding session should CONTINUE or WRAP_UP.",
+        messages: [CanonicalMessage(role: "user", content: "Soft-timeout health check at elapsed_s=0, turns=1/0, mutations=1, cost_micro_usd=0, active_jobs=0. Decide.", tool_call_id: "", tool_calls: [], continuation: [])],
+        tools: [],
+        max_tokens: 256,
+        timeout_ms: 30000,
+        stream: false,
+        provider_ignore: [],
+        workdir: workdir
+    )
+    match perform_soft_timeout_supervisor_check(coord, bmode, route, "k", chk_req, hard_ms, 0, trace_handle, "t_g1_exp", "w2", 1) {
+        Ok(oc) => send(done, f"ok:{oc.decision}"),
+        Err(reason) => send(done, f"err:{reason}")
+    }
+}
+test "v050 G1 soft-timeout supervisor refunds lease on confirmed pre-gen 429 and refuses to send after hard deadline expiry" with fs, net, exec, env, fake_clock(120000), async, rand {
+    let dir = f"/tmp/mage_v050_g1_soft_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/note.txt", "initial\n")?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<str> = chan(1)
+    let route = ModelRoute(
+        name: "g1-soft",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4.1",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let trace_path = f"{dir}/.mage/trace.jsonl"
+    let trace_handle = trace_new_with_run_id(trace_path, "run_g1_soft", 120000)?
+    let bmode = parse_billing_mode("api_metered")
+    let check_prompt = "Soft-timeout health check at elapsed_s=5, turns=1/0, mutations=1, cost_micro_usd=0, active_jobs=0. Decide."
+    let chk_req = TurnRequest(
+        system_prompt: "You are a concise supervisor deciding whether a running coding session should CONTINUE or WRAP_UP.",
+        messages: [CanonicalMessage(role: "user", content: check_prompt, tool_call_id: "", tool_calls: [], continuation: [])],
+        tools: [],
+        max_tokens: 256,
+        timeout_ms: 30000,
+        stream: false,
+        provider_ignore: [],
+        workdir: dir
+    )
+
+    let coord = coordinator_new(500000000, 10, 1, 1, 1)?
+    let mut res_429: Result<SoftTimeoutCheckOutcome, str> = Err("uninit")
+    scope {
+        spawn mock_429_any_server(srv, ch)
+        res_429 = perform_soft_timeout_supervisor_check(coord, bmode, route, "k", chk_req, 0, 5000, trace_handle, "t_g1_429", "w1", 1)
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let rep = recv(ch)
+    assert rep == "calls=1"
+    let oc = res_429?
+    assert not oc.ok
+    assert oc.cost_micro_usd == 0
+    assert oc.forfeited_micro_usd == 0
+    let snap = coord_snapshot(coord)
+    assert snap.spent_units == 0
+    assert snap.total_forfeited_units == 0
+    assert snap.total_refunds == 1
+    assert snap.reserved_units == 0
+    assert snap.provider_inflight == 0
+    assert snap.turns_used == 0
+
+    let coord_zero = coordinator_new(500000000, 10, 1, 1, 1)?
+    let mut res_zero: Result<SoftTimeoutCheckOutcome, str> = Err("uninit")
+    res_zero = perform_soft_timeout_supervisor_check(coord_zero, bmode, route, "k", chk_req, 500, 500, trace_handle, "t_g1_zero", "w3", 1)
+    assert res_zero.is_err()
+    match res_zero {
+        Ok(_) {
+            assert false
+        }
+        Err(reason) {
+            assert reason == "hard_timeout"
+        }
+    }
+    let snap_zero = coord_snapshot(coord_zero)
+    assert snap_zero.turns_used == 0
+    assert snap_zero.reserved_units == 0
+    assert snap_zero.provider_inflight == 0
+
+    let tr = fs_read_text(trace_path)?
+    assert tr.contains("\"event\":\"llm_turn\"")
+    assert tr.contains("\"outcome\":\"error\"")
+    assert not tr.contains("soft_timeout_check_denied")
+}
+
+test "v050 G1 soft-timeout supervisor refuses to send when the hard deadline expires while waiting for a permit" with fs, net, exec, env, fake_clock(140000), async, rand {
+    let dir = f"/tmp/mage_v050_g1_wait_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/note.txt", "initial\n")?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<str> = chan(1)
+    let route = ModelRoute(
+        name: "g1-wait",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4.1",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let trace_path = f"{dir}/.mage/trace.jsonl"
+    let trace_handle = trace_new_with_run_id(trace_path, "run_g1_wait", 140000)?
+    let sub_mode = parse_billing_mode("subscription")
+    let coord_wait = coordinator_new(500000000, 10, 1, 1, 1)?
+    let ready: chan<i64> = chan(1)
+    let done: chan<str> = chan(1)
+    let mut probe_out = ""
+
+    scope {
+        spawn mock_429_any_server(srv, ch)
+        spawn g1_hold_permit_then_release_after(coord_wait, ready, 400)
+        let got = recv(ready)
+        assert got == 1
+        spawn g1_supervisor_probe_real(coord_wait, sub_mode, route, trace_handle, dir, 100, done)
+        probe_out = recv(done)
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let rep = recv(ch)
+    assert rep == "calls=0"
+    assert probe_out == "err:hard_timeout"
+    let snap_wait = coord_snapshot(coord_wait)
+    assert snap_wait.spent_units == 0
+    assert snap_wait.total_refunds == 2
+    assert snap_wait.total_forfeited_units == 0
+    assert snap_wait.reserved_units == 0
+    assert snap_wait.provider_inflight == 0
+    assert snap_wait.turns_used == 0
+    let tr_wait = fs_read_text(trace_path)?
+    assert tr_wait.contains("soft_timeout_check_denied")
+    assert tr_wait.contains("hard_timeout_after_wait")
+    assert not tr_wait.contains("\"event\":\"llm_turn\"")
+}
+
+test "v050 G4 reserved preflight payload is byte identical to the transmitted wire bytes for streaming openai and anthropic" with fs, net, exec, env, fake_clock(130000), async, rand {
+    let dir = f"/tmp/mage_v050_g4_wire_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/note.txt", "initial\n")?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<str> = chan(1)
+    let trace_path = f"{dir}/.mage/trace.jsonl"
+    let trace_handle = trace_new_with_run_id(trace_path, "run_g4_wire", 130000)?
+    let tools = canonical_tool_specs()
+    let sys = canonical_system_prompt()
+    let msgs = [CanonicalMessage(role: "user", content: "read note.txt please", tool_call_id: "", tool_calls: [], continuation: [])]
+    let ignore = ["slowprov", "deadprov"]
+
+    let or_route = ModelRoute(
+        name: "g4-openrouter",
+        protocol: "openrouter",
+        provider: "openrouter",
+        model: "deepseek/deepseek-v3.2",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 512,
+        timeout_ms: 15000
+    )
+    let ant_route = ModelRoute(
+        name: "g4-anthropic",
+        protocol: "anthropic_messages",
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        base_url: f"http://127.0.0.1:{port}/v1/messages",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 512,
+        timeout_ms: 15000
+    )
+    let or_req = TurnRequest(
+        system_prompt: sys,
+        messages: msgs,
+        tools: tools,
+        max_tokens: 512,
+        timeout_ms: 15000,
+        stream: true,
+        provider_ignore: ignore,
+        workdir: dir
+    )
+    let or_nonstream_req = TurnRequest(
+        system_prompt: sys,
+        messages: msgs,
+        tools: tools,
+        max_tokens: 512,
+        timeout_ms: 15000,
+        stream: false,
+        provider_ignore: [],
+        workdir: dir
+    )
+    let or_payload = build_adapter_request_body(or_route, or_req)?
+    let or_old_preflight = build_adapter_request_body(or_route, or_nonstream_req)?
+    assert json_valid(or_payload)
+    assert or_payload.contains("\"stream\":true")
+    assert or_payload.contains("slowprov")
+    assert or_payload.len() > or_old_preflight.len() + 54
+    let or_ctx = preflight_ctx_chars(or_route, Ok(or_payload), or_req)
+    assert or_ctx == or_payload.len()
+
+    let ant_req = TurnRequest(
+        system_prompt: sys,
+        messages: msgs,
+        tools: tools,
+        max_tokens: 512,
+        timeout_ms: 15000,
+        stream: true,
+        provider_ignore: ignore,
+        workdir: dir
+    )
+    let ant_nonstream_req = TurnRequest(
+        system_prompt: sys,
+        messages: msgs,
+        tools: tools,
+        max_tokens: 512,
+        timeout_ms: 15000,
+        stream: false,
+        provider_ignore: [],
+        workdir: dir
+    )
+    let ant_payload = build_adapter_request_body(ant_route, ant_req)?
+    let ant_old_preflight = build_adapter_request_body(ant_route, ant_nonstream_req)?
+    assert json_valid(ant_payload)
+    assert ant_payload.contains("\"stream\":true")
+    assert ant_payload.len() == ant_old_preflight.len() + 14
+    let ant_ctx = preflight_ctx_chars(ant_route, Ok(ant_payload), ant_req)
+    assert ant_ctx == ant_payload.len()
+
+    let mut r_or: Result<TurnResult, ProviderError> = Err(ProviderError(
+        kind: "uninit",
+        http_status: 0,
+        retry_after_ms: 0,
+        confirmed_pre_gen: false,
+        request_bytes: 0,
+        start_ms: 0,
+        end_ms: 0,
+        provider_name: "",
+        message: "uninit"
+    ))
+    let mut r_ant: Result<TurnResult, ProviderError> = Err(ProviderError(
+        kind: "uninit",
+        http_status: 0,
+        retry_after_ms: 0,
+        confirmed_pre_gen: false,
+        request_bytes: 0,
+        start_ms: 0,
+        end_ms: 0,
+        provider_name: "",
+        message: "uninit"
+    ))
+    scope {
+        spawn mock_429_any_server(srv, ch)
+        r_or = complete_route_with_payload(or_route, "k", or_req, or_payload)
+        r_ant = complete_route_with_payload(ant_route, "k", ant_req, ant_payload)
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let rep = recv(ch)
+    assert rep == "calls=2"
+    match r_or {
+        Ok(_) {
+            assert false
+        }
+        Err(pe) {
+            assert pe.http_status == 429
+            assert pe.confirmed_pre_gen
+            assert pe.request_bytes == or_payload.len()
+            assert pe.message != "uninit"
+        }
+    }
+    match r_ant {
+        Ok(_) {
+            assert false
+        }
+        Err(pe) {
+            assert pe.http_status == 429
+            assert pe.confirmed_pre_gen
+            assert pe.request_bytes == ant_payload.len()
+            assert pe.message != "uninit"
+        }
+    }
+    let _ = trace_handle
+}
