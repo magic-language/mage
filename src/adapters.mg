@@ -100,9 +100,611 @@ fn normalize_protocol(protocol: str, base_url: str) -> str {
     return "openai_chat"
 }
 
+priv fn j_str_or(obj: str, key: str, dflt: str) -> str {
+    match json_get_str(obj, key) {
+        Ok(v) => return v
+        Err(_) => return dflt
+    }
+}
+
+priv fn j_i64_or(obj: str, key: str, dflt: i64) -> i64 {
+    match json_get_i64(obj, key) {
+        Ok(v) => return v
+        Err(_) => return dflt
+    }
+}
+
+priv fn j_raw_or(obj: str, key: str, dflt: str) -> str {
+    match json_get_raw(obj, key) {
+        Ok(v) => return v
+        Err(_) => return dflt
+    }
+}
+
+priv fn join_json_arr(items: [str]) -> str {
+    let sb = StrBuf.new(256)
+    sb.push("[")
+    let mut i: i64 = 0
+    while i < items.len() {
+        if i > 0 {
+            sb.push(",")
+        }
+        sb.push(items[i])
+        i += 1
+    }
+    sb.push("]")
+    return sb.to_str()
+}
+
+priv fn openai_tools_json(tools: [CanonicalToolSpec]) -> str {
+    let mut parts: [str] = []
+    for t in tools {
+        let params = if json_valid(t.parameters_json) { t.parameters_json } else { "{\"type\":\"object\",\"properties\":{}}" }
+        parts.push(f"{{\"type\":\"function\",\"function\":{{\"name\":{json_escape(t.name)},\"description\":{json_escape(t.description)},\"parameters\":{params}}}}}")
+    }
+    return join_json_arr(parts)
+}
+
+priv fn responses_tools_json(tools: [CanonicalToolSpec]) -> str {
+    let mut parts: [str] = []
+    for t in tools {
+        let params = if json_valid(t.parameters_json) { t.parameters_json } else { "{\"type\":\"object\",\"properties\":{}}" }
+        parts.push(f"{{\"type\":\"function\",\"name\":{json_escape(t.name)},\"description\":{json_escape(t.description)},\"parameters\":{params}}}")
+    }
+    return join_json_arr(parts)
+}
+
+priv fn anthropic_tools_json(tools: [CanonicalToolSpec]) -> str {
+    let mut parts: [str] = []
+    for t in tools {
+        let schema = if json_valid(t.parameters_json) { t.parameters_json } else { "{\"type\":\"object\",\"properties\":{}}" }
+        parts.push(f"{{\"name\":{json_escape(t.name)},\"description\":{json_escape(t.description)},\"input_schema\":{schema}}}")
+    }
+    return join_json_arr(parts)
+}
+
+priv fn gemini_tools_json(tools: [CanonicalToolSpec]) -> str {
+    let mut decls: [str] = []
+    for t in tools {
+        let params = if json_valid(t.parameters_json) { t.parameters_json } else { "{\"type\":\"object\",\"properties\":{}}" }
+        decls.push(f"{{\"name\":{json_escape(t.name)},\"description\":{json_escape(t.description)},\"parameters\":{params}}}")
+    }
+    return f"[{{\"functionDeclarations\":{join_json_arr(decls)}}}]"
+}
+
+priv fn openai_messages_json(system_prompt: str, messages: [CanonicalMessage]) -> str {
+    let mut parts: [str] = []
+    if system_prompt.trim() != "" {
+        parts.push(f"{{\"role\":\"system\",\"content\":{json_escape(system_prompt)}}}")
+    }
+    for m in messages {
+        let r = m.role.trim().to_lower()
+        if r == "tool" {
+            parts.push(f"{{\"role\":\"tool\",\"tool_call_id\":{json_escape(m.tool_call_id)},\"content\":{json_escape(m.content)}}}")
+        } else if r == "assistant" {
+            let sb = StrBuf.new(256)
+            sb.push("{\"role\":\"assistant\",\"content\":")
+            if m.content == "" and m.tool_calls.len() > 0 {
+                sb.push("null")
+            } else {
+                sb.push(json_escape(m.content))
+            }
+            if m.tool_calls.len() > 0 {
+                sb.push(",\"tool_calls\":[")
+                let mut i: i64 = 0
+                while i < m.tool_calls.len() {
+                    if i > 0 {
+                        sb.push(",")
+                    }
+                    let tc = m.tool_calls[i]
+                    let args = if tc.input_json.trim() == "" { "{}" } else { tc.input_json }
+                    sb.push(f"{{\"id\":{json_escape(tc.id)},\"type\":\"function\",\"function\":{{\"name\":{json_escape(tc.name)},\"arguments\":{json_escape(args)}}}}}")
+                    i += 1
+                }
+                sb.push("]")
+            }
+            sb.push("}")
+            parts.push(sb.to_str())
+        } else {
+            parts.push(f"{{\"role\":\"user\",\"content\":{json_escape(m.content)}}}")
+        }
+    }
+    return join_json_arr(parts)
+}
+
+priv fn responses_input_json(messages: [CanonicalMessage]) -> str {
+    let mut parts: [str] = []
+    for m in messages {
+        let r = m.role.trim().to_lower()
+        if r == "tool" {
+            parts.push(f"{{\"type\":\"function_call_output\",\"call_id\":{json_escape(m.tool_call_id)},\"output\":{json_escape(m.content)}}}")
+        } else if r == "assistant" {
+            if m.content.trim() != "" {
+                parts.push(f"{{\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{json_escape(m.content)}}}]}}")
+            }
+            for tc in m.tool_calls {
+                let args = if tc.input_json.trim() == "" { "{}" } else { tc.input_json }
+                parts.push(f"{{\"type\":\"function_call\",\"call_id\":{json_escape(tc.id)},\"name\":{json_escape(tc.name)},\"arguments\":{json_escape(args)}}}")
+            }
+        } else {
+            parts.push(f"{{\"role\":\"user\",\"content\":{json_escape(m.content)}}}")
+        }
+    }
+    return join_json_arr(parts)
+}
+
+priv fn anthropic_messages_json(messages: [CanonicalMessage]) -> str {
+    let mut parts: [str] = []
+    for m in messages {
+        let r = m.role.trim().to_lower()
+        if r == "tool" {
+            parts.push(f"{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":{json_escape(m.tool_call_id)},\"content\":{json_escape(m.content)}}}]}}")
+        } else if r == "assistant" {
+            let sb = StrBuf.new(256)
+            sb.push("{\"role\":\"assistant\",\"content\":[")
+            let mut first = true
+            if m.content.trim() != "" {
+                sb.push(f"{{\"type\":\"text\",\"text\":{json_escape(m.content)}}}")
+                first = false
+            }
+            for tc in m.tool_calls {
+                if not first {
+                    sb.push(",")
+                }
+                let input = if json_valid(tc.input_json) and tc.input_json.trim() != "" { tc.input_json } else { "{}" }
+                sb.push(f"{{\"type\":\"tool_use\",\"id\":{json_escape(tc.id)},\"name\":{json_escape(tc.name)},\"input\":{input}}}")
+                first = false
+            }
+            if first {
+                sb.push("{\"type\":\"text\",\"text\":\"\"}")
+            }
+            sb.push("]}")
+            parts.push(sb.to_str())
+        } else {
+            parts.push(f"{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":{json_escape(m.content)}}}]}}")
+        }
+    }
+    return join_json_arr(parts)
+}
+
+priv fn gemini_parts_for_user(content: str) -> str {
+    return f"[{{\"text\":{json_escape(content)}}}]"
+}
+
+priv fn gemini_contents_json(messages: [CanonicalMessage]) -> str {
+    let mut parts: [str] = []
+    for m in messages {
+        let r = m.role.trim().to_lower()
+        if r == "tool" {
+            let nm = if m.tool_call_id.trim() != "" { m.tool_call_id.trim() } else { "tool" }
+            parts.push(f"{{\"role\":\"user\",\"parts\":[{{\"functionResponse\":{{\"name\":{json_escape(nm)},\"response\":{{\"content\":{json_escape(m.content)}}}}}}}]}}")
+        } else if r == "assistant" {
+            let sb = StrBuf.new(256)
+            sb.push("{\"role\":\"model\",\"parts\":[")
+            let mut first = true
+            if m.content.trim() != "" {
+                sb.push(f"{{\"text\":{json_escape(m.content)}}}")
+                first = false
+            }
+            for tc in m.tool_calls {
+                if not first {
+                    sb.push(",")
+                }
+                let args = if json_valid(tc.input_json) and tc.input_json.trim() != "" { tc.input_json } else { "{}" }
+                sb.push(f"{{\"functionCall\":{{\"name\":{json_escape(tc.name)},\"args\":{args}}}}}")
+                first = false
+            }
+            if first {
+                sb.push("{\"text\":\"\"}")
+            }
+            sb.push("]}")
+            parts.push(sb.to_str())
+        } else {
+            parts.push(f"{{\"role\":\"user\",\"parts\":{gemini_parts_for_user(m.content)}}}")
+        }
+    }
+    return join_json_arr(parts)
+}
+
+priv fn adapter_ignore_json(provider_ignore: [str]) -> str {
+    let mut clean: [str] = []
+    for p in provider_ignore {
+        let tr = p.trim()
+        if tr != "" {
+            clean.push(json_escape(tr))
+        }
+    }
+    if clean.len() == 0 {
+        return ""
+    }
+    return f",\"provider\":{{\"ignore\":{join_json_arr(clean)}}}"
+}
+
+priv fn adapter_eff_tools(req: TurnRequest) -> [CanonicalToolSpec] {
+    if req.tools.len() > 0 {
+        return req.tools
+    }
+    return canonical_tool_specs()
+}
+
+priv fn adapter_eff_max_tokens(route: ModelRoute, req: TurnRequest) -> i64 {
+    if req.max_tokens > 0 {
+        return req.max_tokens
+    }
+    if route.max_tokens > 0 {
+        return route.max_tokens
+    }
+    return 4096
+}
+
+priv fn build_responses_body(route: ModelRoute, req: TurnRequest) -> str {
+    let sb = StrBuf.new(1024)
+    sb.push("{\"model\":")
+    sb.push(json_escape(route.model))
+    sb.push(",\"instructions\":")
+    sb.push(json_escape(req.system_prompt))
+    sb.push(",\"input\":")
+    sb.push(responses_input_json(req.messages))
+    sb.push(",\"tools\":")
+    sb.push(responses_tools_json(adapter_eff_tools(req)))
+    sb.push(",\"max_output_tokens\":")
+    sb.push_i64(adapter_eff_max_tokens(route, req))
+    if req.stream {
+        sb.push(",\"stream\":false")
+    }
+    sb.push("}")
+    return sb.to_str()
+}
+
+priv fn build_chat_body(route: ModelRoute, req: TurnRequest, with_ignore: bool) -> str {
+    let sb = StrBuf.new(1024)
+    sb.push("{\"model\":")
+    sb.push(json_escape(route.model))
+    sb.push(",\"messages\":")
+    sb.push(openai_messages_json(req.system_prompt, req.messages))
+    sb.push(",\"tools\":")
+    sb.push(openai_tools_json(adapter_eff_tools(req)))
+    sb.push(",\"tool_choice\":\"auto\",\"max_tokens\":")
+    sb.push_i64(adapter_eff_max_tokens(route, req))
+    if with_ignore {
+        sb.push(adapter_ignore_json(req.provider_ignore))
+    }
+    sb.push("}")
+    return sb.to_str()
+}
+
+priv fn build_anthropic_body(route: ModelRoute, req: TurnRequest) -> str {
+    let sb = StrBuf.new(1024)
+    sb.push("{\"model\":")
+    sb.push(json_escape(route.model))
+    sb.push(",\"max_tokens\":")
+    sb.push_i64(adapter_eff_max_tokens(route, req))
+    sb.push(",\"system\":")
+    sb.push(json_escape(req.system_prompt))
+    sb.push(",\"tools\":")
+    sb.push(anthropic_tools_json(adapter_eff_tools(req)))
+    sb.push(",\"messages\":")
+    sb.push(anthropic_messages_json(req.messages))
+    sb.push("}")
+    return sb.to_str()
+}
+
+priv fn build_gemini_body(route: ModelRoute, req: TurnRequest) -> str {
+    let sb = StrBuf.new(1024)
+    sb.push("{\"systemInstruction\":{\"parts\":[{\"text\":")
+    sb.push(json_escape(req.system_prompt))
+    sb.push("}]},\"contents\":")
+    sb.push(gemini_contents_json(req.messages))
+    sb.push(",\"tools\":")
+    sb.push(gemini_tools_json(adapter_eff_tools(req)))
+    sb.push(",\"generationConfig\":{\"maxOutputTokens\":")
+    sb.push_i64(adapter_eff_max_tokens(route, req))
+    sb.push("}}")
+    return sb.to_str()
+}
+
 fn build_adapter_request_body(route: ModelRoute, req: TurnRequest) -> Result<str, str> {
-    let _ = req.messages.len()
-    return Err(f"adapters: build_adapter_request_body not implemented for {route.protocol}")
+    let proto = normalize_protocol(route.protocol, route.base_url)
+    if proto == "openai_responses" {
+        return Ok(build_responses_body(route, req))
+    }
+    if proto == "anthropic_messages" {
+        return Ok(build_anthropic_body(route, req))
+    }
+    if proto == "gemini" {
+        return Ok(build_gemini_body(route, req))
+    }
+    if proto == "openrouter" {
+        return Ok(build_chat_body(route, req, true))
+    }
+    if proto == "openai_chat" or proto == "local" {
+        return Ok(build_chat_body(route, req, false))
+    }
+    if proto == "cli_bridge" {
+        return Ok(f"{{\"model\":{json_escape(route.model)},\"prompt\":{json_escape(req.system_prompt)}}}")
+    }
+    return Err(f"adapters: unknown protocol `{proto}`")
+}
+
+priv fn clamp_usage(v: i64) -> i64 {
+    return clamp(v, 0, 100000000)
+}
+
+priv fn make_turn_result(
+    protocol: str,
+    provider_name: str,
+    model: str,
+    stop_reason: str,
+    assistant_text: str,
+    tool_calls: [ToolCall],
+    usage: TokenUsage,
+    cache_hit_pct: i64,
+    elapsed_ms: i64,
+    http_status: i64
+) -> TurnResult {
+    let total_ms = max(elapsed_ms, 1)
+    let decode_ms = max(total_ms, 1)
+    return TurnResult(
+        protocol: protocol,
+        provider_name: provider_name,
+        model: model,
+        stop_reason: stop_reason,
+        assistant_text: assistant_text,
+        tool_calls: tool_calls,
+        usage: usage,
+        ttft_ms: total_ms,
+        total_ms: total_ms,
+        decode_tps: compute_decode_tps(usage.output_tokens, decode_ms),
+        cache_hit_pct: clamp(cache_hit_pct, 0, 100),
+        http_status: http_status,
+        was_streamed: false
+    )
+}
+
+priv fn parse_responses_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    let output_raw = j_raw_or(body, "output", "[]")
+    let items = match json_array_items(output_raw) {
+        Ok(v) => v
+        Err(_) => return Err("adapters: responses output is not an array")
+    }
+    let text_buf = StrBuf.new(256)
+    let mut calls: [ToolCall] = []
+    for it in items {
+        let kind = j_str_or(it, "type", "")
+        if kind == "message" {
+            let content_raw = j_raw_or(it, "content", "[]")
+            match json_array_items(content_raw) {
+                Ok(parts) {
+                    for p in parts {
+                        let pk = j_str_or(p, "type", "")
+                        if pk == "output_text" or pk == "text" {
+                            let t = j_str_or(p, "text", "")
+                            if text_buf.len() > 0 and t != "" {
+                                text_buf.push("\n")
+                            }
+                            text_buf.push(t)
+                        }
+                    }
+                }
+                Err(_) {}
+            }
+        } else if kind == "function_call" {
+            let cid = j_str_or(it, "call_id", "")
+            let id = if cid != "" { cid } else { j_str_or(it, "id", "call_0") }
+            let nm = j_str_or(it, "name", "")
+            let args = match json_get_str(it, "arguments") {
+                Ok(s) => s
+                Err(_) => j_raw_or(it, "arguments", "{}")
+            }
+            calls.push(ToolCall(id: id, name: nm, input_json: args))
+        } else if kind == "output_text" {
+            let t = j_str_or(it, "text", "")
+            if text_buf.len() > 0 and t != "" {
+                text_buf.push("\n")
+            }
+            text_buf.push(t)
+        }
+    }
+    let mut stop_reason = j_str_or(body, "status", "completed")
+    if stop_reason == "completed" {
+        stop_reason = "stop"
+    } else if stop_reason == "incomplete" {
+        stop_reason = "length"
+    }
+    let usage_obj = j_raw_or(body, "usage", "{}")
+    let inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", 0))
+    let outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", 0))
+    let mut cached = 0
+    match json_get_raw(usage_obj, "input_tokens_details") {
+        Ok(d) {
+            cached = clamp_usage(j_i64_or(d, "cached_tokens", 0))
+        }
+        Err(_) {}
+    }
+    let hit_pct = compute_openai_cache_hit_pct(inp, cached)
+    return Ok(make_turn_result(
+        "openai_responses",
+        provider_name,
+        model,
+        stop_reason,
+        text_buf.to_str(),
+        calls,
+        TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: cached, cache_write_tokens: 0),
+        hit_pct,
+        elapsed_ms,
+        200
+    ))
+}
+
+priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    let choices = match json_array_items(j_raw_or(body, "choices", "[]")) {
+        Ok(v) => v
+        Err(_) => return Err("adapters: chat choices is not an array")
+    }
+    if choices.len() == 0 {
+        return Err("adapters: chat response has empty choices")
+    }
+    let c0 = choices[0]
+    let stop_reason = j_str_or(c0, "finish_reason", "stop")
+    let msg = j_raw_or(c0, "message", "{}")
+    let text = j_str_or(msg, "content", "")
+    let mut calls: [ToolCall] = []
+    match json_get_raw(msg, "tool_calls") {
+        Ok(tcs_raw) {
+            match json_array_items(tcs_raw) {
+                Ok(tcs) {
+                    let mut i: i64 = 0
+                    while i < tcs.len() {
+                        let tc = tcs[i]
+                        let id = j_str_or(tc, "id", "call_0")
+                        let fn_obj = j_raw_or(tc, "function", "{}")
+                        let nm = j_str_or(fn_obj, "name", "")
+                        let args = match json_get_str(fn_obj, "arguments") {
+                            Ok(s) => s
+                            Err(_) => j_raw_or(fn_obj, "arguments", "{}")
+                        }
+                        if nm != "" {
+                            calls.push(ToolCall(id: id, name: nm, input_json: args))
+                        }
+                        i += 1
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    let usage_obj = j_raw_or(body, "usage", "{}")
+    let inp = clamp_usage(j_i64_or(usage_obj, "prompt_tokens", 0))
+    let outp = clamp_usage(j_i64_or(usage_obj, "completion_tokens", 0))
+    let mut cached = 0
+    match json_get_raw(usage_obj, "prompt_tokens_details") {
+        Ok(d) {
+            cached = clamp_usage(j_i64_or(d, "cached_tokens", 0))
+        }
+        Err(_) {}
+    }
+    let hit_pct = compute_openai_cache_hit_pct(inp, cached)
+    return Ok(make_turn_result(
+        protocol,
+        provider_name,
+        model,
+        stop_reason,
+        text,
+        calls,
+        TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: cached, cache_write_tokens: 0),
+        hit_pct,
+        elapsed_ms,
+        200
+    ))
+}
+
+priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    let blocks = match json_array_items(j_raw_or(body, "content", "[]")) {
+        Ok(v) => v
+        Err(_) => return Err("adapters: anthropic content is not an array")
+    }
+    let text_buf = StrBuf.new(256)
+    let mut calls: [ToolCall] = []
+    for blk in blocks {
+        let kind = j_str_or(blk, "type", "")
+        if kind == "text" {
+            let t = j_str_or(blk, "text", "")
+            if text_buf.len() > 0 and t != "" {
+                text_buf.push("\n")
+            }
+            text_buf.push(t)
+        } else if kind == "tool_use" {
+            let id = j_str_or(blk, "id", "toolu_0")
+            let nm = j_str_or(blk, "name", "")
+            let input_json = match json_get_raw(blk, "input") {
+                Ok(r) => r
+                Err(_) => "{}"
+            }
+            if nm != "" {
+                calls.push(ToolCall(id: id, name: nm, input_json: input_json))
+            }
+        }
+    }
+    let stop_reason = j_str_or(body, "stop_reason", "end_turn")
+    let usage_obj = j_raw_or(body, "usage", "{}")
+    let inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", 0))
+    let outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", 0))
+    let cr = clamp_usage(j_i64_or(usage_obj, "cache_read_input_tokens", 0))
+    let cw = clamp_usage(j_i64_or(usage_obj, "cache_creation_input_tokens", 0))
+    let hit_pct = compute_anthropic_cache_hit_pct(inp, cr, cw)
+    return Ok(make_turn_result(
+        "anthropic_messages",
+        provider_name,
+        model,
+        stop_reason,
+        text_buf.to_str(),
+        calls,
+        TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: cr, cache_write_tokens: cw),
+        hit_pct,
+        elapsed_ms,
+        200
+    ))
+}
+
+priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    let cands = match json_array_items(j_raw_or(body, "candidates", "[]")) {
+        Ok(v) => v
+        Err(_) => return Err("adapters: gemini candidates is not an array")
+    }
+    let text_buf = StrBuf.new(256)
+    let mut calls: [ToolCall] = []
+    let mut stop_reason = "stop"
+    if cands.len() > 0 {
+        let c0 = cands[0]
+        let fr = j_str_or(c0, "finishReason", "STOP")
+        stop_reason = if fr == "STOP" { "stop" } else if fr == "MAX_TOKENS" { "length" } else { fr.to_lower() }
+        let content = j_raw_or(c0, "content", "{}")
+        match json_array_items(j_raw_or(content, "parts", "[]")) {
+            Ok(parts) {
+                let mut i: i64 = 0
+                while i < parts.len() {
+                    let p = parts[i]
+                    let t = j_str_or(p, "text", "")
+                    if t != "" {
+                        if text_buf.len() > 0 {
+                            text_buf.push("\n")
+                        }
+                        text_buf.push(t)
+                    }
+                    match json_get_raw(p, "functionCall") {
+                        Ok(fc) {
+                            let nm = j_str_or(fc, "name", "")
+                            let args = j_raw_or(fc, "args", "{}")
+                            if nm != "" {
+                                calls.push(ToolCall(id: f"call_{i}", name: nm, input_json: args))
+                            }
+                        }
+                        Err(_) {}
+                    }
+                    i += 1
+                }
+            }
+            Err(_) {}
+        }
+    }
+    let usage_obj = j_raw_or(body, "usageMetadata", "{}")
+    let inp = clamp_usage(j_i64_or(usage_obj, "promptTokenCount", 0))
+    let outp = clamp_usage(j_i64_or(usage_obj, "candidatesTokenCount", 0))
+    let cached = clamp_usage(j_i64_or(usage_obj, "cachedContentTokenCount", 0))
+    let hit_pct = compute_openai_cache_hit_pct(inp, cached)
+    return Ok(make_turn_result(
+        "gemini",
+        provider_name,
+        model,
+        stop_reason,
+        text_buf.to_str(),
+        calls,
+        TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: cached, cache_write_tokens: 0),
+        hit_pct,
+        elapsed_ms,
+        200
+    ))
 }
 
 fn parse_adapter_response_body(
@@ -112,37 +714,428 @@ fn parse_adapter_response_body(
     body: str,
     elapsed_ms: i64
 ) -> Result<TurnResult, str> {
-    let _ = provider_name
-    let _ = model
-    let _ = body
-    let _ = elapsed_ms
-    return Err(f"adapters: parse_adapter_response_body not implemented for {protocol}")
+    let proto = normalize_protocol(protocol, "")
+    let trimmed = body.trim()
+    if trimmed == "" {
+        return Err("adapters: empty response body")
+    }
+    if not json_valid(trimmed) {
+        let clip = if trimmed.len() > 200 { trimmed[..200] } else { trimmed }
+        return Err(f"adapters: invalid json response: {clip}")
+    }
+    match json_get_raw(trimmed, "error") {
+        Ok(err_raw) {
+            if err_raw != "null" and err_raw != "" {
+                return Err(f"provider_error: {err_raw}")
+            }
+        }
+        Err(_) {}
+    }
+    if proto == "openai_responses" {
+        return parse_responses_result(provider_name, model, trimmed, elapsed_ms)
+    }
+    if proto == "anthropic_messages" {
+        return parse_anthropic_result(provider_name, model, trimmed, elapsed_ms)
+    }
+    if proto == "gemini" {
+        return parse_gemini_result(provider_name, model, trimmed, elapsed_ms)
+    }
+    if proto == "openai_chat" or proto == "openrouter" or proto == "local" {
+        return parse_chat_result(proto, provider_name, model, trimmed, elapsed_ms)
+    }
+    if proto == "cli_bridge" {
+        return parse_cli_result("cli_bridge", provider_name, model, trimmed, elapsed_ms)
+    }
+    return Err(f"adapters: unknown protocol `{proto}`")
+}
+
+priv fn parse_cli_result(protocol: str, provider_name: str, model: str, raw: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    let trimmed = raw.trim()
+    if trimmed != "" and json_valid(trimmed) {
+        if json_valid(j_raw_or(trimmed, "output", "notjson")) {
+            let inner = j_raw_or(trimmed, "output", "")
+            if inner != "" and inner != "notjson" {
+                let inner_trim = inner.trim()
+                if inner_trim != "" and inner_trim.starts_with("{") and inner_trim.ends_with("}") and json_valid(inner_trim) {
+                    let inner_res = parse_any_json_result(protocol, provider_name, model, inner_trim, elapsed_ms)
+                    match inner_res {
+                        Ok(r) => return Ok(r)
+                        Err(_) {}
+                    }
+                }
+                let model_name = j_str_or(trimmed, "model", model)
+                let usage_obj = j_raw_or(trimmed, "usage", "{}")
+                let inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", j_i64_or(usage_obj, "prompt_tokens", 0)))
+                let outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", j_i64_or(usage_obj, "completion_tokens", 0)))
+                return Ok(make_turn_result(
+                    protocol,
+                    provider_name,
+                    model_name,
+                    "stop",
+                    inner_trim,
+                    [],
+                    TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: 0, cache_write_tokens: 0),
+                    0,
+                    elapsed_ms,
+                    200
+                ))
+            }
+        }
+        match parse_any_json_result(protocol, provider_name, model, trimmed, elapsed_ms) {
+            Ok(r) => return Ok(r)
+            Err(_) {}
+        }
+        let text = j_str_or(trimmed, "summary", j_str_or(trimmed, "text", j_str_or(trimmed, "result", j_str_or(trimmed, "response", ""))))
+        if text != "" {
+            return Ok(make_turn_result(
+                protocol,
+                provider_name,
+                model,
+                "stop",
+                text,
+                [],
+                TokenUsage(input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0),
+                0,
+                elapsed_ms,
+                200
+            ))
+        }
+    }
+    let outp = clamp_usage(i64(trimmed.len() / 4))
+    return Ok(make_turn_result(
+        protocol,
+        provider_name,
+        model,
+        "stop",
+        trimmed,
+        [],
+        TokenUsage(input_tokens: 0, output_tokens: outp, cache_read_tokens: 0, cache_write_tokens: 0),
+        0,
+        elapsed_ms,
+        200
+    ))
+}
+
+priv fn parse_any_json_result(protocol: str, provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    match json_get_raw(body, "choices") {
+        Ok(_c) {
+            return parse_chat_result(protocol, provider_name, model, body, elapsed_ms)
+        }
+        Err(_) {}
+    }
+    match json_get_raw(body, "candidates") {
+        Ok(_c) {
+            return parse_gemini_result(provider_name, model, body, elapsed_ms)
+        }
+        Err(_) {}
+    }
+    match json_get_raw(body, "content") {
+        Ok(_c) {
+            let blocks = json_array_items(j_raw_or(body, "content", "[]"))
+            match blocks {
+                Ok(_b) {
+                    return parse_anthropic_result(provider_name, model, body, elapsed_ms)
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    match json_get_raw(body, "output") {
+        Ok(_c) {
+            return parse_responses_result(provider_name, model, body, elapsed_ms)
+        }
+        Err(_) {}
+    }
+    return Ok(make_turn_result(
+        protocol,
+        provider_name,
+        model,
+        "stop",
+        j_str_or(body, "assistant_text", j_str_or(body, "text", j_str_or(body, "result", ""))),
+        [],
+        TokenUsage(input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0),
+        0,
+        elapsed_ms,
+        200
+    ))
+}
+
+priv fn cli_bin_base(cli_bin: str) -> str {
+    let b = cli_bin.trim()
+    let mut slash: i64 = -1
+    let mut i: i64 = 0
+    while i < b.len() {
+        if b.byte_at(i) == 47 {
+            slash = i
+        }
+        i += 1
+    }
+    if slash >= 0 and slash + 1 < b.len() {
+        return b[slash + 1..]
+    }
+    return b
+}
+
+priv fn cli_prompt_text(req: TurnRequest) -> str {
+    let sb = StrBuf.new(512)
+    if req.system_prompt.trim() != "" {
+        sb.push(req.system_prompt.trim())
+        sb.push("\n\n")
+    }
+    let mut i: i64 = 0
+    while i < req.messages.len() {
+        let m = req.messages[i]
+        sb.push(m.role)
+        sb.push(": ")
+        sb.push(m.content)
+        sb.push("\n")
+        i += 1
+    }
+    return sb.to_str()
+}
+
+fn cli_bridge_argv(route: ModelRoute, req: TurnRequest) -> (str, [str]) {
+    let bin_raw = route.cli_bin.trim()
+    let mut bin = bin_raw
+    if bin == "" {
+        let prov_low = route.provider.trim().to_lower()
+        if prov_low == "claude" {
+            bin = "claude"
+        } else if prov_low == "gemini" {
+            bin = "gemini"
+        } else {
+            bin = "codex"
+        }
+    }
+    let prompt = cli_prompt_text(req)
+    let base = cli_bin_base(bin).to_lower()
+    let mut args: [str] = []
+    if base == "codex" {
+        args.push("exec")
+        args.push("--json")
+        args.push(prompt)
+    } else if base == "claude" or base == "gemini" {
+        args.push("-p")
+        args.push(prompt)
+        args.push("--output-format")
+        args.push("json")
+    } else {
+        args.push(prompt)
+    }
+    return (bin, args)
 }
 
 fn run_cli_bridge(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, ProviderError> needs { exec, fs, clock, env } {
     let t0 = now_ms()
-    let _ = env_get("PATH")
-    let _ = fs_exists(req.workdir)
-    if false {
-        let _ = exec_run("true", [], "", 100)
+    let (bin, args) = cli_bridge_argv(route, req)
+    let prompt = cli_prompt_text(req)
+    let workdir = if req.workdir.trim() != "" { req.workdir.trim() } else { "." }
+    let eff_timeout = if req.timeout_ms <= 0 { 60000 } else { clamp(req.timeout_ms, 100, 600000) }
+    let env_map: Map<str, str> = {}
+    let path_probe = env_get("PATH")
+    match path_probe {
+        Some(_p) {}
+        None {}
     }
-    let t1 = now_ms()
-    return Err(ProviderError(
-        kind: "bad_request",
-        http_status: 0,
-        retry_after_ms: 0,
-        confirmed_pre_gen: true,
-        request_bytes: 0,
-        start_ms: t0,
-        end_ms: t1,
-        provider_name: route.provider,
-        message: "adapters: run_cli_bridge not implemented"
-    ))
+    match fs_exists(workdir) {
+        Ok(_exists) {}
+        Err(_) {}
+    }
+    let run_res = exec_run_ex(bin, args, workdir, env_map, "", eff_timeout)
+    match run_res {
+        Err(e) {
+            let t1 = now_ms()
+            return Err(ProviderError(
+                kind: "ambiguous_transport",
+                http_status: 0,
+                retry_after_ms: 0,
+                confirmed_pre_gen: false,
+                request_bytes: prompt.len(),
+                start_ms: t0,
+                end_ms: t1,
+                provider_name: route.provider,
+                message: f"cli_bridge_exec_error: {e}"
+            ))
+        }
+        Ok(tup) {
+            let (exit_code, stdout, stderr) = tup
+            let t1 = now_ms()
+            if exit_code != 0 {
+                let clip = if stderr.len() > 300 { stderr[..300] } else { stderr }
+                let clip2 = if stdout.len() > 200 { stdout[..200] } else { stdout }
+                return Err(ProviderError(
+                    kind: "bad_request",
+                    http_status: 0,
+                    retry_after_ms: 0,
+                    confirmed_pre_gen: true,
+                    request_bytes: prompt.len(),
+                    start_ms: t0,
+                    end_ms: t1,
+                    provider_name: route.provider,
+                    message: f"cli_bridge_exit_code={exit_code}: {clip} {clip2}"
+                ))
+            }
+            let elapsed = max(t1 - t0, 1)
+            match parse_cli_result("cli_bridge", route.provider, route.model, stdout, elapsed) {
+                Ok(r) => return Ok(r)
+                Err(e) => return Err(ProviderError(
+                    kind: "ambiguous_transport",
+                    http_status: 0,
+                    retry_after_ms: 0,
+                    confirmed_pre_gen: false,
+                    request_bytes: prompt.len(),
+                    start_ms: t0,
+                    end_ms: t1,
+                    provider_name: route.provider,
+                    message: f"cli_bridge_parse_error: {e}"
+                ))
+            }
+        }
+    }
+}
+
+priv fn adapter_endpoint(proto: str, base_url: str, model: str) -> str {
+    let b = base_url.trim()
+    let mut end = b.len()
+    while end > 1 and b.byte_at(end - 1) == 47 {
+        end -= 1
+    }
+    let base = if end < b.len() { b[..end] } else { b }
+    if proto == "openai_responses" {
+        if base.ends_with("/responses") {
+            return base
+        }
+        if base.ends_with("/v1") {
+            return f"{base}/responses"
+        }
+        return f"{base}/v1/responses"
+    }
+    if proto == "anthropic_messages" {
+        if base.ends_with("/messages") {
+            return base
+        }
+        return f"{base}/v1/messages"
+    }
+    if proto == "gemini" {
+        if base.contains(":generateContent") {
+            return base
+        }
+        let mdl = if model.trim() != "" { model.trim() } else { "gemini-2.5-pro" }
+        if base.ends_with("/models") {
+            return f"{base}/{mdl}:generateContent"
+        }
+        if base.ends_with("/v1beta") or base.ends_with("/v1") {
+            return f"{base}/models/{mdl}:generateContent"
+        }
+        return f"{base}/v1beta/models/{mdl}:generateContent"
+    }
+    if base.ends_with("/chat/completions") {
+        return base
+    }
+    if base.ends_with("/v1") {
+        return f"{base}/chat/completions"
+    }
+    return f"{base}/v1/chat/completions"
 }
 
 fn complete_route(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
-    if false {
-        let _ = http_get("http://127.0.0.1:1")
+    let proto = normalize_protocol(route.protocol, route.base_url)
+    if proto == "cli_bridge" {
+        return run_cli_bridge(route, req)
     }
-    return run_cli_bridge(route, req)
+    let t0 = now_ms()
+    let payload = match build_adapter_request_body(route, req) {
+        Ok(p) => p
+        Err(e) => return Err(ProviderError(
+            kind: "bad_request",
+            http_status: 0,
+            retry_after_ms: 0,
+            confirmed_pre_gen: true,
+            request_bytes: 0,
+            start_ms: t0,
+            end_ms: now_ms(),
+            provider_name: route.provider,
+            message: e
+        ))
+    }
+    let mut api_key = ""
+    if route.api_key_env.trim() != "" {
+        match env_get(route.api_key_env.trim()) {
+            Some(v) => api_key = v.trim()
+            None {}
+        }
+    }
+    let low_base = route.base_url.trim().to_lower()
+    let is_local_url = low_base.contains("127.0.0.1") or low_base.contains("localhost")
+    if api_key == "" and proto != "local" and not (is_local_url and route.api_key_env.trim() == "") {
+        return Err(ProviderError(
+            kind: "auth_fatal",
+            http_status: 0,
+            retry_after_ms: 0,
+            confirmed_pre_gen: true,
+            request_bytes: payload.len(),
+            start_ms: t0,
+            end_ms: now_ms(),
+            provider_name: route.provider,
+            message: f"missing_api_key_env: {route.api_key_env}"
+        ))
+    }
+    let url = adapter_endpoint(proto, route.base_url, route.model)
+    let headers: Map<str, str> = {}
+    headers.set("content-type", "application/json")
+    if proto == "anthropic_messages" {
+        headers.set("x-api-key", api_key)
+        headers.set("anthropic-version", "2023-06-01")
+    } else if proto == "gemini" {
+        headers.set("x-goog-api-key", api_key)
+    } else if api_key != "" {
+        headers.set("authorization", f"Bearer {api_key}")
+    }
+    let eff_timeout = if req.timeout_ms > 0 {
+        req.timeout_ms
+    } else if route.timeout_ms > 0 {
+        route.timeout_ms
+    } else {
+        60000
+    }
+    let eff_timeout = clamp(eff_timeout, 100, 600000)
+    let _ = fs_exists(".")
+    let (status, _resp_headers, body) = match http_request_timeout("POST", url, headers, payload, eff_timeout) {
+        Ok(t) => t
+        Err(e) => return Err(ProviderError(
+            kind: "ambiguous_transport",
+            http_status: 0,
+            retry_after_ms: 0,
+            confirmed_pre_gen: false,
+            request_bytes: payload.len(),
+            start_ms: t0,
+            end_ms: now_ms(),
+            provider_name: route.provider,
+            message: f"http_transport_error: {e}"
+        ))
+    }
+    let t1 = now_ms()
+    if status < 200 or status >= 300 {
+        let mut err = classify_http_error(status, "", body, payload.len(), t0, t1)
+        if err.provider_name == "" {
+            err.provider_name = route.provider
+        }
+        return Err(err)
+    }
+    let elapsed = max(t1 - t0, 1)
+    match parse_adapter_response_body(proto, route.provider, route.model, body, elapsed) {
+        Ok(r) => return Ok(r)
+        Err(e) => return Err(ProviderError(
+            kind: "ambiguous_transport",
+            http_status: status,
+            retry_after_ms: 0,
+            confirmed_pre_gen: false,
+            request_bytes: payload.len(),
+            start_ms: t0,
+            end_ms: t1,
+            provider_name: route.provider,
+            message: f"adapter_parse_error: {e}"
+        ))
+    }
 }

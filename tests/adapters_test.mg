@@ -2,8 +2,334 @@ import ../src/config
 import ../src/provider
 import ../src/adapters
 
-test "adapters scaffold compiles" {
-    let specs = canonical_tool_specs()
-    assert specs.len() >= 5
+priv fn sample_messages() -> [CanonicalMessage] {
+    return [
+        CanonicalMessage(role: "user", content: "Inspect main.mg", tool_call_id: "", tool_calls: []),
+        CanonicalMessage(
+            role: "assistant",
+            content: "Reading file",
+            tool_call_id: "",
+            tool_calls: [ToolCall(id: "call_1", name: "read", input_json: "{\"path\":\"src/main.mg\"}")]
+        ),
+        CanonicalMessage(role: "tool", content: "1:ab|fn main() {}", tool_call_id: "call_1", tool_calls: [])
+    ]
+}
+
+priv fn sample_request(ignore: [str]) -> TurnRequest {
+    return TurnRequest(
+        system_prompt: "You are Mage.",
+        messages: sample_messages(),
+        tools: canonical_tool_specs(),
+        max_tokens: 2048,
+        timeout_ms: 15000,
+        stream: false,
+        provider_ignore: ignore,
+        workdir: "."
+    )
+}
+
+test "adapters normalize_protocol infers all 6 protocols cleanly" {
+    assert normalize_protocol("openai_responses", "") == "openai_responses"
+    assert normalize_protocol("  Anthropic_Messages ", "") == "anthropic_messages"
+    assert normalize_protocol("", "https://api.openai.com/v1/responses") == "openai_responses"
+    assert normalize_protocol("", "https://api.openai.com/v1/chat/completions") == "openai_chat"
     assert normalize_protocol("", "https://api.anthropic.com/v1/messages") == "anthropic_messages"
+    assert normalize_protocol("", "https://generativelanguage.googleapis.com/v1beta/models") == "gemini"
+    assert normalize_protocol("", "https://openrouter.ai/api/v1/chat/completions") == "openrouter"
+    assert normalize_protocol("", "http://127.0.0.1:11434/v1/chat/completions") == "local"
+    assert normalize_protocol("", "http://localhost:8000/v1/chat/completions") == "local"
+}
+
+test "adapters openai_responses request and response roundtrip" {
+    let route = ModelRoute(
+        name: "oai",
+        protocol: "openai_responses",
+        provider: "openai",
+        model: "gpt-5",
+        base_url: "https://api.openai.com/v1/responses",
+        api_key_env: "OPENAI_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let body = build_adapter_request_body(route, sample_request(["SlowProvider"]))?
+    assert json_valid(body)
+    assert body.contains("\"instructions\":\"You are Mage.\"")
+    assert body.contains("\"type\":\"function_call\"")
+    assert body.contains("\"type\":\"function_call_output\"")
+    assert body.contains("\"max_output_tokens\":2048")
+    assert not body.contains("\"provider\":")
+    assert not body.contains("SlowProvider")
+
+    let resp = r#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Checked file"}]},{"type":"function_call","call_id":"fc_42","name":"submit","arguments":"{\"summary\":\"done\"}"}],"usage":{"input_tokens":1000,"output_tokens":200,"input_tokens_details":{"cached_tokens":400}}}"#
+    let parsed = parse_adapter_response_body("openai_responses", "openai", "gpt-5", resp, 500)?
+    assert parsed.protocol == "openai_responses"
+    assert parsed.provider_name == "openai"
+    assert parsed.model == "gpt-5"
+    assert parsed.stop_reason == "stop"
+    assert parsed.assistant_text == "Checked file"
+    assert parsed.tool_calls.len() == 1
+    assert parsed.tool_calls[0].id == "fc_42"
+    assert parsed.tool_calls[0].name == "submit"
+    assert parsed.usage.input_tokens == 1000
+    assert parsed.usage.output_tokens == 200
+    assert parsed.usage.cache_read_tokens == 400
+    assert parsed.cache_hit_pct == 40
+}
+
+test "adapters openai_chat and local isolate provider.ignore and parse tool calls" {
+    let chat_route = ModelRoute(
+        name: "chat",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4.1",
+        base_url: "https://api.openai.com/v1/chat/completions",
+        api_key_env: "OPENAI_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let local_route = ModelRoute(
+        name: "ollama",
+        protocol: "local",
+        provider: "local",
+        model: "qwen3",
+        base_url: "http://127.0.0.1:11434/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "local_free",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let or_route = ModelRoute(
+        name: "or",
+        protocol: "openrouter",
+        provider: "openrouter",
+        model: "deepseek/deepseek-chat",
+        base_url: "https://openrouter.ai/api/v1/chat/completions",
+        api_key_env: "OPENROUTER_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let req = sample_request(["BadHost", "SlowHost"])
+    let chat_body = build_adapter_request_body(chat_route, req)?
+    let local_body = build_adapter_request_body(local_route, req)?
+    let or_body = build_adapter_request_body(or_route, req)?
+    assert json_valid(chat_body)
+    assert json_valid(local_body)
+    assert json_valid(or_body)
+    assert not chat_body.contains("\"provider\":")
+    assert not chat_body.contains("BadHost")
+    assert not local_body.contains("\"provider\":")
+    assert not local_body.contains("BadHost")
+    assert or_body.contains("\"provider\":{\"ignore\":[\"BadHost\",\"SlowHost\"]}")
+
+    let resp = r#"{"choices":[{"finish_reason":"tool_calls","message":{"content":"Working","tool_calls":[{"id":"call_7","type":"function","function":{"name":"run","arguments":"{\"cmd\":\"echo\"}"}}]}}],"usage":{"prompt_tokens":500,"completion_tokens":100,"prompt_tokens_details":{"cached_tokens":250}}}"#
+    let parsed_chat = parse_adapter_response_body("openai_chat", "openai", "gpt-4.1", resp, 250)?
+    assert parsed_chat.protocol == "openai_chat"
+    assert parsed_chat.stop_reason == "tool_calls"
+    assert parsed_chat.assistant_text == "Working"
+    assert parsed_chat.tool_calls.len() == 1
+    assert parsed_chat.tool_calls[0].id == "call_7"
+    assert parsed_chat.tool_calls[0].name == "run"
+    assert parsed_chat.usage.input_tokens == 500
+    assert parsed_chat.usage.output_tokens == 100
+    assert parsed_chat.usage.cache_read_tokens == 250
+    assert parsed_chat.cache_hit_pct == 50
+
+    let parsed_local = parse_adapter_response_body("local", "local", "qwen3", resp, 250)?
+    assert parsed_local.protocol == "local"
+    assert parsed_local.tool_calls.len() == 1
+
+    let parsed_or = parse_adapter_response_body("openrouter", "openrouter", "deepseek/deepseek-chat", resp, 250)?
+    assert parsed_or.protocol == "openrouter"
+    assert parsed_or.tool_calls.len() == 1
+}
+
+test "adapters anthropic_messages request and response roundtrip" {
+    let route = ModelRoute(
+        name: "claude",
+        protocol: "anthropic_messages",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        base_url: "https://api.anthropic.com/v1/messages",
+        api_key_env: "ANTHROPIC_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let body = build_adapter_request_body(route, sample_request(["IgnoredProv"]))?
+    assert json_valid(body)
+    assert body.contains("\"system\":\"You are Mage.\"")
+    assert body.contains("\"input_schema\"")
+    assert body.contains("\"type\":\"tool_use\"")
+    assert body.contains("\"type\":\"tool_result\"")
+    assert not body.contains("\"provider\":")
+    assert not body.contains("IgnoredProv")
+
+    let resp = r#"{"stop_reason":"tool_use","content":[{"type":"text","text":"Let me edit"},{"type":"tool_use","id":"toolu_9","name":"write","input":{"path":"a.txt","content":"hi"}}],"usage":{"input_tokens":200,"output_tokens":80,"cache_read_input_tokens":600,"cache_creation_input_tokens":200}}"#
+    let parsed = parse_adapter_response_body("anthropic_messages", "anthropic", "claude-sonnet-4", resp, 400)?
+    assert parsed.protocol == "anthropic_messages"
+    assert parsed.stop_reason == "tool_use"
+    assert parsed.assistant_text == "Let me edit"
+    assert parsed.tool_calls.len() == 1
+    assert parsed.tool_calls[0].id == "toolu_9"
+    assert parsed.tool_calls[0].name == "write"
+    assert parsed.tool_calls[0].input_json.contains("a.txt")
+    assert parsed.usage.input_tokens == 200
+    assert parsed.usage.output_tokens == 80
+    assert parsed.usage.cache_read_tokens == 600
+    assert parsed.usage.cache_write_tokens == 200
+    assert parsed.cache_hit_pct == 60
+}
+
+test "adapters gemini request and response roundtrip" {
+    let route = ModelRoute(
+        name: "gem",
+        protocol: "gemini",
+        provider: "google",
+        model: "gemini-2.5-pro",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/models",
+        api_key_env: "GEMINI_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let body = build_adapter_request_body(route, sample_request(["IgnoredProv"]))?
+    assert json_valid(body)
+    assert body.contains("\"systemInstruction\"")
+    assert body.contains("\"functionDeclarations\"")
+    assert body.contains("\"functionCall\"")
+    assert body.contains("\"functionResponse\"")
+    assert not body.contains("\"provider\":")
+    assert not body.contains("IgnoredProv")
+
+    let resp = r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Calling tool"},{"functionCall":{"name":"search","args":{"pattern":"main"}}}]}}],"usageMetadata":{"promptTokenCount":800,"candidatesTokenCount":120,"cachedContentTokenCount":200}}"#
+    let parsed = parse_adapter_response_body("gemini", "google", "gemini-2.5-pro", resp, 300)?
+    assert parsed.protocol == "gemini"
+    assert parsed.stop_reason == "stop"
+    assert parsed.assistant_text == "Calling tool"
+    assert parsed.tool_calls.len() == 1
+    assert parsed.tool_calls[0].name == "search"
+    assert parsed.tool_calls[0].input_json.contains("main")
+    assert parsed.usage.input_tokens == 800
+    assert parsed.usage.output_tokens == 120
+    assert parsed.usage.cache_read_tokens == 200
+    assert parsed.cache_hit_pct == 25
+}
+
+test "adapters cli_bridge argv construction and output parsing" {
+    let req = sample_request([])
+    let codex_route = ModelRoute(
+        name: "cx",
+        protocol: "cli_bridge",
+        provider: "codex",
+        model: "gpt-5",
+        base_url: "",
+        api_key_env: "",
+        billing_mode: "subscription",
+        cli_bin: "/usr/local/bin/codex",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let (cx_bin, cx_args) = cli_bridge_argv(codex_route, req)
+    assert cx_bin == "/usr/local/bin/codex"
+    assert cx_args.len() == 3
+    assert cx_args[0] == "exec"
+    assert cx_args[1] == "--json"
+    assert cx_args[2].contains("Inspect main.mg")
+
+    let claude_route = ModelRoute(
+        name: "cl",
+        protocol: "cli_bridge",
+        provider: "claude",
+        model: "sonnet",
+        base_url: "",
+        api_key_env: "",
+        billing_mode: "subscription",
+        cli_bin: "claude",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let (cl_bin, cl_args) = cli_bridge_argv(claude_route, req)
+    assert cl_bin == "claude"
+    assert cl_args.len() == 4
+    assert cl_args[0] == "-p"
+    assert cl_args[2] == "--output-format"
+    assert cl_args[3] == "json"
+
+    let gem_route = ModelRoute(
+        name: "gm",
+        protocol: "cli_bridge",
+        provider: "gemini",
+        model: "gemini-2.5-pro",
+        base_url: "",
+        api_key_env: "",
+        billing_mode: "subscription",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let (gm_bin, gm_args) = cli_bridge_argv(gem_route, req)
+    assert gm_bin == "gemini"
+    assert gm_args.len() == 4
+    assert gm_args[0] == "-p"
+
+    let cli_json = r#"{"result":"CLI task succeeded"}"#
+    let parsed_cli = parse_adapter_response_body("cli_bridge", "claude", "sonnet", cli_json, 120)?
+    assert parsed_cli.protocol == "cli_bridge"
+    assert parsed_cli.assistant_text == "CLI task succeeded"
+}
+
+test "adapters run_cli_bridge executes a subprocess and parses json output" with exec, fs, fake_clock(1000), env {
+    let route = ModelRoute(
+        name: "echo_cli",
+        protocol: "cli_bridge",
+        provider: "cli",
+        model: "local-cli",
+        base_url: "",
+        api_key_env: "",
+        billing_mode: "subscription",
+        cli_bin: "/bin/echo",
+        max_tokens: 1024,
+        timeout_ms: 5000
+    )
+    let req = TurnRequest(
+        system_prompt: "",
+        messages: [CanonicalMessage(role: "user", content: "hello-bridge", tool_call_id: "", tool_calls: [])],
+        tools: [],
+        max_tokens: 1024,
+        timeout_ms: 5000,
+        stream: false,
+        provider_ignore: [],
+        workdir: "/tmp"
+    )
+    let res = run_cli_bridge(route, req)?
+    assert res.protocol == "cli_bridge"
+    assert res.assistant_text.contains("hello-bridge")
+}
+
+test "adapters reject unknown protocol and malformed response json" {
+    let bad_route = ModelRoute(
+        name: "bad",
+        protocol: "carrier_pigeon",
+        provider: "bird",
+        model: "pigeon-1",
+        base_url: "https://example.com",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 5000
+    )
+    assert build_adapter_request_body(bad_route, sample_request([])).is_err()
+    assert parse_adapter_response_body("openai_chat", "openai", "gpt-5", "not-json", 10).is_err()
+    assert parse_adapter_response_body("openai_chat", "openai", "gpt-5", "", 10).is_err()
+    assert parse_adapter_response_body("openai_chat", "openai", "gpt-5", "{\"error\":{\"message\":\"boom\"}}", 10).is_err()
 }
