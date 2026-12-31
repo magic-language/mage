@@ -6193,7 +6193,12 @@ fn run_agent_worker_route_with_jobs(
             break
         }
         if next_soft_check_ms > 0 and elapsed_worker_ms >= next_soft_check_ms {
-            let active_jobs = job_list(mut job_reg).len()
+            let mut active_jobs: i64 = 0
+            for bj in job_list(mut job_reg) {
+                if bj.status == JobStatus.Running {
+                    active_jobs += 1
+                }
+            }
             let check_prompt = f"Soft-timeout health check at elapsed_s={elapsed_worker_ms / 1000}, turns={turns_done}/{max_turns}, mutations={accepted_mutations}, cost_micro_usd={total_cost_micro}, active_jobs={active_jobs}. Decide whether the worker is making productive progress or stuck. Reply ONLY with JSON: {{\"decision\":\"CONTINUE\"|\"WRAP_UP\"|\"ABORT_STUCK\",\"reason\":\"short reason\",\"extend_s\":120}}."
             let chk_req = TurnRequest(
                 system_prompt: "You are a concise supervisor deciding whether a running coding session should CONTINUE, WRAP_UP, or ABORT_STUCK. Output strict JSON only.",
@@ -6228,6 +6233,15 @@ fn run_agent_worker_route_with_jobs(
                 ))
             }
             next_soft_check_ms = elapsed_worker_ms + dec.extend_s * 1000
+        }
+        if turns_since_mutation >= 12 and turns_since_mutation % 12 == 0 and not guard_allow_noop {
+            history.push(CanonicalMessage(
+                role: "user",
+                content: f"[progress nudge]: {turns_since_mutation} consecutive turns without an edit or write. Stop exploratory reading/searching and apply your concrete code edit or run final verification now.",
+                tool_call_id: "",
+                tool_calls: [],
+                continuation: []
+            ))
         }
         turns_done += 1
         watchdog_update_worker(wd, worker_id, task_id, "llm", turns_done, accepted_mutations, total_cost_micro, now_ms())
@@ -6277,10 +6291,24 @@ fn run_agent_worker_route_with_jobs(
                     break
                 }
             }
-            let ignored = if proto == "openrouter" {
+            let mut ignored = if proto == "openrouter" {
                 watchdog_get_openrouter_ignored_providers(wd, now_ms())
             } else {
                 []
+            }
+            if proto == "openrouter" {
+                let slow_p = watchdog_get_slow_providers(wd, now_ms(), 3, 250)
+                for sp in slow_p {
+                    let mut seen_sp = false
+                    for ex in ignored {
+                        if ex == sp {
+                            seen_sp = true
+                        }
+                    }
+                    if not seen_sp {
+                        ignored.push(sp)
+                    }
+                }
             }
             let use_stream = proto == "openrouter" or proto == "openai_chat" or proto == "anthropic_messages"
             let req = TurnRequest(
