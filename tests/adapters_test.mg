@@ -127,7 +127,7 @@ test "adapters openai_chat and local isolate provider.ignore and parse tool call
     assert not chat_body.contains("BadHost")
     assert not local_body.contains("\"provider\":")
     assert not local_body.contains("BadHost")
-    assert or_body.contains("\"provider\":{\"ignore\":[\"BadHost\",\"SlowHost\"]}")
+    assert or_body.contains("\"provider\":{\"sort\":\"throughput\",\"ignore\":[\"BadHost\",\"SlowHost\"]}")
 
     let resp = r#"{"choices":[{"finish_reason":"tool_calls","message":{"content":"Working","tool_calls":[{"id":"call_7","type":"function","function":{"name":"run","arguments":"{\"cmd\":\"echo\"}"}}]}}],"usage":{"prompt_tokens":500,"completion_tokens":100,"prompt_tokens_details":{"cached_tokens":250}}}"#
     let parsed_chat = parse_adapter_response_body("openai_chat", "openai", "gpt-4.1", resp, 250)?

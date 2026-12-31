@@ -53,8 +53,23 @@ fn canonical_tool_specs() -> [CanonicalToolSpec] {
         ),
         CanonicalToolSpec(
             name: "search",
-            description: "Bounded literal substring search across workspace files.",
-            parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string"},"max_matches":{"type":"integer"}},"required":["pattern"]}"#
+            description: "Fast ripgrep-backed search across workspace files with optional path and glob filters.",
+            parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"max_matches":{"type":"integer"}},"required":["pattern"]}"#
+        ),
+        CanonicalToolSpec(
+            name: "find_files",
+            description: "List workspace files matching an optional glob or substring pattern (.gitignore-aware).",
+            parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string"},"max_files":{"type":"integer"}}}"#
+        ),
+        CanonicalToolSpec(
+            name: "outline",
+            description: "Extract top-level declarations with 1-based line numbers from a source file.",
+            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"max_symbols":{"type":"integer"}},"required":["path"]}"#
+        ),
+        CanonicalToolSpec(
+            name: "lsp_info",
+            description: "Inspect language server configuration or run LSP hover/definition/references/diagnostics on a file.",
+            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"action":{"type":"string"},"line":{"type":"integer"},"col":{"type":"integer"}},"required":["path"]}"#
         ),
         CanonicalToolSpec(
             name: "edit",
@@ -420,7 +435,7 @@ priv fn gemini_contents_json(messages: [CanonicalMessage]) -> str {
     return join_json_arr(parts)
 }
 
-priv fn adapter_ignore_json(provider_ignore: [str]) -> str {
+priv fn adapter_openrouter_provider_json(provider_ignore: [str]) -> str {
     let mut clean: [str] = []
     for p in provider_ignore {
         let tr = p.trim()
@@ -429,9 +444,9 @@ priv fn adapter_ignore_json(provider_ignore: [str]) -> str {
         }
     }
     if clean.len() == 0 {
-        return ""
+        return ",\"provider\":{\"sort\":\"throughput\"}"
     }
-    return f",\"provider\":{{\"ignore\":{join_json_arr(clean)}}}"
+    return f",\"provider\":{{\"sort\":\"throughput\",\"ignore\":{join_json_arr(clean)}}}"
 }
 
 priv fn adapter_has_tools(req: TurnRequest) -> bool {
@@ -448,7 +463,7 @@ priv fn adapter_eff_max_tokens(route: ModelRoute, req: TurnRequest) -> i64 {
     return 4096
 }
 
-priv fn build_responses_body(route: ModelRoute, req: TurnRequest) -> str {
+priv fn build_responses_body(route: ModelRoute, req: TurnRequest, reasoning_effort: str) -> str {
     let sb = StrBuf.new(1024)
     sb.push("{\"model\":")
     sb.push(json_escape(route.model))
@@ -462,6 +477,12 @@ priv fn build_responses_body(route: ModelRoute, req: TurnRequest) -> str {
     }
     sb.push(",\"max_output_tokens\":")
     sb.push_i64(adapter_eff_max_tokens(route, req))
+    let eff = reasoning_effort.trim()
+    if eff != "" {
+        sb.push(",\"reasoning\":{\"effort\":")
+        sb.push(json_escape(eff))
+        sb.push("}")
+    }
     if req.stream {
         sb.push(",\"stream\":true")
     }
@@ -469,9 +490,9 @@ priv fn build_responses_body(route: ModelRoute, req: TurnRequest) -> str {
     return sb.to_str()
 }
 
-priv fn build_chat_body(route: ModelRoute, req: TurnRequest, with_ignore: bool) -> str {
+priv fn build_chat_body(route: ModelRoute, req: TurnRequest, is_openrouter: bool, reasoning_effort: str) -> str {
     let sb = StrBuf.new(1024)
-    let cache_anth = with_ignore and is_anthropic_model(route.model)
+    let cache_anth = is_openrouter and is_anthropic_model(route.model)
     sb.push("{\"model\":")
     sb.push(json_escape(route.model))
     sb.push(",\"messages\":")
@@ -483,8 +504,14 @@ priv fn build_chat_body(route: ModelRoute, req: TurnRequest, with_ignore: bool) 
     }
     sb.push(",\"max_tokens\":")
     sb.push_i64(adapter_eff_max_tokens(route, req))
-    if with_ignore {
-        sb.push(adapter_ignore_json(req.provider_ignore))
+    let eff = reasoning_effort.trim()
+    if eff != "" {
+        sb.push(",\"reasoning\":{\"effort\":")
+        sb.push(json_escape(eff))
+        sb.push("}")
+    }
+    if is_openrouter {
+        sb.push(adapter_openrouter_provider_json(req.provider_ignore))
     }
     if req.stream {
         sb.push(",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
@@ -535,10 +562,11 @@ priv fn build_gemini_body(route: ModelRoute, req: TurnRequest) -> str {
     return sb.to_str()
 }
 
-fn build_adapter_request_body(route: ModelRoute, req: TurnRequest) -> Result<str, str> {
+fn build_adapter_request_body_with_reasoning(route: ModelRoute, req: TurnRequest, reasoning_effort: str) -> Result<str, str> {
     let proto = normalize_protocol(route.protocol, route.base_url)
+    let is_or = proto == "openrouter" or route.base_url.to_lower().contains("openrouter.ai")
     if proto == "openai_responses" {
-        return Ok(build_responses_body(route, req))
+        return Ok(build_responses_body(route, req, reasoning_effort))
     }
     if proto == "anthropic_messages" {
         return Ok(build_anthropic_body(route, req))
@@ -546,16 +574,21 @@ fn build_adapter_request_body(route: ModelRoute, req: TurnRequest) -> Result<str
     if proto == "gemini" {
         return Ok(build_gemini_body(route, req))
     }
-    if proto == "openrouter" {
-        return Ok(build_chat_body(route, req, true))
-    }
-    if proto == "openai_chat" or proto == "local" {
-        return Ok(build_chat_body(route, req, false))
+    if proto == "openrouter" or proto == "openai_chat" or proto == "local" {
+        return Ok(build_chat_body(route, req, is_or, reasoning_effort))
     }
     if proto == "cli_bridge" {
         return Ok(f"{{\"model\":{json_escape(route.model)},\"prompt\":{json_escape(req.system_prompt)}}}")
     }
     return Err(f"adapters: unknown protocol `{proto}`")
+}
+
+fn build_adapter_request_body(route: ModelRoute, req: TurnRequest) -> Result<str, str> {
+    return build_adapter_request_body_with_reasoning(route, req, "")
+}
+
+fn build_peer_review_request(route: ModelRoute, req: TurnRequest) -> Result<str, str> {
+    return build_adapter_request_body_with_reasoning(route, req, "low")
 }
 
 priv fn clamp_usage(v: i64) -> i64 {
@@ -1754,13 +1787,13 @@ priv fn adapter_endpoint(proto: str, base_url: str, model: str) -> str {
     return f"{base}/v1/chat/completions"
 }
 
-fn complete_route_with_key(route: ModelRoute, api_key_override: str, req: TurnRequest) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
+fn complete_route_with_key_and_reasoning(route: ModelRoute, api_key_override: str, req: TurnRequest, reasoning_effort: str) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
     let proto = normalize_protocol(route.protocol, route.base_url)
     if proto == "cli_bridge" {
         return run_cli_bridge(route, req)
     }
     let t0 = now_ms()
-    let payload = match build_adapter_request_body(route, req) {
+    let payload = match build_adapter_request_body_with_reasoning(route, req, reasoning_effort) {
         Ok(p) => p
         Err(e) => return Err(ProviderError(
             kind: "bad_request",
@@ -1806,6 +1839,14 @@ fn complete_route_with_key(route: ModelRoute, api_key_override: str, req: TurnRe
     let eff_timeout = clamp(eff_timeout, 100, 600000)
     let _ = fs_exists(".")
     return call_http_adapter(route, req, api_key, payload, eff_timeout, t0)
+}
+
+fn complete_route_with_key(route: ModelRoute, api_key_override: str, req: TurnRequest) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
+    return complete_route_with_key_and_reasoning(route, api_key_override, req, "")
+}
+
+fn complete_route_with_reasoning(route: ModelRoute, req: TurnRequest, reasoning_effort: str) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
+    return complete_route_with_key_and_reasoning(route, "", req, reasoning_effort)
 }
 
 fn complete_route(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {

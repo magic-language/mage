@@ -84,6 +84,8 @@ struct RefineryMergeEvent {
     ts_ms: i64
     start_ms: i64
     end_ms: i64
+    duration_ms: i64
+    total_ms: i64
     outcome: str
     worker_id: str
     wait_ms: i64
@@ -132,6 +134,8 @@ struct PeerReviewEvent {
     ts_ms: i64
     start_ms: i64
     end_ms: i64
+    duration_ms: i64
+    total_ms: i64
     worker_id: str
     cycle: i64
     verdict: str
@@ -797,6 +801,8 @@ fn trace_emit_peer_review(
         rid = st.run_id
         st.total_cost_micro_usd = st.total_cost_micro_usd + max(cost_micro_usd, 0)
     }
+    let dur = max(end_ms - start_ms, 0)
+    let eff_lat = if latency_ms > 0 { latency_ms } else { dur }
     let ev = PeerReviewEvent(
         event: "peer_review",
         run_id: rid,
@@ -805,12 +811,14 @@ fn trace_emit_peer_review(
         ts_ms: ts,
         start_ms: start_ms,
         end_ms: end_ms,
+        duration_ms: dur,
+        total_ms: dur,
         worker_id: worker_id,
         cycle: cycle,
         verdict: verdict,
         reason: reason,
         issues_count: issues_count,
-        latency_ms: latency_ms,
+        latency_ms: eff_lat,
         cost_micro_usd: cost_micro_usd,
         model: model,
         provider: provider
@@ -923,11 +931,13 @@ fn trace_emit_refinery_merge(
     let ts = now_ms()
     let mut rid = ""
     let mut seq: i64 = 0
+    let dur = max(end_ms - start_ms, 0)
     lock handle.state as mut st {
         st.next_span_seq = st.next_span_seq + 1
         seq = st.next_span_seq
         rid = st.run_id
-        st.total_refinery_ms = st.total_refinery_ms + max(merge_ms, 0) + max(verify_ms, 0) + max(rollback_ms, 0)
+        let sub_ms = max(merge_ms, 0) + max(verify_ms, 0) + max(rollback_ms, 0)
+        st.total_refinery_ms = st.total_refinery_ms + max(sub_ms, dur)
         st.total_queue_wait_ms = st.total_queue_wait_ms + max(wait_ms, 0) + max(verify_wait_ms, 0)
         if ok {
             st.merges_ok = st.merges_ok + 1
@@ -944,6 +954,8 @@ fn trace_emit_refinery_merge(
         ts_ms: ts,
         start_ms: start_ms,
         end_ms: end_ms,
+        duration_ms: dur,
+        total_ms: dur,
         outcome: outcome,
         worker_id: worker_id,
         wait_ms: wait_ms,

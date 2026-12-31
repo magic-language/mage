@@ -160,7 +160,7 @@ fn parse_cli_intent(args: [str]) -> Result<CliIntent, str> {
     let mut verify_cmd = ""
     let mut max_workers: i64 = 1
     let mut workers_explicit = false
-    let mut max_turns: i64 = 45
+    let mut max_turns: i64 = 0
     let mut max_turns_explicit = false
     let mut budget_micro_usd: i64 = 500000
     let mut budget_explicit = false
@@ -256,9 +256,6 @@ fn parse_cli_intent(args: [str]) -> Result<CliIntent, str> {
                 workers_explicit = true
             } else if arg == "--max-turns" {
                 let n = session_parse_i64(val, "--max-turns")?
-                if n < 1 {
-                    return Err("invalid --max-turns value: must be >= 1")
-                }
                 max_turns = n
                 max_turns_explicit = true
             } else {
@@ -318,4 +315,86 @@ fn format_session_status(s: SessionSummary) -> str {
     let note_s = session_truncate(s.summary, 60)
     let verify_s = if s.verify_status == "" { "unknown" } else { s.verify_status }
     return f"[mage] session={s.session_id} mode={mode_s} outcome={out_s} turns={s.turns_used} merged={s.tasks_merged}/{s.tasks_total} cost={cost_s} verify={verify_s} summary={note_s}"
+}
+
+fn should_run_supervisor_checkin(max_turns: i64, turns_done: i64, interval: i64) -> bool {
+    if max_turns > 0 or turns_done <= 0 or interval <= 0 {
+        return false
+    }
+    return turns_done % interval == 0
+}
+
+priv fn session_extract_json_obj(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") and json_valid(trimmed) {
+        return trimmed
+    }
+    let start = raw.find("{")
+    if start < 0 {
+        return ""
+    }
+    let mut depth: i64 = 0
+    let mut in_str = false
+    let mut escaped = false
+    let mut i = start
+    while i < raw.len() {
+        let b = raw.byte_at(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_str = false
+            }
+        } else {
+            if b == 34 {
+                in_str = true
+            } else if b == 123 {
+                depth += 1
+            } else if b == 125 {
+                depth -= 1
+                if depth == 0 {
+                    return raw[start..i + 1]
+                }
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn parse_supervisor_decision(raw: str) -> (str, str) {
+    let obj = session_extract_json_obj(raw)
+    if obj == "" or not json_valid(obj) {
+        return ("continue", "")
+    }
+    let raw_act = match json_get_str(obj, "action") {
+        Ok(s) => s.trim().to_lower()
+        Err(_) => match json_get_str(obj, "decision") {
+            Ok(s) => s.trim().to_lower()
+            Err(_) => ""
+        }
+    }
+    let mut action = "continue"
+    if raw_act == "continue" {
+        action = "continue"
+    } else if raw_act == "handover" or raw_act == "handoff" {
+        action = "handover"
+    } else if raw_act == "stop" {
+        action = "stop"
+    } else {
+        return ("continue", "")
+    }
+    let guidance = match json_get_str(obj, "guidance") {
+        Ok(s) => s.trim()
+        Err(_) => match json_get_str(obj, "reason") {
+            Ok(s) => s.trim()
+            Err(_) => match json_get_str(obj, "summary") {
+                Ok(s) => s.trim()
+                Err(_) => ""
+            }
+        }
+    }
+    return (action, guidance)
 }

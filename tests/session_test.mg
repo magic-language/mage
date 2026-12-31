@@ -220,7 +220,7 @@ test "parse_cli_intent prompt-first defaults" {
     assert it.verify_cmd == ""
     assert it.max_workers == 1
     assert it.workers_explicit == false
-    assert it.max_turns == 45
+    assert it.max_turns == 0
     assert it.max_turns_explicit == false
     assert it.budget_micro_usd == 500000
     assert it.budget_explicit == false

@@ -1,0 +1,583 @@
+import std/http as http
+import ../src/main
+import ../src/tools
+import ../src/adapters
+import ../src/provider
+import ../src/config
+import ../src/session
+import ../src/coordinator
+import ../src/trace
+import ../src/watchdog
+import ../src/jobs
+import ../src/tui
+import ../src/lsp
+import ../src/mcp
+import ../src/plugins
+
+test "v050 fast native tools: tool_search_fast, tool_find_files, tool_outline, and large-file write hint" with fs, exec, rand {
+    let dir = f"/tmp/mage_v050_tools_{rand_u64()}"
+    fs_mkdir_all(f"{dir}/src")?
+    fs_mkdir_all(f"{dir}/docs")?
+    fs_write_text(f"{dir}/src/alpha.mg", "pub fn alpha_calc(x: i64) -> i64 {\n    return x + 1\n}\nstruct AlphaBox {\n    val: i64\n}\n")?
+    fs_write_text(f"{dir}/src/beta.ts", "export interface BetaCfg {\n  name: string\n}\nexport function alpha_calc() { return 2 }\n")?
+    fs_write_text(f"{dir}/docs/notes.md", "alpha_calc appears in docs too\n")?
+
+    let (all_out, all_m, all_fs, all_bs) = tool_search_fast(dir, "alpha_calc", "", "", 50)?
+    assert all_m == 3
+    assert all_fs >= 3
+    assert all_bs > 0
+    assert all_out.contains("src/alpha.mg:1:")
+    assert all_out.contains("src/beta.ts:4:")
+    assert all_out.contains("docs/notes.md:1:")
+
+    let (sub_out, sub_m, _, _) = tool_search_fast(dir, "alpha_calc", "src", "", 50)?
+    assert sub_m == 2
+    assert sub_out.contains("src/alpha.mg:1:")
+    assert not sub_out.contains("docs/notes.md")
+
+    let (glob_out, glob_m, _, _) = tool_search_fast(dir, "alpha_calc", "", "*.mg", 50)?
+    assert glob_m == 1
+    assert glob_out.contains("src/alpha.mg:1:")
+    assert not glob_out.contains("beta.ts")
+
+    let (zero_out, zero_m, _, _) = tool_search_fast(dir, "NONEXISTENT_TOKEN_999", "", "", 50)?
+    assert zero_m == 0
+    assert zero_out.contains("matches=0")
+
+    assert tool_search_fast(dir, "alpha_calc", "../etc", "", 10).is_err()
+    assert tool_search_fast(dir, "alpha_calc", "/etc/passwd", "", 10).is_err()
+
+    let found_all = tool_find_files(dir, "", 100)?
+    assert found_all.contains("src/alpha.mg")
+    assert found_all.contains("src/beta.ts")
+    assert found_all.contains("docs/notes.md")
+
+    let found_mg = tool_find_files(dir, "*.mg", 100)?
+    assert found_mg.contains("src/alpha.mg")
+    assert not found_mg.contains("src/beta.ts")
+
+    let found_sub = tool_find_files(dir, "beta", 100)?
+    assert found_sub.contains("src/beta.ts")
+    assert not found_sub.contains("src/alpha.mg")
+
+    let out_mg = tool_outline(dir, "src/alpha.mg", 50)?
+    assert out_mg.contains("L1: pub fn alpha_calc(x: i64) -> i64 {")
+    assert out_mg.contains("L4: struct AlphaBox {")
+
+    let out_ts = tool_outline(dir, "src/beta.ts", 50)?
+    assert out_ts.contains("L1: export interface BetaCfg {")
+    assert out_ts.contains("L4: export function alpha_calc() { return 2 }")
+
+    assert tool_outline(dir, "../escape.mg", 10).is_err()
+
+    let sb = StrBuf.new(4096)
+    let mut ln: i64 = 1
+    while ln <= 210 {
+        sb.push(f"line_{ln}\n")
+        ln += 1
+    }
+    let big_content = sb.to_str()
+    let w1 = tool_write(dir, "big.txt", "", big_content)?
+    assert not w1.contains("hint=prefer_edit_for_large_files")
+    let rev1 = file_rev(big_content)
+    let w_noop = tool_write(dir, "big.txt", rev1, big_content)?
+    assert w_noop.contains("noop_write=true")
+    assert not w_noop.contains("hint=prefer_edit_for_large_files")
+    let w2 = tool_write(dir, "big.txt", rev1, big_content + "extra\n")?
+    assert w2.contains("hint=prefer_edit_for_large_files")
+
+    let small_w1 = tool_write(dir, "small.txt", "", "a\nb\n")?
+    assert not small_w1.contains("hint=prefer_edit_for_large_files")
+    let small_w2 = tool_write(dir, "small.txt", file_rev("a\nb\n"), "a\nc\n")?
+    assert not small_w2.contains("hint=prefer_edit_for_large_files")
+}
+
+test "v050 throughput routing and peer-review reasoning effort in both adapters and provider" {
+    let or_route = ModelRoute(
+        name: "or-fast",
+        protocol: "openrouter",
+        provider: "openrouter",
+        model: "deepseek/deepseek-v3.2",
+        base_url: "https://openrouter.ai/api/v1/chat/completions",
+        api_key_env: "OPENROUTER_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 30000
+    )
+    let url_or_route = ModelRoute(
+        name: "or-by-url",
+        protocol: "openai_chat",
+        provider: "openrouter",
+        model: "deepseek/deepseek-v3.2",
+        base_url: "https://openrouter.ai/api/v1/chat/completions",
+        api_key_env: "OPENROUTER_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 30000
+    )
+    let req_no_ig = TurnRequest(
+        system_prompt: "sys",
+        messages: [CanonicalMessage(role: "user", content: "hi", tool_call_id: "", tool_calls: [], continuation: [])],
+        tools: [],
+        max_tokens: 1024,
+        timeout_ms: 15000,
+        stream: false,
+        provider_ignore: [],
+        workdir: "."
+    )
+    let req_with_ig = TurnRequest(
+        system_prompt: "sys",
+        messages: [CanonicalMessage(role: "user", content: "hi", tool_call_id: "", tool_calls: [], continuation: [])],
+        tools: [],
+        max_tokens: 1024,
+        timeout_ms: 15000,
+        stream: false,
+        provider_ignore: ["SlowA", "SlowB"],
+        workdir: "."
+    )
+
+    let b1 = build_adapter_request_body(or_route, req_no_ig)?
+    assert json_valid(b1)
+    assert b1.contains("\"provider\":{\"sort\":\"throughput\"}")
+
+    let b2 = build_adapter_request_body(or_route, req_with_ig)?
+    assert json_valid(b2)
+    assert b2.contains("\"provider\":{\"sort\":\"throughput\",\"ignore\":[\"SlowA\",\"SlowB\"]}")
+
+    let b3 = build_adapter_request_body(url_or_route, req_no_ig)?
+    assert json_valid(b3)
+    assert b3.contains("\"provider\":{\"sort\":\"throughput\"}")
+
+    let rev_body = build_peer_review_request(or_route, req_with_ig)?
+    assert json_valid(rev_body)
+    assert rev_body.contains("\"reasoning\":{\"effort\":\"low\"}")
+    assert rev_body.contains("\"provider\":{\"sort\":\"throughput\",\"ignore\":[\"SlowA\",\"SlowB\"]}")
+
+    let p_or_no_ig = build_openai_request_for_url("https://openrouter.ai/api/v1/chat/completions", "deepseek/v3", 4096, [make_user_text_message("hi")], true, [], "")
+    assert json_valid(p_or_no_ig)
+    assert p_or_no_ig.contains("\"provider\":{\"sort\":\"throughput\"}")
+
+    let p_or_ig = build_openai_request_for_url("https://openrouter.ai/api/v1/chat/completions", "deepseek/v3", 4096, [make_user_text_message("hi")], true, ["BadProv"], "")
+    assert json_valid(p_or_ig)
+    assert p_or_ig.contains("\"provider\":{\"sort\":\"throughput\",\"ignore\":[\"BadProv\"]}")
+
+    let p_rev = build_openai_raw_chat_request_for_url("https://openrouter.ai/api/v1/chat/completions", "deepseek/v3", "sys", "diff", 2048, ["BadProv"], "low")
+    assert json_valid(p_rev)
+    assert p_rev.contains("\"reasoning\":{\"effort\":\"low\"}")
+    assert p_rev.contains("\"provider\":{\"sort\":\"throughput\",\"ignore\":[\"BadProv\"]}")
+}
+
+test "v050 unlimited turns defaults and supervisor decision parser" {
+    let it = parse_cli_intent(["implement feature"])?
+    assert it.max_turns == 0
+    assert not it.max_turns_explicit
+
+    let it_zero = parse_cli_intent(["--max-turns", "0", "implement feature"])?
+    assert it_zero.max_turns == 0
+    assert it_zero.max_turns_explicit
+
+    let rec = parse_team_recipe(r#"{"tasks":[{"id":"t1","prompt":"work"}]}"#)?
+    assert rec.max_turns_per_worker == 0
+
+    let coord = coordinator_new(100000, 0, 2, 2, 2)?
+    let snap = coord_snapshot(coord)
+    assert snap.cap_units == 100000
+
+    assert not should_run_supervisor_checkin(10, 20, 20)
+    assert not should_run_supervisor_checkin(0, 0, 20)
+    assert not should_run_supervisor_checkin(0, 19, 20)
+    assert should_run_supervisor_checkin(0, 20, 20)
+    assert should_run_supervisor_checkin(0, 40, 20)
+
+    let (a1, g1) = parse_supervisor_decision(r#"{"action":"continue","guidance":"keep editing"}"#)
+    assert a1 == "continue" and g1 == "keep editing"
+
+    let (a2, g2) = parse_supervisor_decision(r#"```json
+{"action":"handover","guidance":"summarize and finish"}
+```"#)
+    assert a2 == "handover" and g2 == "summarize and finish"
+
+    let (a3, g3) = parse_supervisor_decision(r#"{"action":"stop","guidance":"stuck loop"}"#)
+    assert a3 == "stop" and g3 == "stuck loop"
+
+    let (a4, g4) = parse_supervisor_decision("not valid json at all")
+    assert a4 == "continue" and g4 == ""
+
+    let (a5, g5) = parse_supervisor_decision(r#"{"action":"bogus","guidance":"ignored"}"#)
+    assert a5 == "continue" and g5 == ""
+}
+
+priv fn mock_supervisor_handover_server(srv: i64, report_ch: chan<str>) needs { net, async } {
+    let mut saw_sup_checkin = false
+    let mut saw_sup_reasoning_low = false
+    let mut saw_handover_msg = false
+    let mut req_no: i64 = 1
+    while req_no <= 25 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        let body = http_req_body(conn)
+        if body.contains("Periodic supervisor check-in at turn 20") {
+            saw_sup_checkin = true
+            if body.contains("\"reasoning\":{\"effort\":\"low\"}") {
+                saw_sup_reasoning_low = true
+            }
+            let sup_resp = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"action\":\"handover\",\"guidance\":\"Compact and submit now.\"}"}}],"usage":{"prompt_tokens":80,"completion_tokens":20}}"#
+            let _ = http_respond(conn, 200, "application/json", sup_resp)
+        } else if req_no <= 19 {
+            let r_rd = f"{{\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"c_{req_no}\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"note.txt\\\"}}\"}}}}]}}}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}"
+            let _ = http_respond(conn, 200, "application/json", r_rd)
+        } else if req_no == 20 {
+            let r_wr = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c_20","type":"function","function":{"name":"write","arguments":"{\"path\":\"note.txt\",\"content\":\"updated_v050\\n\"}"}}]}}],"usage":{"prompt_tokens":120,"completion_tokens":25}}"#
+            let _ = http_respond(conn, 200, "application/json", r_wr)
+        } else {
+            if body.contains("[supervisor handover]") and body.contains("Compact and submit now.") {
+                saw_handover_msg = true
+            }
+            let r_sub = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c_21","type":"function","function":{"name":"submit","arguments":"{\"summary\":\"finished after handover\"}"}}]}}],"usage":{"prompt_tokens":90,"completion_tokens":20}}"#
+            let _ = http_respond(conn, 200, "application/json", r_sub)
+            break
+        }
+        req_no += 1
+    }
+    send(report_ch, f"checkin={saw_sup_checkin} reasoning_low={saw_sup_reasoning_low} handover={saw_handover_msg}")
+}
+
+test "v050 live e2e unlimited turns with mock supervisor handover compacts history and finishes cleanly" with fs, net, exec, env, fake_clock(50000), async, rand {
+    let dir = f"/tmp/mage_v050_sup_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/note.txt", "initial\n")?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<str> = chan(1)
+    let route = ModelRoute(
+        name: "sup-mock",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4.1",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "local_free",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let trace_path = f"{dir}/.mage/trace.jsonl"
+    let trace_handle = trace_new_with_run_id(trace_path, "run_sup", 50000)?
+    let coord = coordinator_new(500000, 0, 1, 1, 1)?
+    let wd = watchdog_new(50000, 1, [], 90000, 180000)
+    let mut job_reg = job_registry_new(f"{dir}/.mage/jobs")
+    let mut res: Result<(RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_supervisor_handover_server(srv, ch)
+        res = run_agent_worker_route_with_jobs(
+            "t_sup",
+            "w1",
+            route,
+            false,
+            route,
+            "k",
+            dir,
+            "",
+            [],
+            true,
+            false,
+            false,
+            "",
+            1,
+            "Read and update note.txt then submit.",
+            [],
+            0,
+            75,
+            coord,
+            wd,
+            trace_handle,
+            mut job_reg,
+            true
+        )
+        match res {
+            Ok(tup) {
+                if tup.0.turns < 21 {
+                    let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+                }
+            }
+            Err(_) {
+                let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+            }
+        }
+    }
+    let rep = recv(ch)
+    let (rr, _) = res?
+    assert rr.status == "submitted"
+    assert rr.turns == 21
+    assert rr.submission == "finished after handover"
+    assert rep.contains("checkin=true")
+    assert rep.contains("reasoning_low=true")
+    assert rep.contains("handover=true")
+    assert fs_read_text(f"{dir}/note.txt")?.contains("updated_v050")
+    let tr = fs_read_text(trace_path)?
+    assert tr.contains("supervisor_checkin")
+    assert tr.contains("action=handover")
+}
+
+priv fn mock_readonly_nudge_server(srv: i64, report_ch: chan<str>) needs { net, async } {
+    let mut saw_nudge_at_7 = false
+    let mut turn: i64 = 1
+    while turn <= 8 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        let body = http_req_body(conn)
+        if turn == 7 and body.contains("You have spent 6 turns reading without editing owned files; write/edit now and verify with tests") {
+            saw_nudge_at_7 = true
+        }
+        let mut resp = ""
+        if turn <= 6 {
+            resp = f"{{\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"ro_{turn}\",\"type\":\"function\",\"function\":{{\"name\":\"outline\",\"arguments\":\"{{\\\"path\\\":\\\"target.mg\\\"}}\"}}}}]}}}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}"
+        } else if turn == 7 {
+            resp = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"w7","type":"function","function":{"name":"write","arguments":"{\"path\":\"target.mg\",\"content\":\"fn ok() -> i64 {\\n    return 7\\n}\\n\"}"}}]}}],"usage":{"prompt_tokens":120,"completion_tokens":20}}"#
+        } else {
+            resp = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"s8","type":"function","function":{"name":"submit","arguments":"{\"summary\":\"done after nudge\"}"}}]}}],"usage":{"prompt_tokens":120,"completion_tokens":20}}"#
+        }
+        let _ = http_respond(conn, 200, "application/json", resp)
+        turn += 1
+    }
+    send(report_ch, f"nudge7={saw_nudge_at_7}")
+}
+
+test "v050 progress_guard injects turn-6 read-only nudge when owned_files non-empty and accepted_mutations == 0" with fs, net, exec, env, fake_clock(60000), async, rand {
+    let dir = f"/tmp/mage_v050_ro_nudge_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/target.mg", "fn ok() -> i64 {\n    return 1\n}\n")?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<str> = chan(1)
+    let route = ModelRoute(
+        name: "ro-mock",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4.1",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "local_free",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let trace_handle = trace_new_with_run_id(f"{dir}/.mage/trace.jsonl", "run_ro", 60000)?
+    let coord = coordinator_new(500000, 20, 1, 1, 1)?
+    let wd = watchdog_new(60000, 1, [], 90000, 180000)
+    let mut job_reg = job_registry_new(f"{dir}/.mage/jobs")
+    let mut res: Result<(RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_readonly_nudge_server(srv, ch)
+        res = run_agent_worker_route_with_jobs(
+            "t_ro",
+            "w1",
+            route,
+            false,
+            route,
+            "k",
+            dir,
+            "",
+            ["target.mg"],
+            false,
+            true,
+            false,
+            "",
+            1,
+            "Update target.mg",
+            [],
+            10,
+            75,
+            coord,
+            wd,
+            trace_handle,
+            mut job_reg,
+            true
+        )
+        match res {
+            Ok(tup) {
+                if tup.0.turns < 8 {
+                    let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+                }
+            }
+            Err(_) {
+                let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+            }
+        }
+    }
+    let rep = recv(ch)
+    let (rr, _) = res?
+    assert rr.status == "submitted"
+    assert rr.accepted_mutations == 1
+    assert rep == "nudge7=true"
+}
+
+test "v050 trace span attribution records actual non-zero duration_ms and total_ms on peer_review and refinery_merge" with fs, fake_clock(70000), rand {
+    let path = f"/tmp/mage_v050_trace_{rand_u64()}.jsonl"
+    let handle = trace_new_with_run_id(path, "run_span_v050", 70000)?
+    trace_emit_peer_review(handle, "t1", "rev-1", 1, "approve", "looks clean", 0, 70100, 70375, 0, 150, "gpt-4.1", "openai")
+    trace_emit_refinery_merge(handle, "w1", "t1", 70400, 70820, 5, 10, 120, 280, 0, 0, "", "", "", true)
+    let _ = trace_flush(handle)
+
+    let raw = fs_read_text(path)?
+    let lines = raw.lines()
+    assert lines.len() == 2
+    assert json_valid(lines[0])
+    assert json_get_str(lines[0], "event")? == "peer_review"
+    assert json_get_i64(lines[0], "duration_ms")? == 275
+    assert json_get_i64(lines[0], "total_ms")? == 275
+    assert json_get_i64(lines[0], "latency_ms")? == 275
+
+    assert json_valid(lines[1])
+    assert json_get_str(lines[1], "event")? == "refinery_merge"
+    assert json_get_i64(lines[1], "duration_ms")? == 420
+    assert json_get_i64(lines[1], "total_ms")? == 420
+    let _ = fs_remove(path)
+}
+
+test "v050 live fail_closed pre_tool hook, plugin tool execution, lsp_info, and REPL slash commands plus TUI status bar" with fs, exec, env, fake_clock(80000), async, rand {
+    let dir = f"/tmp/mage_v050_ext_{rand_u64()}"
+    let spill = f"{dir}/.mage/spill"
+    fs_mkdir_all(f"{dir}/.mage/tools")?
+    fs_mkdir_all(f"{dir}/.mage/hooks")?
+    fs_mkdir_all(spill)?
+    fs_write_text(f"{dir}/demo.mg", "fn demo() -> i64 {\n    return 1\n}\n")?
+
+    let blocker_sh = f"{dir}/block_run.sh"
+    fs_write_text(blocker_sh, "#!/bin/sh\nBODY=$(cat)\ncase \"$BODY\" in\n  *'\"tool\":\"run\"'*) echo 'policy_denied_run' >&2; exit 2 ;;\nesac\nexit 0\n")?
+    fs_chmod(blocker_sh, 493)?
+
+    fs_write_text(
+        f"{dir}/.mage/hooks/01_guard.json",
+        f"{{\"event\":\"pre_tool\",\"name\":\"deny_run\",\"command\":\"{blocker_sh}\",\"args\":[],\"timeout_ms\":5000,\"fail_closed\":true}}"
+    )?
+
+    let echo_tool_sh = f"{dir}/plug_echo.sh"
+    fs_write_text(echo_tool_sh, "#!/bin/sh\nBODY=$(cat)\nprintf 'plugin_ok:%s:%s' \"$MAGE_TOOL_NAME\" \"$BODY\"\n")?
+    fs_chmod(echo_tool_sh, 493)?
+
+    fs_write_text(
+        f"{dir}/.mage/tools/01_echo.json",
+        f"{{\"name\":\"custom_echo\",\"description\":\"Echo plugin tool\",\"command\":\"{echo_tool_sh}\",\"args\":[],\"schema\":{{\"type\":\"object\",\"properties\":{{\"msg\":{{\"type\":\"string\"}}}}}},\"timeout_ms\":5000,\"allow_mutation\":false}}"
+    )?
+
+    fs_write_text(
+        f"{dir}/.mage/config.toml",
+        "[mcp.local_srv]\ntransport = \"stdio\"\ncmd = \"/bin/cat\"\ntimeout_ms = 5000\n"
+    )?
+
+    let coord = coordinator_new(100000, 20, 2, 2, 2)?
+    let calls = [
+        ToolCall(id: "c_blk", name: "run", input_json: r#"{"cmd":"echo should_not_run"}"#),
+        ToolCall(id: "c_plg", name: "custom_echo", input_json: r#"{"msg":"hello_v050"}"#),
+        ToolCall(id: "c_lsp", name: "lsp_info", input_json: r#"{"path":"demo.mg","action":"detect"}"#),
+        ToolCall(id: "c_out", name: "outline", input_json: r#"{"path":"demo.mg"}"#)
+    ]
+    let outs = execute_tool_batch(dir, spill, 1, calls, coord)
+    assert outs.len() == 4
+    assert not outs[0].ok
+    assert outs[0].output.contains("hook_blocked(deny_run)")
+    assert outs[0].output.contains("policy_denied_run")
+
+    assert outs[1].ok
+    assert outs[1].output.contains("plugin_ok:custom_echo:")
+    assert outs[1].output.contains("hello_v050")
+
+    assert outs[2].ok
+    assert outs[2].output.contains("lang=magic")
+    assert outs[2].output.contains("bin=magic")
+
+    assert outs[3].ok
+    assert outs[3].output.contains("L1: fn demo() -> i64 {")
+
+    let env_map: Map<str, str> = {}
+    let _ = exec_run_ex("git", ["init"], dir, env_map, "", 10000)?
+    let _ = exec_run_ex("git", ["config", "user.name", "test"], dir, env_map, "", 5000)?
+    let _ = exec_run_ex("git", ["config", "user.email", "test@local"], dir, env_map, "", 5000)?
+    let _ = exec_run_ex("git", ["add", "demo.mg"], dir, env_map, "", 10000)?
+    let _ = exec_run_ex("git", ["commit", "-m", "init"], dir, env_map, "", 10000)?
+    fs_write_text(f"{dir}/demo.mg", "fn demo() -> i64 {\n    return 99\n}\n")?
+
+    let (plug_reg, mcp_servers) = load_workspace_extensions(dir)
+    assert plug_reg.tools.len() == 1
+    assert plug_reg.hooks.len() == 1
+    assert mcp_servers.len() == 1
+    assert mcp_servers[0].name == "local_srv"
+
+    let dummy_route = default_single_route("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY", "deepseek/v3")
+    let (a_diff, out_diff) = repl_handle_slash_command("/diff", dir, dummy_route, 2, 4, "completed", plug_reg, mcp_servers, false)
+    assert a_diff == "handled"
+    assert out_diff.contains("--- a/demo.mg")
+    assert out_diff.contains("-    return 1")
+    assert out_diff.contains("+    return 99")
+
+    let (a_lsp, out_lsp) = repl_handle_slash_command("/lsp demo.mg", dir, dummy_route, 2, 4, "completed", plug_reg, mcp_servers, false)
+    assert a_lsp == "handled"
+    assert out_lsp.contains("lang=magic")
+
+    let (a_mcp, out_mcp) = repl_handle_slash_command("/mcp", dir, dummy_route, 2, 4, "completed", plug_reg, mcp_servers, false)
+    assert a_mcp == "handled"
+    assert out_mcp.contains("local_srv")
+
+    let (a_plg, out_plg) = repl_handle_slash_command("/plugins", dir, dummy_route, 2, 4, "completed", plug_reg, mcp_servers, false)
+    assert a_plg == "handled"
+    assert out_plg.contains("custom_echo")
+    assert out_plg.contains("deny_run")
+
+    let (a_cmp, out_cmp) = repl_handle_slash_command("/complete /p", dir, dummy_route, 2, 4, "completed", plug_reg, mcp_servers, false)
+    assert a_cmp == "handled"
+    assert out_cmp.contains("/plugins")
+
+    let bar_plain = tui_render_status_bar(TuiStatus(
+        route_name: "openrouter",
+        model: "deepseek/v3",
+        turns: 3,
+        input_tokens: 1500,
+        output_tokens: 400,
+        cache_hit_pct: 60,
+        cost_micro_usd: 2500,
+        active_workers: 1,
+        phase: "completed",
+        elapsed_ms: 420,
+        width: 120
+    ), false)
+    assert bar_plain.contains("[completed]")
+    assert bar_plain.contains("openrouter/deepseek/v3")
+    assert bar_plain.contains("3t")
+    assert bar_plain.contains("$0.0025")
+    assert tui_visible_len(bar_plain) == bar_plain.len()
+
+    let bin = "/home/ubuntu/.t3/projects/exp-lab/mage/mage"
+    let mut repl_env: Map<str, str> = {}
+    repl_env.set("NO_COLOR", "1")
+    let (rc, rout, rerr) = exec_run_ex(bin, ["repl", "--dir", dir], dir, repl_env, "/diff\n/lsp demo.mg\n/mcp\n/plugins\n/complete /d\n/exit\n", 10000)?
+    assert rc == 0
+    assert rerr == "" or not rerr.contains("panic")
+    assert rout.contains("mage v0.5.0 interactive session")
+    assert rout.contains("+    return 99")
+    assert rout.contains("lang=magic")
+    assert rout.contains("local_srv")
+    assert rout.contains("custom_echo")
+    assert rout.contains("/diff")
+    assert tui_visible_len(rout) == rout.len()
+}

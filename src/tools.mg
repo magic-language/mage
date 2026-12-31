@@ -899,6 +899,432 @@ fn tool_search(workdir: str, pattern: str, max_matches: i64) -> Result<str, str>
     return Ok(out)
 }
 
+priv fn parse_leading_i64_token(line: str) -> i64 {
+    let tr = line.trim()
+    let sp = tr.find(" ")
+    let tok = if sp > 0 { tr[..sp] } else { tr }
+    return match tok.parse_i64() {
+        Some(n) => max(n, 0)
+        None => 0
+    }
+}
+
+priv fn strip_leading_dot_slash(p: str) -> str {
+    if p.starts_with("./") {
+        return p[2..]
+    }
+    return p
+}
+
+priv fn tools_simple_glob_match(pat: str, text: str) -> bool {
+    let p = pat.trim().to_lower()
+    if p == "" or p == "*" {
+        return true
+    }
+    let t = text.to_lower()
+    if not p.contains("*") and not p.contains("?") {
+        return t.contains(p)
+    }
+    if p.starts_with("*.") and not p[2..].contains("*") and not p[2..].contains("?") {
+        return t.ends_with(p[1..])
+    }
+    let parts = p.split("*")
+    let mut pos: i64 = 0
+    for part in parts {
+        if part == "" {
+            continue
+        }
+        let rest = t[pos..]
+        let idx = rest.find(part)
+        if idx < 0 {
+            return false
+        }
+        pos = pos + idx + part.len()
+    }
+    return true
+}
+
+priv fn search_single_file_fallback(base: str, rel_file: str, pattern: str, cap_matches: i64, max_chars: i64) -> Result<(str, i64, i64, i64), str> needs { fs } {
+    let full = f"{base}/{rel_file}"
+    let text = fs_read_text(full)?
+    let out = StrBuf.new(1024)
+    let mut matches: i64 = 0
+    let mut hit_cap = false
+    let mut line_no: i64 = 1
+    for line in text.lines() {
+        if line.contains(pattern) {
+            let clipped = if line.len() > 240 { line[..240] + "..." } else { line }
+            let h2 = line_hash2(line)
+            let row = f"{rel_file}:{line_no}:{h2}: {clipped}\n"
+            if out.len() + row.len() > max_chars {
+                hit_cap = true
+                break
+            }
+            out.push(row)
+            matches += 1
+            if matches >= cap_matches {
+                hit_cap = true
+                break
+            }
+        }
+        line_no += 1
+    }
+    let hdr = StrBuf.new(out.len() + 160)
+    hdr.push("matches=")
+    hdr.push_i64(matches)
+    hdr.push(" files_scanned=1 bytes_scanned=")
+    hdr.push_i64(text.len())
+    if hit_cap {
+        hdr.push(" truncated=true")
+    }
+    hdr.push("\n")
+    hdr.push(out.to_str())
+    return Ok((hdr.to_str(), matches, 1, text.len()))
+}
+
+fn tool_search_fast(workdir: str, pattern: str, path_filter: str, glob_filter: str, max_matches: i64) -> Result<(str, i64, i64, i64), str> needs { fs, exec } {
+    if pattern == "" {
+        return Err("search: empty pattern")
+    }
+    let base = strip_trailing_slashes(workdir.trim())
+    if base == "" or not fs_is_dir(base) {
+        return Err("search: invalid workdir")
+    }
+    let pf = path_filter.trim()
+    let mut target_arg = "."
+    let mut target_full = base
+    let mut target_rel = ""
+    if pf != "" and pf != "." {
+        target_full = safe_resolve_path(workdir, pf)?
+        target_rel = normalize_rel_path(pf)?
+        target_arg = target_rel
+    }
+    let gf = glob_filter.trim()
+    let mut gi: i64 = 0
+    while gi < gf.len() {
+        if gf.byte_at(gi) == 0 {
+            return Err("search: invalid glob_filter")
+        }
+        gi += 1
+    }
+    let cap_matches = clamp(if max_matches <= 0 { 50 } else { max_matches }, 1, 100)
+    let max_bytes: i64 = 16384
+
+    let mut rg_args: [str] = [
+        "--no-heading",
+        "--line-number",
+        "--with-filename",
+        "--color=never",
+        "--max-count",
+        f"{cap_matches}",
+        "--max-filesize=1M",
+        "--stats"
+    ]
+    if gf != "" {
+        rg_args.push("-g")
+        rg_args.push(gf)
+    }
+    rg_args.push("--")
+    rg_args.push(pattern)
+    rg_args.push(target_arg)
+
+    let env_map: Map<str, str> = {}
+    match exec_run_ex("/usr/bin/rg", rg_args, base, env_map, "", 10000) {
+        Ok(tup) {
+            let (rc, stdout, _stderr) = tup
+            if rc == 0 or rc == 1 {
+                let all_lines = stdout.lines()
+                let total_lines = all_lines.len()
+                let mut files_scanned: i64 = 0
+                let mut bytes_scanned: i64 = 0
+                let mut match_end = total_lines
+
+                let mut last_non_empty = total_lines - 1
+                while last_non_empty >= 0 and all_lines[last_non_empty].trim() == "" {
+                    last_non_empty -= 1
+                }
+                if last_non_empty >= 0 and all_lines[last_non_empty].trim().ends_with("seconds total") {
+                    let mut k = last_non_empty
+                    while k >= 0 and k >= last_non_empty - 12 {
+                        let tr = all_lines[k].trim()
+                        if tr.ends_with(" files searched") {
+                            files_scanned = parse_leading_i64_token(tr)
+                        } else if tr.ends_with(" bytes searched") {
+                            bytes_scanned = parse_leading_i64_token(tr)
+                        } else if tr.ends_with(" matches") {
+                            match_end = k
+                            if match_end > 0 and all_lines[match_end - 1].trim() == "" {
+                                match_end -= 1
+                            }
+                            break
+                        }
+                        k -= 1
+                    }
+                }
+                if rc == 1 {
+                    match_end = 0
+                }
+
+                let out = StrBuf.new(2048)
+                let mut matches: i64 = 0
+                let mut hit_cap = false
+                let mut idx: i64 = 0
+                while idx < match_end {
+                    let raw_line = all_lines[idx]
+                    idx += 1
+                    if raw_line == "" {
+                        continue
+                    }
+                    let c1 = raw_line.find(":")
+                    if c1 <= 0 {
+                        continue
+                    }
+                    let after_c1 = raw_line[c1 + 1..]
+                    let c2_rel = after_c1.find(":")
+                    if c2_rel <= 0 {
+                        continue
+                    }
+                    let rel_file = strip_leading_dot_slash(raw_line[..c1])
+                    let line_str = after_c1[..c2_rel]
+                    let text_part = after_c1[c2_rel + 1..]
+                    let clipped = if text_part.len() > 240 { text_part[..240] + "..." } else { text_part }
+                    let h2 = line_hash2(text_part)
+                    let row = f"{rel_file}:{line_str}:{h2}: {clipped}\n"
+                    if out.len() + row.len() > max_bytes {
+                        hit_cap = true
+                        break
+                    }
+                    out.push(row)
+                    matches += 1
+                    if matches >= cap_matches {
+                        if idx < match_end {
+                            hit_cap = true
+                        }
+                        break
+                    }
+                }
+                let hdr = StrBuf.new(out.len() + 160)
+                hdr.push("matches=")
+                hdr.push_i64(matches)
+                hdr.push(" files_scanned=")
+                hdr.push_i64(files_scanned)
+                hdr.push(" bytes_scanned=")
+                hdr.push_i64(bytes_scanned)
+                if hit_cap {
+                    hdr.push(" truncated=true")
+                }
+                hdr.push("\n")
+                hdr.push(out.to_str())
+                return Ok((hdr.to_str(), matches, files_scanned, bytes_scanned))
+            }
+        }
+        Err(_) {}
+    }
+
+    if target_rel != "" and not fs_is_dir(target_full) {
+        return search_single_file_fallback(base, target_rel, pattern, cap_matches, max_bytes)
+    }
+    return tool_search_ex(target_full, pattern, cap_matches)
+}
+
+fn tool_find_files(workdir: str, pattern: str, max_files: i64) -> Result<str, str> needs { fs, exec } {
+    let base = strip_trailing_slashes(workdir.trim())
+    if base == "" or not fs_is_dir(base) {
+        return Err("find_files: invalid workdir")
+    }
+    let cap = clamp(if max_files <= 0 { 200 } else { max_files }, 1, 500)
+    let pat = pattern.trim()
+    let is_glob = pat.contains("*") or pat.contains("?") or pat.contains("[")
+    let max_bytes: i64 = 16384
+
+    let mut rg_args: [str] = ["--files", "--color=never"]
+    if pat != "" and is_glob {
+        rg_args.push("-g")
+        rg_args.push(pat)
+    }
+    let env_map: Map<str, str> = {}
+    match exec_run_ex("/usr/bin/rg", rg_args, base, env_map, "", 10000) {
+        Ok(tup) {
+            let (rc, stdout, _stderr) = tup
+            if rc == 0 or rc == 1 {
+                let pat_low = pat.to_lower()
+                let out = StrBuf.new(2048)
+                let mut shown: i64 = 0
+                let mut total: i64 = 0
+                let mut truncated = false
+                for raw in stdout.lines() {
+                    let rel = strip_leading_dot_slash(raw.trim())
+                    if rel == "" {
+                        continue
+                    }
+                    if pat != "" and not is_glob and not rel.to_lower().contains(pat_low) {
+                        continue
+                    }
+                    total += 1
+                    if shown < cap and not truncated {
+                        let row = f"{rel}\n"
+                        if out.len() + row.len() > max_bytes and shown > 0 {
+                            truncated = true
+                        } else {
+                            out.push(row)
+                            shown += 1
+                        }
+                    } else {
+                        truncated = true
+                    }
+                }
+                let hdr = StrBuf.new(out.len() + 128)
+                hdr.push("files=")
+                hdr.push_i64(shown)
+                hdr.push(" total=")
+                hdr.push_i64(total)
+                if truncated {
+                    hdr.push(" truncated=true")
+                }
+                hdr.push("\n")
+                hdr.push(out.to_str())
+                return Ok(hdr.to_str())
+            }
+        }
+        Err(_) {}
+    }
+
+    let mut queue: [str] = [""]
+    let mut head: i64 = 0
+    let out = StrBuf.new(2048)
+    let mut shown: i64 = 0
+    let mut total: i64 = 0
+    let mut truncated = false
+    while head < queue.len() {
+        let cur_rel = queue[head]
+        head += 1
+        let cur_full = if cur_rel == "" { base } else { f"{base}/{cur_rel}" }
+        let entries = match fs_list_dir(cur_full) {
+            Ok(xs) => xs
+            Err(_) => continue
+        }
+        for name in entries {
+            if name == ".git" or name == "target" or name == ".mage" or name == "node_modules" {
+                continue
+            }
+            let child_rel = if cur_rel == "" { name } else { f"{cur_rel}/{name}" }
+            let child_full = f"{base}/{child_rel}"
+            if fs_is_dir(child_full) {
+                queue.push(child_rel)
+            } else {
+                if pat != "" and not tools_simple_glob_match(pat, child_rel) {
+                    continue
+                }
+                total += 1
+                if shown < cap and not truncated {
+                    let row = f"{child_rel}\n"
+                    if out.len() + row.len() > max_bytes and shown > 0 {
+                        truncated = true
+                    } else {
+                        out.push(row)
+                        shown += 1
+                    }
+                } else {
+                    truncated = true
+                }
+            }
+        }
+    }
+    let hdr = StrBuf.new(out.len() + 128)
+    hdr.push("files=")
+    hdr.push_i64(shown)
+    hdr.push(" total=")
+    hdr.push_i64(total)
+    if truncated {
+        hdr.push(" truncated=true")
+    }
+    hdr.push("\n")
+    hdr.push(out.to_str())
+    return Ok(hdr.to_str())
+}
+
+priv fn is_outline_decl_line(trimmed: str) -> bool {
+    if trimmed.starts_with("fn ") or trimmed.starts_with("pub fn ") or trimmed.starts_with("priv fn ") {
+        return true
+    }
+    if trimmed.starts_with("async fn ") or trimmed.starts_with("pub async fn ") {
+        return true
+    }
+    if trimmed.starts_with("struct ") or trimmed.starts_with("pub struct ") {
+        return true
+    }
+    if trimmed.starts_with("enum ") or trimmed.starts_with("pub enum ") {
+        return true
+    }
+    if trimmed.starts_with("trait ") or trimmed.starts_with("pub trait ") {
+        return true
+    }
+    if trimmed.starts_with("impl ") or trimmed.starts_with("impl<") {
+        return true
+    }
+    if trimmed.starts_with("class ") or trimmed.starts_with("def ") or trimmed.starts_with("async def ") {
+        return true
+    }
+    if trimmed.starts_with("func ") or trimmed.starts_with("type ") or trimmed.starts_with("pub type ") {
+        return true
+    }
+    if trimmed.starts_with("export fn") or trimmed.starts_with("export function") or trimmed.starts_with("export async function") {
+        return true
+    }
+    if trimmed.starts_with("export class") or trimmed.starts_with("export interface") or trimmed.starts_with("export type") {
+        return true
+    }
+    if trimmed.starts_with("function ") or trimmed.starts_with("interface ") {
+        return true
+    }
+    return false
+}
+
+fn tool_outline(workdir: str, rel_path: str, max_symbols: i64) -> Result<str, str> needs { fs } {
+    let full = safe_resolve_path(workdir, rel_path)?
+    let fsize = fs_stat_size(full)?
+    if fsize > 1048576 {
+        return Err(f"outline: file `{rel_path}` exceeds 1 MiB limit ({fsize} bytes)")
+    }
+    let content = fs_read_text(full)?
+    let cap = clamp(if max_symbols <= 0 { 200 } else { max_symbols }, 1, 1000)
+    let max_bytes: i64 = 16384
+    let all_lines = content.lines()
+    let total_lines = all_lines.len()
+    let out = StrBuf.new(2048)
+    let mut shown: i64 = 0
+    let mut truncated = false
+    let mut idx: i64 = 0
+    while idx < total_lines {
+        let trimmed = all_lines[idx].trim()
+        if is_outline_decl_line(trimmed) {
+            let line_no = idx + 1
+            let clipped = if trimmed.len() > 200 { trimmed[..200] + "..." } else { trimmed }
+            let row = f"L{line_no}: {clipped}\n"
+            if shown >= cap or (out.len() + row.len() > max_bytes and shown > 0) {
+                truncated = true
+                break
+            }
+            out.push(row)
+            shown += 1
+        }
+        idx += 1
+    }
+    let hdr = StrBuf.new(out.len() + 160)
+    hdr.push("path=")
+    hdr.push(rel_path)
+    hdr.push(" symbols=")
+    hdr.push_i64(shown)
+    hdr.push(" total_lines=")
+    hdr.push_i64(total_lines)
+    if truncated {
+        hdr.push(" truncated=true")
+    }
+    hdr.push("\n")
+    hdr.push(out.to_str())
+    return Ok(hdr.to_str())
+}
+
 priv fn check_expected_version_required(expected: str, cur_rev: str, cur_sha: str) -> Result<void, str> {
     let clean = expected.trim()
     if clean == "" {
@@ -1036,6 +1462,7 @@ fn tool_edit(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_
 fn tool_write(workdir: str, rel_path: str, expected_rev: str, content: str) -> Result<str, str> needs { fs } {
     let full = safe_resolve_path(workdir, rel_path)?
     let exists = fs_exists(full)?
+    let mut old_line_count: i64 = 0
     if expected_rev == "" {
         if exists {
             let cur = fs_read_text(full)?
@@ -1055,10 +1482,14 @@ fn tool_write(workdir: str, rel_path: str, expected_rev: str, content: str) -> R
         if cur == content {
             return Ok(f"ok path={rel_path} rev={cur_rev} file_sha256={cur_sha} bytes={content.len()} changed=false noop_write=true")
         }
+        old_line_count = cur.lines().len()
     }
     atomic_write_file(full, content)?
     let new_sha = file_sha256(content)
     let new_rev = new_sha[..12]
+    if exists and old_line_count > 200 {
+        return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha} bytes={content.len()} hint=prefer_edit_for_large_files")
+    }
     return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha} bytes={content.len()}")
 }
 

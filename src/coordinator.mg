@@ -255,7 +255,7 @@ struct TeamRecipe {
     max_build_permits: i64
     @json("budget_micro_usd", default: 50000)
     budget_micro_usd: i64
-    @json("max_turns_per_worker", default: 12)
+    @json("max_turns_per_worker", default: 0)
     max_turns_per_worker: i64
     @json("max_tokens", default: 16384)
     max_tokens: i64
@@ -342,7 +342,8 @@ fn coordinator_new_with_os_io(
     max_build_permits: i64,
     max_os_io_permits: i64
 ) -> Result<Mutex<Coordinator>, str> {
-    let b = match budget_new(budget_cap_units, max_total_turns) {
+    let eff_max_turns = if max_total_turns <= 0 { 1000000 } else { max_total_turns }
+    let b = match budget_new(budget_cap_units, eff_max_turns) {
         Ok(v) => v
         Err(code) => return Err(budget_err_msg(code))
     }

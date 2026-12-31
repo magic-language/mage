@@ -17,6 +17,10 @@ import billing
 import refinery
 import planner
 import session
+import tui
+import lsp
+import mcp
+import plugins
 
 struct RunResult {
     status: str
@@ -255,8 +259,309 @@ priv fn extract_rev_token(text: str) -> str {
     return ""
 }
 
+fn load_workspace_extensions(workdir: str) -> (PluginRegistry, [McpServerConfig]) needs { fs } {
+    let plug_reg = match plugins_load_dir(workdir) {
+        Ok(r) => r
+        Err(_) => plugin_registry_empty()
+    }
+    let mut mcp_servers: [McpServerConfig] = []
+    let cfg_path = f"{workdir}/.mage/config.toml"
+    let has_cfg = match fs_exists(cfg_path) {
+        Ok(b) => b
+        Err(_) => false
+    }
+    if has_cfg {
+        match fs_read_text(cfg_path) {
+            Ok(txt) {
+                match mcp_parse_servers_toml(txt) {
+                    Ok(srvs) => mcp_servers = srvs
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return (plug_reg, mcp_servers)
+}
+
+fn is_readonly_exploration_tool(name: str) -> bool {
+    return name == "search" or name == "grep" or name == "read" or name == "read_file" or name == "list_dir" or name == "find_files" or name == "outline"
+}
+
 fn is_read_only_tool(name: str) -> bool {
-    return name == "read" or name == "read_file" or name == "search" or name == "grep" or name == "list_dir" or name == "artifact"
+    return is_readonly_exploration_tool(name) or name == "artifact" or name == "lsp_info"
+}
+
+fn tool_lsp_info(workdir: str, rel_path: str, action: str, line: i64, col: i64) -> Result<str, str> needs { fs, exec, env } {
+    let full = safe_resolve_path(workdir, rel_path)?
+    let spec = lsp_detect_server(workdir, rel_path)?
+    let act = action.trim().to_lower()
+    let args_s = str_join(spec.args, " ")
+    let roots_s = str_join(spec.root_markers, ",")
+    if act == "" or act == "detect" {
+        return Ok(f"lang={spec.lang} bin={spec.bin} args={args_s} root_markers={roots_s}")
+    }
+    if act == "diagnostics" and spec.lang == "magic" {
+        let (_, _, chk_summary) = run_inline_magic_check(workdir, rel_path)
+        return Ok(f"lang=magic bin={spec.bin} {chk_summary}")
+    }
+    let text = fs_read_text(full)?
+    let root_uri = lsp_path_to_uri(workdir)
+    let file_uri = lsp_path_to_uri(full)
+    let sb = StrBuf.new(text.len() + 512)
+    sb.push(lsp_encode_frame(lsp_build_initialize_req(1, root_uri)))
+    sb.push(lsp_encode_frame(lsp_build_did_open_notif(file_uri, spec.lang, text)))
+    let safe_line = if line < 0 { 0 } else { line }
+    let safe_col = if col < 0 { 0 } else { col }
+    if act == "hover" {
+        sb.push(lsp_encode_frame(lsp_build_hover_req(2, file_uri, safe_line, safe_col)))
+    } else if act == "definition" {
+        sb.push(lsp_encode_frame(lsp_build_definition_req(2, file_uri, safe_line, safe_col)))
+    } else if act == "references" {
+        sb.push(lsp_encode_frame(lsp_build_references_req(2, file_uri, safe_line, safe_col)))
+    } else if act != "diagnostics" {
+        return Err(f"lsp_info: unknown action `{action}` (expected detect, hover, definition, references, diagnostics)")
+    }
+    let frames = lsp_run_stdio_exchange(spec.bin, spec.args, workdir, sb.to_str(), 10000)?
+    let out = StrBuf.new(512)
+    out.push(f"lang={spec.lang} bin={spec.bin} action={act} frames={frames.len()}")
+    for fr in frames {
+        if act == "hover" {
+            match lsp_parse_hover_resp(fr) {
+                Ok(h) {
+                    if h.found {
+                        out.push("\n")
+                        out.push(h.contents)
+                    }
+                }
+                Err(_) {}
+            }
+        } else if act == "definition" or act == "references" {
+            match lsp_parse_locations_resp(fr) {
+                Ok(locs) {
+                    for loc in locs {
+                        out.push(f"\n{loc.file}:{loc.line + 1}:{loc.col + 1}")
+                    }
+                }
+                Err(_) {}
+            }
+        } else if act == "diagnostics" {
+            match lsp_parse_diagnostics_notif(fr) {
+                Ok(diags) {
+                    for d in diags {
+                        out.push(f"\n{d.file}:{d.line + 1}:{d.col + 1} [sev={d.severity}] {d.message}")
+                    }
+                }
+                Err(_) {}
+            }
+        }
+    }
+    return Ok(out.to_str())
+}
+
+priv fn safe_hook_input_json(raw: str) -> str {
+    let t = raw.trim()
+    if t != "" and json_valid(t) {
+        return t
+    }
+    return json_escape(t)
+}
+
+fn run_pre_tool_hooks(plug_reg: PluginRegistry, workdir: str, tool_name: str, input_json: str) -> (bool, str) needs { exec } {
+    if plug_reg.hooks.len() == 0 {
+        return (false, "")
+    }
+    let payload = f"{{\"event\":\"pre_tool\",\"tool\":{json_escape(tool_name)},\"input\":{safe_hook_input_json(input_json)}}}"
+    match plugins_run_hooks(plug_reg, "pre_tool", payload, workdir) {
+        Ok(outcomes) {
+            for ho in outcomes {
+                if ho.blocked {
+                    let detail = if ho.stderr.trim() != "" {
+                        ho.stderr.trim()
+                    } else if ho.stdout.trim() != "" {
+                        ho.stdout.trim()
+                    } else {
+                        f"exit_code={ho.exit_code}"
+                    }
+                    return (true, f"hook_blocked({ho.hook_name}): {detail}")
+                }
+            }
+        }
+        Err(_) {}
+    }
+    return (false, "")
+}
+
+fn run_post_edit_hooks(plug_reg: PluginRegistry, workdir: str, tool_name: str, rel_path: str) -> str needs { exec } {
+    if plug_reg.hooks.len() == 0 {
+        return ""
+    }
+    let payload = f"{{\"event\":\"post_edit\",\"tool\":{json_escape(tool_name)},\"path\":{json_escape(rel_path)}}}"
+    let sb = StrBuf.new(128)
+    match plugins_run_hooks(plug_reg, "post_edit", payload, workdir) {
+        Ok(outcomes) {
+            for ho in outcomes {
+                if not ho.ok {
+                    let detail = if ho.stderr.trim() != "" { ho.stderr.trim() } else { ho.stdout.trim() }
+                    sb.push(f"\n[post_edit_hook:{ho.hook_name}] exit={ho.exit_code} {detail}")
+                }
+            }
+        }
+        Err(_) {}
+    }
+    return sb.to_str()
+}
+
+fn run_on_done_hooks(plug_reg: PluginRegistry, workdir: str, status: str, summary: str) needs { exec } {
+    if plug_reg.hooks.len() == 0 {
+        return
+    }
+    let payload = f"{{\"event\":\"on_done\",\"status\":{json_escape(status)},\"summary\":{json_escape(summary)}}}"
+    let _ = plugins_run_hooks(plug_reg, "on_done", payload, workdir)
+}
+
+priv fn find_mcp_server_cfg(servers: [McpServerConfig], name: str) -> Option<McpServerConfig> {
+    for s in servers {
+        if s.name == name {
+            return Some(s)
+        }
+    }
+    return None
+}
+
+priv fn dispatch_mcp_tool_call(mcp_servers: [McpServerConfig], tc: ToolCall) -> ToolExecOutcome needs { exec, net, clock } {
+    let t0 = now_ms()
+    match mcp_parse_qualified_name(tc.name) {
+        Err(e) {
+            let t1 = now_ms()
+            let mut oc = empty_outcome("exec", t0, t1)
+            oc.output = e
+            oc.exit_code = 1
+            return oc
+        }
+        Ok(pair) {
+            let (srv_name, tool_name) = pair
+            match find_mcp_server_cfg(mcp_servers, srv_name) {
+                None {
+                    let t1 = now_ms()
+                    let mut oc = empty_outcome("exec", t0, t1)
+                    oc.output = f"mcp: unknown server `{srv_name}` for tool `{tc.name}`"
+                    oc.exit_code = 1
+                    return oc
+                }
+                Some(cfg) {
+                    let res = mcp_call_tool(cfg, tool_name, tc.input_json)
+                    let t1 = now_ms()
+                    match res {
+                        Ok(cr) {
+                            let mut oc = empty_outcome("exec", t0, t1)
+                            oc.ok = cr.ok and not cr.is_error
+                            oc.output = cr.text
+                            oc.exit_code = if oc.ok { 0 } else { 1 }
+                            return oc
+                        }
+                        Err(e) {
+                            let mut oc = empty_outcome("exec", t0, t1)
+                            oc.output = e
+                            oc.exit_code = 1
+                            return oc
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn resolve_supervisor_interval() -> i64 needs { env } {
+    match env_get("MAGE_SUPERVISOR_INTERVAL") {
+        Some(v) {
+            match v.trim().parse_i64() {
+                Some(n) {
+                    if n > 0 {
+                        return n
+                    }
+                }
+                None {}
+            }
+        }
+        None {}
+    }
+    return 20
+}
+
+priv fn build_supervisor_checkin_prompt(
+    turns_done: i64,
+    accepted_mutations: i64,
+    cost_micro_usd: i64,
+    completed_steps: [str],
+    failed_attempts: [str]
+) -> str {
+    let sb = StrBuf.new(512)
+    sb.push(f"Periodic supervisor check-in at turn {turns_done}: accepted_mutations={accepted_mutations}, cost_micro_usd={cost_micro_usd}, completed_steps={completed_steps.len()}, failed_attempts={failed_attempts.len()}.\n")
+    let start_c = if completed_steps.len() > 8 { completed_steps.len() - 8 } else { 0 }
+    if start_c < completed_steps.len() {
+        sb.push("Recent steps: ")
+        let mut i = start_c
+        while i < completed_steps.len() {
+            if i > start_c {
+                sb.push(", ")
+            }
+            sb.push(completed_steps[i])
+            i += 1
+        }
+        sb.push("\n")
+    }
+    let start_f = if failed_attempts.len() > 4 { failed_attempts.len() - 4 } else { 0 }
+    if start_f < failed_attempts.len() {
+        sb.push("Recent failures: ")
+        let mut j = start_f
+        while j < failed_attempts.len() {
+            if j > start_f {
+                sb.push(" | ")
+            }
+            let fa = failed_attempts[j]
+            sb.push(if fa.len() > 120 { fa[..120] } else { fa })
+            j += 1
+        }
+        sb.push("\n")
+    }
+    sb.push("Decide whether to continue, compact history into a handover summary, or stop. Return STRICT JSON ONLY: {\"action\":\"continue\"|\"handover\"|\"stop\",\"guidance\":\"concise guidance\"}.")
+    return sb.to_str()
+}
+
+priv fn build_supervisor_handover_message(
+    task: str,
+    turns_done: i64,
+    accepted_mutations: i64,
+    completed_steps: [str],
+    guidance: str
+) -> str {
+    let sb = StrBuf.new(1024)
+    sb.push("[supervisor handover] Context compacted after ")
+    sb.push_i64(turns_done)
+    sb.push(" turns (accepted_mutations=")
+    sb.push_i64(accepted_mutations)
+    sb.push("). Worktree files and tracked revisions are intact.\n\nOriginal task:\n")
+    sb.push(if task.len() > 2000 { task[..2000] + "..." } else { task })
+    let start_c = if completed_steps.len() > 16 { completed_steps.len() - 16 } else { 0 }
+    if start_c < completed_steps.len() {
+        sb.push("\n\nRecent completed steps:\n")
+        let mut i = start_c
+        while i < completed_steps.len() {
+            sb.push("- ")
+            sb.push(completed_steps[i])
+            sb.push("\n")
+            i += 1
+        }
+    }
+    if guidance.trim() != "" {
+        sb.push("\nSupervisor guidance:\n")
+        sb.push(guidance.trim())
+        sb.push("\n")
+    }
+    sb.push("\nContinue directly from the current worktree state without repeating completed work, verify with tests, and call `submit` when done.")
+    return sb.to_str()
 }
 
 fn tool_category(name: str) -> str {
@@ -297,7 +602,7 @@ priv fn empty_outcome(cat: str, t0: i64, t1: i64) -> ToolExecOutcome {
     )
 }
 
-priv fn dispatch_read_only_tool(coord: Mutex<Coordinator>, workdir: str, spill_dir: str, tc: ToolCall) -> ToolExecOutcome needs { fs, clock, async } {
+priv fn dispatch_read_only_tool(coord: Mutex<Coordinator>, workdir: str, spill_dir: str, tc: ToolCall) -> ToolExecOutcome needs { fs, exec, env, clock, async } {
     let t0 = now_ms()
     let mut matches: i64 = 0
     let mut files_scanned: i64 = 0
@@ -311,9 +616,11 @@ priv fn dispatch_read_only_tool(coord: Mutex<Coordinator>, workdir: str, spill_d
         res = tool_read(workdir, path, start_line, max_lines)
     } else if tc.name == "search" or tc.name == "grep" {
         let pattern = parse_json_str_or(tc.input_json, "pattern", "")
+        let path_filter = parse_json_str_or(tc.input_json, "path", "")
+        let glob_filter = parse_json_str_or(tc.input_json, "glob", "")
         let max_matches = parse_json_i64_or(tc.input_json, "max_matches", 50)
         q_wait = coord_acquire_os_io(coord)
-        match tool_search_ex(workdir, pattern, max_matches) {
+        match tool_search_fast(workdir, pattern, path_filter, glob_filter, max_matches) {
             Ok(tup) {
                 let (out, m, fs_cnt, bs_cnt) = tup
                 matches = m
@@ -326,6 +633,22 @@ priv fn dispatch_read_only_tool(coord: Mutex<Coordinator>, workdir: str, spill_d
             }
         }
         coord_release_os_io(coord)
+    } else if tc.name == "find_files" {
+        let pattern = parse_json_str_or(tc.input_json, "pattern", "")
+        let max_files = parse_json_i64_or(tc.input_json, "max_files", 200)
+        q_wait = coord_acquire_os_io(coord)
+        res = tool_find_files(workdir, pattern, max_files)
+        coord_release_os_io(coord)
+    } else if tc.name == "outline" {
+        let path = parse_json_str_or(tc.input_json, "path", "")
+        let max_symbols = parse_json_i64_or(tc.input_json, "max_symbols", 200)
+        res = tool_outline(workdir, path, max_symbols)
+    } else if tc.name == "lsp_info" {
+        let path = parse_json_str_or(tc.input_json, "path", "")
+        let action = parse_json_str_or(tc.input_json, "action", "detect")
+        let line = parse_json_i64_or(tc.input_json, "line", 0)
+        let col = parse_json_i64_or(tc.input_json, "col", 0)
+        res = tool_lsp_info(workdir, path, action, line, col)
     } else if tc.name == "list_dir" {
         let path = parse_json_str_or(tc.input_json, "path", ".")
         res = tool_list_dir(workdir, path)
@@ -392,7 +715,7 @@ priv fn read_only_worker(
     spill_dir: str,
     tc: ToolCall,
     ch: Channel<(i64, ToolExecOutcome)>
-) needs { fs, clock, async } {
+) needs { fs, exec, env, clock, async } {
     let out = dispatch_read_only_tool(coord, workdir, spill_dir, tc)
     send(ch, (idx, out))
 }
@@ -501,7 +824,8 @@ priv fn dispatch_mutating_tool(
     mut known_revs: Map<str, str>,
     mut job_reg: JobRegistry,
     block_run: bool,
-    block_run_msg: str
+    block_run_msg: str,
+    plug_reg: PluginRegistry
 ) -> ToolExecOutcome needs { fs, exec, env, clock, async } {
     let t0 = now_ms()
     if tc.name == "edit" or tc.name == "edit_file" {
@@ -625,6 +949,12 @@ priv fn dispatch_mutating_tool(
             }
             Ok(out) {
                 record_known_rev(mut known_revs, path, extract_rev_token(out))
+                let post_note = if not is_noop_mutation_output(out) {
+                    run_post_edit_hooks(plug_reg, workdir, tc.name, path)
+                } else {
+                    ""
+                }
+                let out_with_hook = if post_note != "" { f"{out}{post_note}" } else { out }
                 if path.ends_with(".mg") {
                     let chk_wait = coord_acquire_build(coord)
                     let tc0 = now_ms()
@@ -632,7 +962,7 @@ priv fn dispatch_mutating_tool(
                     let tc1 = now_ms()
                     coord_release_build(coord)
                     let chk_dur = max(tc1 - tc0, 0)
-                    let final_out = if did_chk { f"{out}\n{chk_text}" } else { out }
+                    let final_out = if did_chk { f"{out_with_hook}\n{chk_text}" } else { out_with_hook }
                     return ToolExecOutcome(
                         ok: true,
                         output: final_out,
@@ -658,7 +988,7 @@ priv fn dispatch_mutating_tool(
                 }
                 return ToolExecOutcome(
                     ok: true,
-                    output: out,
+                    output: out_with_hook,
                     is_submit: false,
                     submission: "",
                     category: "edit",
@@ -752,6 +1082,12 @@ priv fn dispatch_mutating_tool(
             }
             Ok(out) {
                 record_known_rev(mut known_revs, path, extract_rev_token(out))
+                let post_note = if not is_noop_mutation_output(out) {
+                    run_post_edit_hooks(plug_reg, workdir, tc.name, path)
+                } else {
+                    ""
+                }
+                let out_with_hook = if post_note != "" { f"{out}{post_note}" } else { out }
                 if path.ends_with(".mg") {
                     let chk_wait = coord_acquire_build(coord)
                     let tc0 = now_ms()
@@ -759,7 +1095,7 @@ priv fn dispatch_mutating_tool(
                     let tc1 = now_ms()
                     coord_release_build(coord)
                     let chk_dur = max(tc1 - tc0, 0)
-                    let final_out = if did_chk { f"{out}\n{chk_text}" } else { out }
+                    let final_out = if did_chk { f"{out_with_hook}\n{chk_text}" } else { out_with_hook }
                     return ToolExecOutcome(
                         ok: true,
                         output: final_out,
@@ -785,7 +1121,7 @@ priv fn dispatch_mutating_tool(
                 }
                 return ToolExecOutcome(
                     ok: true,
-                    output: out,
+                    output: out_with_hook,
                     is_submit: false,
                     submission: "",
                     category: "edit",
@@ -1299,6 +1635,64 @@ priv fn dispatch_mutating_tool(
         }
     }
 
+    match plugins_find_tool(plug_reg, tc.name) {
+        Ok(ptdef) {
+            let pres = plugins_exec_tool(ptdef, tc.input_json, workdir)
+            let t1 = now_ms()
+            let dur = max(t1 - t0, 0)
+            return match pres {
+                Ok(pair) => {
+                    let (p_ok, p_out) = pair
+                    ToolExecOutcome(
+                        ok: p_ok,
+                        output: p_out,
+                        is_submit: false,
+                        submission: "",
+                        category: "exec",
+                        start_ms: t0,
+                        end_ms: t1,
+                        duration_ms: dur,
+                        queue_wait_ms: 0,
+                        exit_code: if p_ok { 0 } else { 1 },
+                        files_scanned: 0,
+                        bytes_scanned: 0,
+                        matches: 0,
+                        ran_check: false,
+                        check_ok: true,
+                        check_exit_code: 0,
+                        check_start_ms: 0,
+                        check_end_ms: 0,
+                        check_ms: 0,
+                        check_queue_wait_ms: 0
+                    )
+                }
+                Err(e) => ToolExecOutcome(
+                    ok: false,
+                    output: e,
+                    is_submit: false,
+                    submission: "",
+                    category: "exec",
+                    start_ms: t0,
+                    end_ms: t1,
+                    duration_ms: dur,
+                    queue_wait_ms: 0,
+                    exit_code: 1,
+                    files_scanned: 0,
+                    bytes_scanned: 0,
+                    matches: 0,
+                    ran_check: false,
+                    check_ok: true,
+                    check_exit_code: 0,
+                    check_start_ms: 0,
+                    check_end_ms: 0,
+                    check_ms: 0,
+                    check_queue_wait_ms: 0
+                )
+            }
+        }
+        Err(_) {}
+    }
+
     let t1 = now_ms()
     let dur = max(t1 - t0, 0)
     return ToolExecOutcome(
@@ -1325,7 +1719,7 @@ priv fn dispatch_mutating_tool(
     )
 }
 
-fn execute_tool_batch_with_jobs(
+fn execute_tool_batch_with_jobs_ext(
     workdir: str,
     spill_dir: str,
     step_id: i64,
@@ -1338,7 +1732,8 @@ fn execute_tool_batch_with_jobs(
     is_team_mode: bool,
     allow_noop: bool,
     accepted_mutations: i64,
-    turns_since_mutation: i64
+    turns_since_mutation: i64,
+    plug_reg: PluginRegistry
 ) -> [ToolExecOutcome] needs { fs, exec, env, clock, async } {
     let n = calls.len()
     let mut outcomes: [ToolExecOutcome] = []
@@ -1356,14 +1751,29 @@ fn execute_tool_batch_with_jobs(
             while i < n and is_read_only_tool(calls[i].name) {
                 i += 1
             }
-            let count = i - start
+            let mut runnable: [i64] = []
+            let mut h_idx = start
+            while h_idx < i {
+                let ht0 = now_ms()
+                let (h_blocked, h_reason) = run_pre_tool_hooks(plug_reg, workdir, calls[h_idx].name, calls[h_idx].input_json)
+                if h_blocked {
+                    let ht1 = now_ms()
+                    let mut boc = empty_outcome("read", ht0, ht1)
+                    boc.ok = false
+                    boc.output = h_reason
+                    boc.exit_code = 1
+                    outcomes[h_idx] = boc
+                } else {
+                    runnable.push(h_idx)
+                }
+                h_idx += 1
+            }
+            let count = runnable.len()
             if count >= 2 {
                 let ch: Channel<(i64, ToolExecOutcome)> = chan(count)
                 scope {
-                    let mut j = start
-                    while j < i {
-                        spawn read_only_worker(j, coord, workdir, spill_dir, calls[j], ch)
-                        j += 1
+                    for orig_j in runnable {
+                        spawn read_only_worker(orig_j, coord, workdir, spill_dir, calls[orig_j], ch)
                     }
                 }
                 let mut collected: i64 = 0
@@ -1374,8 +1784,9 @@ fn execute_tool_batch_with_jobs(
                     }
                     collected += 1
                 }
-            } else {
-                outcomes[start] = dispatch_read_only_tool(coord, workdir, spill_dir, calls[start])
+            } else if count == 1 {
+                let only_idx = runnable[0]
+                outcomes[only_idx] = dispatch_read_only_tool(coord, workdir, spill_dir, calls[only_idx])
             }
             let mut r_idx = start
             while r_idx < i {
@@ -1387,12 +1798,24 @@ fn execute_tool_batch_with_jobs(
                 r_idx += 1
             }
         } else {
+            let ht0 = now_ms()
+            let (h_blocked, h_reason) = run_pre_tool_hooks(plug_reg, workdir, calls[i].name, calls[i].input_json)
+            if h_blocked {
+                let ht1 = now_ms()
+                let mut boc = empty_outcome(tool_category(calls[i].name), ht0, ht1)
+                boc.ok = false
+                boc.output = h_reason
+                boc.exit_code = 1
+                outcomes[i] = boc
+                i += 1
+                continue
+            }
             let cur_muts = max(accepted_mutations + batch_mutations, 0)
             let safe_tsm = max(turns_since_mutation, 0)
             let pg_action = progress_guard_calibrated_action(is_team_mode, allow_noop, cur_muts, safe_tsm)
             let block_run = pg_action == "hard_block"
             let block_msg = progress_guard_message_for_state(is_team_mode, cur_muts)
-            let mut oc = dispatch_mutating_tool(workdir, spill_dir, step_id, i, calls[i], owned_files, allow_unrestricted, coord, mut known_revs, mut job_reg, block_run, block_msg)
+            let mut oc = dispatch_mutating_tool(workdir, spill_dir, step_id, i, calls[i], owned_files, allow_unrestricted, coord, mut known_revs, mut job_reg, block_run, block_msg, plug_reg)
             let cname = calls[i].name
             if pg_action == "soft_warn" and cname == "run" {
                 let rcmd = parse_json_str_or(calls[i].input_json, "cmd", "")
@@ -1409,6 +1832,43 @@ fn execute_tool_batch_with_jobs(
         }
     }
     return outcomes
+}
+
+fn execute_tool_batch_with_jobs(
+    workdir: str,
+    spill_dir: str,
+    step_id: i64,
+    calls: [ToolCall],
+    owned_files: [str],
+    allow_unrestricted: bool,
+    coord: Mutex<Coordinator>,
+    mut known_revs: Map<str, str>,
+    mut job_reg: JobRegistry,
+    is_team_mode: bool,
+    allow_noop: bool,
+    accepted_mutations: i64,
+    turns_since_mutation: i64
+) -> [ToolExecOutcome] needs { fs, exec, env, clock, async } {
+    let plug_reg = match plugins_load_dir(workdir) {
+        Ok(r) => r
+        Err(_) => plugin_registry_empty()
+    }
+    return execute_tool_batch_with_jobs_ext(
+        workdir,
+        spill_dir,
+        step_id,
+        calls,
+        owned_files,
+        allow_unrestricted,
+        coord,
+        mut known_revs,
+        mut job_reg,
+        is_team_mode,
+        allow_noop,
+        accepted_mutations,
+        turns_since_mutation,
+        plug_reg
+    )
 }
 
 fn execute_tool_batch_with_state(
@@ -1982,7 +2442,7 @@ fn run_peer_review_check_route(
         provider_ignore: ignored,
         workdir: wt_path
     )
-    match complete_route_with_key(route, api_key_override, req) {
+    match complete_route_with_key_and_reasoning(route, api_key_override, req, "low") {
         Err(pe) {
             if pe.confirmed_pre_gen {
                 let _ = coord_refund_provider_turn(coord, move lease)
@@ -2397,11 +2857,42 @@ fn run_agent_worker_wd(
         checked_at_ms: 0
     )
     let eff_budget_wait = if budget_wait_timeout_ms <= 0 { 30000 } else { budget_wait_timeout_ms }
+    let (plug_reg, mcp_servers) = load_workspace_extensions(workdir)
+    let sup_interval = resolve_supervisor_interval()
+    let mut consecutive_readonly_turns: i64 = 0
+    let mut readonly_nudge_sent = false
 
     let worker_t0 = now_ms()
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
 
-    while turns_done < max_turns {
+    while max_turns <= 0 or turns_done < max_turns {
+        if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
+            let sup_sys = "You are a concise coding-session supervisor. Output strict JSON only: {\"action\":\"continue\"|\"handover\"|\"stop\",\"guidance\":\"...\"}."
+            let sup_prompt = build_supervisor_checkin_prompt(turns_done, accepted_mutations, total_cost_micro, completed_steps, failed_attempts)
+            let sup_ign = watchdog_get_openrouter_ignored_providers(wd, now_ms())
+            let mut sup_action = "continue"
+            let mut sup_guidance = ""
+            match call_provider_raw_chat(api_url, api_key, model, sup_sys, sup_prompt, 256, 30000, sup_ign) {
+                Ok(sr) {
+                    let dec = parse_supervisor_decision(sr.assistant_text)
+                    sup_action = dec.0
+                    sup_guidance = dec.1
+                }
+                Err(_) {}
+            }
+            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin", f"turn={turns_done} action={sup_action} guidance={sup_guidance}")
+            let _ = trace_flush(trace_handle)
+            if sup_action == "stop" {
+                status = "supervisor_stopped"
+                break
+            }
+            if sup_action == "handover" {
+                let handoff = build_supervisor_handover_message(task, turns_done, accepted_mutations, completed_steps, sup_guidance)
+                messages = [make_user_text_message(handoff)]
+            } else if sup_guidance != "" {
+                messages.push(make_user_text_message(f"[supervisor] {sup_guidance}"))
+            }
+        }
         turns_done += 1
         watchdog_update_worker(wd, worker_id, task_id, "llm", turns_done, accepted_mutations, total_cost_micro, now_ms())
         match compact_messages_strict(messages, compact_cfg) {
@@ -2709,7 +3200,7 @@ fn run_agent_worker_wd(
         if resp.stop_reason == "length" or resp.stop_reason == "max_tokens" {
             consecutive_length_stops += 1
             failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
-            if consecutive_length_stops >= 3 or turns_done >= max_turns {
+            if consecutive_length_stops >= 3 or (max_turns > 0 and turns_done >= max_turns) {
                 status = f"incomplete_turn: {resp.stop_reason}"
                 break
             }
@@ -2736,7 +3227,7 @@ fn run_agent_worker_wd(
             let clean_text = resp.assistant_text.trim()
             if not clean_stop {
                 failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
-                if turns_done >= max_turns {
+                if max_turns > 0 and turns_done >= max_turns {
                     status = f"incomplete_turn: {resp.stop_reason}"
                     break
                 }
@@ -2746,7 +3237,7 @@ fn run_agent_worker_wd(
             }
             if clean_text == "" {
                 failed_attempts.push(f"turn_{turns_done}_empty_response")
-                if turns_done >= max_turns {
+                if max_turns > 0 and turns_done >= max_turns {
                     status = "empty_response"
                     break
                 }
@@ -2763,7 +3254,7 @@ fn run_agent_worker_wd(
                             status = "completed"
                             break
                         }
-                        if turns_done >= max_turns {
+                        if max_turns > 0 and turns_done >= max_turns {
                             status = "empty_changes"
                             break
                         }
@@ -2773,7 +3264,7 @@ fn run_agent_worker_wd(
                     }
                     Err(verr) {
                         failed_attempts.push(f"turn_{turns_done}_completion_rejected:{verr}")
-                        if turns_done >= max_turns {
+                        if max_turns > 0 and turns_done >= max_turns {
                             status = f"completion_rejected: {verr}"
                             break
                         }
@@ -2789,9 +3280,16 @@ fn run_agent_worker_wd(
         }
 
         let mut batch_has_run = false
+        let mut batch_has_mcp = false
+        let mut regular_wd_calls: [ToolCall] = []
         for tc_chk in resp.tool_calls {
-            if tc_chk.name == "run" {
-                batch_has_run = true
+            if tc_chk.name.starts_with("mcp__") {
+                batch_has_mcp = true
+            } else {
+                if tc_chk.name == "run" {
+                    batch_has_run = true
+                }
+                regular_wd_calls.push(tc_chk)
             }
         }
         let pre_batch_rev = if batch_has_run {
@@ -2800,21 +3298,65 @@ fn run_agent_worker_wd(
             ("", "")
         }
 
-        let outcomes = execute_tool_batch_with_jobs(
-            workdir,
-            spill_dir,
-            turns_done,
-            resp.tool_calls,
-            owned_files,
-            allow_unrestricted,
-            coord,
-            mut known_revs,
-            mut job_reg,
-            is_team_mode,
-            allow_noop,
-            accepted_mutations,
-            turns_since_mutation
-        )
+        let mut outcomes: [ToolExecOutcome] = []
+        if not batch_has_mcp {
+            outcomes = execute_tool_batch_with_jobs_ext(
+                workdir,
+                spill_dir,
+                turns_done,
+                resp.tool_calls,
+                owned_files,
+                allow_unrestricted,
+                coord,
+                mut known_revs,
+                mut job_reg,
+                is_team_mode,
+                allow_noop,
+                accepted_mutations,
+                turns_since_mutation,
+                plug_reg
+            )
+        } else {
+            let reg_out = if regular_wd_calls.len() > 0 {
+                execute_tool_batch_with_jobs_ext(
+                    workdir,
+                    spill_dir,
+                    turns_done,
+                    regular_wd_calls,
+                    owned_files,
+                    allow_unrestricted,
+                    coord,
+                    mut known_revs,
+                    mut job_reg,
+                    is_team_mode,
+                    allow_noop,
+                    accepted_mutations,
+                    turns_since_mutation,
+                    plug_reg
+                )
+            } else {
+                []
+            }
+            let mut r_idx: i64 = 0
+            for tc_w in resp.tool_calls {
+                if tc_w.name.starts_with("mcp__") {
+                    let ht0 = now_ms()
+                    let (h_blk, h_why) = run_pre_tool_hooks(plug_reg, workdir, tc_w.name, tc_w.input_json)
+                    if h_blk {
+                        let ht1 = now_ms()
+                        let mut boc = empty_outcome("exec", ht0, ht1)
+                        boc.output = h_why
+                        boc.exit_code = 1
+                        outcomes.push(boc)
+                    } else {
+                        outcomes.push(dispatch_mcp_tool_call(mcp_servers, tc_w))
+                    }
+                } else {
+                    outcomes.push(reg_out[r_idx])
+                    r_idx += 1
+                }
+            }
+        }
         let mut tool_result_blocks: [str] = []
         let mut openai_tool_msgs: [str] = []
         let mut did_submit = false
@@ -2965,7 +3507,7 @@ fn run_agent_worker_wd(
                     did_submit = true
                     submission = oc.submission
                 }
-                if not did_submit and ti == resp.tool_calls.len() - 1 {
+                if not did_submit and max_turns > 0 and ti == resp.tool_calls.len() - 1 {
                     let rem_nudge = wrap_up_nudge_remaining(turns_done, max(max_turns, 1), accepted_mutations, wrap_up_nudged)
                     if rem_nudge > 0 {
                         wrap_up_nudged = true
@@ -2996,7 +3538,7 @@ fn run_agent_worker_wd(
                     err_out = f"{oc.output}\n[loop_guard_escalate] 3rd identical failure; stopping."
                     doom_escalated = true
                 }
-                if not doom_escalated and ti == resp.tool_calls.len() - 1 {
+                if not doom_escalated and max_turns > 0 and ti == resp.tool_calls.len() - 1 {
                     let rem_nudge = wrap_up_nudge_remaining(turns_done, max(max_turns, 1), accepted_mutations, wrap_up_nudged)
                     if rem_nudge > 0 {
                         wrap_up_nudged = true
@@ -3038,8 +3580,20 @@ fn run_agent_worker_wd(
 
         if turn_mutated {
             turns_since_mutation = 0
+            consecutive_readonly_turns = 0
         } else {
             turns_since_mutation += 1
+            let mut all_ro_expl = resp.tool_calls.len() > 0
+            for tc_ro in resp.tool_calls {
+                if not is_readonly_exploration_tool(tc_ro.name) {
+                    all_ro_expl = false
+                }
+            }
+            if all_ro_expl and accepted_mutations == 0 {
+                consecutive_readonly_turns += 1
+            } else {
+                consecutive_readonly_turns = 0
+            }
         }
 
         if accepted_mutations > 0 or turn_test_passes > best_test_pass_count {
@@ -3075,6 +3629,11 @@ fn run_agent_worker_wd(
             messages.push(make_user_tool_results_message(tool_result_blocks))
         }
 
+        if not doom_escalated and not did_submit and accepted_mutations == 0 and owned_files.len() > 0 and consecutive_readonly_turns == 6 and not readonly_nudge_sent {
+            readonly_nudge_sent = true
+            messages.push(make_user_text_message("You have spent 6 turns reading without editing owned files; write/edit now and verify with tests"))
+        }
+
         if doom_escalated {
             status = "doom_loop_escalated"
             break
@@ -3085,6 +3644,7 @@ fn run_agent_worker_wd(
         }
     }
 
+    run_on_done_hooks(plug_reg, workdir, status, submission)
     let _ = job_cleanup_all(mut job_reg)
     let worker_wall = max(now_ms() - worker_t0, 1)
     trace_record_worker_wall(trace_handle, worker_wall)
@@ -4576,7 +5136,7 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     let mut cli_max_provider: i64 = 0
     let mut cli_max_builds: i64 = 0
     let mut cli_budget_micro: i64 = -1
-    let mut cli_max_turns: i64 = 0
+    let mut cli_max_turns: i64 = -1
     let mut cli_max_tokens: i64 = 0
     let mut cli_verify_cmd = ""
     let mut cli_peer_review = false
@@ -4663,7 +5223,7 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     }
     let max_builds = if cli_max_builds > 0 { cli_max_builds } else { recipe.max_build_permits }
     let budget_micro = if cli_budget_micro >= 0 { cli_budget_micro } else { recipe.budget_micro_usd }
-    let max_turns_per_worker = if cli_max_turns > 0 { cli_max_turns } else { max(recipe.max_turns_per_worker, 1) }
+    let max_turns_per_worker = if cli_max_turns >= 0 { cli_max_turns } else { max(recipe.max_turns_per_worker, 0) }
     let eff_max_tokens = if cli_max_tokens > 0 {
         cli_max_tokens
     } else if recipe.max_tokens > 0 {
@@ -4688,7 +5248,11 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
 
     let total_tasks = recipe.tasks.len()
     let num_workers = min(max_workers, total_tasks)
-    let max_total_turns = max(max(total_tasks, max_workers) * (max_turns_per_worker + max(eff_extra_turns, 0) + 6) * 2, 1)
+    let max_total_turns = if max_turns_per_worker <= 0 {
+        1000000
+    } else {
+        max(max(total_tasks, max_workers) * (max_turns_per_worker + max(eff_extra_turns, 0) + 6) * 2, 1)
+    }
 
     let coord = coordinator_new(budget_micro, max_total_turns, max_workers, max_provider, max_builds)?
     let wd = watchdog_new(stamp, total_tasks, eff_provider_ignore, 90000, 180000)
@@ -5698,6 +6262,36 @@ priv fn route_tools_with_delegate(allow_delegate: bool) -> [CanonicalToolSpec] {
     return tools
 }
 
+priv fn route_tools_with_extensions(
+    allow_delegate: bool,
+    plug_reg: PluginRegistry,
+    mcp_servers: [McpServerConfig]
+) -> [CanonicalToolSpec] needs { exec, net, clock } {
+    let mut tools = route_tools_with_delegate(allow_delegate)
+    for pt in plug_reg.tools {
+        tools.push(CanonicalToolSpec(
+            name: pt.name,
+            description: pt.description,
+            parameters_json: pt.schema_json
+        ))
+    }
+    for srv in mcp_servers {
+        match mcp_discover_tools(srv) {
+            Ok(mt_list) {
+                for mt in mt_list {
+                    tools.push(CanonicalToolSpec(
+                        name: mt.qualified_name,
+                        description: mt.description,
+                        parameters_json: mt.input_schema_json
+                    ))
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return tools
+}
+
 priv fn parse_delegate_specs(input_json: str) -> Result<[DelegateSpec], str> {
     let raw_tasks = match json_get_raw(input_json, "tasks") {
         Ok(r) => r
@@ -6100,11 +6694,15 @@ fn run_agent_worker_route_with_jobs(
     }
     history.push(CanonicalMessage(role: "user", content: initial_task, tool_call_id: "", tool_calls: [], continuation: []))
 
-    let tools_list = route_tools_with_delegate(allow_delegate)
+    let (plug_reg, mcp_servers) = load_workspace_extensions(workdir)
+    let tools_list = route_tools_with_extensions(allow_delegate, plug_reg, mcp_servers)
     let sys_prompt = canonical_system_prompt()
     let has_git_repo = base_sha != ""
     let max_retries: i64 = 3
     let guard_allow_noop = is_team_mode and allow_noop
+    let sup_interval = resolve_supervisor_interval()
+    let mut consecutive_readonly_turns: i64 = 0
+    let mut readonly_nudge_sent = false
 
     let mut failure_history: [str] = []
     let mut completed_steps: [str] = []
@@ -6189,7 +6787,42 @@ fn run_agent_worker_route_with_jobs(
     let mut next_soft_check_ms = soft_timeout_ms
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
 
-    while turns_done < max_turns {
+    while max_turns <= 0 or turns_done < max_turns {
+        if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
+            let sup_prompt = build_supervisor_checkin_prompt(turns_done, accepted_mutations, total_cost_micro, completed_steps, failed_attempts)
+            let sup_req = TurnRequest(
+                system_prompt: "You are a concise coding-session supervisor. Output strict JSON only: {\"action\":\"continue\"|\"handover\"|\"stop\",\"guidance\":\"...\"}.",
+                messages: [CanonicalMessage(role: "user", content: sup_prompt, tool_call_id: "", tool_calls: [], continuation: [])],
+                tools: [],
+                max_tokens: 256,
+                timeout_ms: 30000,
+                stream: false,
+                provider_ignore: [],
+                workdir: workdir
+            )
+            let mut sup_action = "continue"
+            let mut sup_guidance = ""
+            match complete_route_with_key_and_reasoning(route, api_key_override, sup_req, "low") {
+                Ok(sr) {
+                    let dec = parse_supervisor_decision(sr.assistant_text)
+                    sup_action = dec.0
+                    sup_guidance = dec.1
+                }
+                Err(_) {}
+            }
+            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin", f"turn={turns_done} action={sup_action} guidance={sup_guidance}")
+            let _ = trace_flush(trace_handle)
+            if sup_action == "stop" {
+                status = "supervisor_stopped"
+                break
+            }
+            if sup_action == "handover" {
+                let handoff = build_supervisor_handover_message(task, turns_done, accepted_mutations, completed_steps, sup_guidance)
+                history = [CanonicalMessage(role: "user", content: handoff, tool_call_id: "", tool_calls: [], continuation: [])]
+            } else if sup_guidance != "" {
+                history.push(CanonicalMessage(role: "user", content: f"[supervisor] {sup_guidance}", tool_call_id: "", tool_calls: [], continuation: []))
+            }
+        }
         let elapsed_worker_ms = max(now_ms() - worker_t0, 0)
         if hard_timeout_ms > 0 and elapsed_worker_ms >= hard_timeout_ms {
             let _ = trace_flush(trace_handle)
@@ -6536,7 +7169,7 @@ fn run_agent_worker_route_with_jobs(
         if low_stop == "length" or low_stop == "max_tokens" or low_stop == "incomplete" {
             consecutive_length_stops += 1
             failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
-            if consecutive_length_stops >= 3 or turns_done >= max_turns {
+            if consecutive_length_stops >= 3 or (max_turns > 0 and turns_done >= max_turns) {
                 status = f"incomplete_turn: {resp.stop_reason}"
                 break
             }
@@ -6572,7 +7205,7 @@ fn run_agent_worker_route_with_jobs(
             let clean_stop = low_stop == "stop" or low_stop == "end_turn" or low_stop == "completed" or low_stop == ""
             if not clean_stop {
                 failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
-                if turns_done >= max_turns {
+                if max_turns > 0 and turns_done >= max_turns {
                     status = f"incomplete_turn: {resp.stop_reason}"
                     break
                 }
@@ -6588,7 +7221,7 @@ fn run_agent_worker_route_with_jobs(
             }
             let clean_text = resp.assistant_text.trim()
             if clean_text == "" {
-                if turns_done >= max_turns {
+                if max_turns > 0 and turns_done >= max_turns {
                     status = "empty_response"
                     break
                 }
@@ -6602,11 +7235,11 @@ fn run_agent_worker_route_with_jobs(
         }
 
         let mut regular_calls: [ToolCall] = []
-        let mut has_delegate = false
+        let mut has_special = false
         let mut batch_has_run = false
         for tc in resp.tool_calls {
-            if tc.name == "delegate" {
-                has_delegate = true
+            if tc.name == "delegate" or tc.name.starts_with("mcp__") {
+                has_special = true
             } else {
                 if tc.name == "run" {
                     batch_has_run = true
@@ -6622,8 +7255,8 @@ fn run_agent_worker_route_with_jobs(
         let mut reg_run_mutated = false
 
         let mut outcomes: [ToolExecOutcome] = []
-        if not has_delegate {
-            outcomes = execute_tool_batch_with_jobs(
+        if not has_special {
+            outcomes = execute_tool_batch_with_jobs_ext(
                 workdir,
                 spill_dir,
                 turns_done,
@@ -6636,7 +7269,8 @@ fn run_agent_worker_route_with_jobs(
                 is_team_mode,
                 guard_allow_noop,
                 accepted_mutations,
-                turns_since_mutation
+                turns_since_mutation,
+                plug_reg
             )
             if batch_has_run {
                 let post_reg_rev = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
@@ -6646,7 +7280,7 @@ fn run_agent_worker_route_with_jobs(
             }
         } else {
             let reg_out = if regular_calls.len() > 0 {
-                execute_tool_batch_with_jobs(
+                execute_tool_batch_with_jobs_ext(
                     workdir,
                     spill_dir,
                     turns_done,
@@ -6659,7 +7293,8 @@ fn run_agent_worker_route_with_jobs(
                     is_team_mode,
                     guard_allow_noop,
                     accepted_mutations,
-                    turns_since_mutation
+                    turns_since_mutation,
+                    plug_reg
                 )
             } else {
                 []
@@ -6672,7 +7307,29 @@ fn run_agent_worker_route_with_jobs(
             }
             let mut r_idx: i64 = 0
             for tc in resp.tool_calls {
-                if tc.name == "delegate" {
+                if tc.name.starts_with("mcp__") {
+                    let ht0 = now_ms()
+                    let (h_blk, h_why) = run_pre_tool_hooks(plug_reg, workdir, tc.name, tc.input_json)
+                    if h_blk {
+                        let ht1 = now_ms()
+                        let mut boc = empty_outcome("exec", ht0, ht1)
+                        boc.output = h_why
+                        boc.exit_code = 1
+                        outcomes.push(boc)
+                    } else {
+                        outcomes.push(dispatch_mcp_tool_call(mcp_servers, tc))
+                    }
+                } else if tc.name == "delegate" {
+                    let ht0 = now_ms()
+                    let (h_blk, h_why) = run_pre_tool_hooks(plug_reg, workdir, tc.name, tc.input_json)
+                    if h_blk {
+                        let ht1 = now_ms()
+                        let mut boc = empty_outcome("exec", ht0, ht1)
+                        boc.output = h_why
+                        boc.exit_code = 1
+                        outcomes.push(boc)
+                        continue
+                    }
                     let pre_del_rev = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
                     if pre_del_rev.0 == "rev_error" or pre_del_rev.0 != last_clean_rev.0 or pre_del_rev.1 != last_clean_rev.1 {
                         direct_mutations += 1
@@ -6916,8 +7573,20 @@ fn run_agent_worker_route_with_jobs(
 
         if turn_mutated {
             turns_since_mutation = 0
+            consecutive_readonly_turns = 0
         } else {
             turns_since_mutation += 1
+            let mut all_ro_expl = resp.tool_calls.len() > 0
+            for tc_ro in resp.tool_calls {
+                if not is_readonly_exploration_tool(tc_ro.name) {
+                    all_ro_expl = false
+                }
+            }
+            if all_ro_expl and accepted_mutations == 0 {
+                consecutive_readonly_turns += 1
+            } else {
+                consecutive_readonly_turns = 0
+            }
         }
 
         if accepted_mutations > 0 or turn_test_passes > best_test_pass_count {
@@ -6944,6 +7613,17 @@ fn run_agent_worker_route_with_jobs(
             }
         }
 
+        if not doom_escalated and not did_submit and accepted_mutations == 0 and owned_files.len() > 0 and consecutive_readonly_turns == 6 and not readonly_nudge_sent {
+            readonly_nudge_sent = true
+            history.push(CanonicalMessage(
+                role: "user",
+                content: "You have spent 6 turns reading without editing owned files; write/edit now and verify with tests",
+                tool_call_id: "",
+                tool_calls: [],
+                continuation: []
+            ))
+        }
+
         if doom_escalated {
             status = "doom_loop_escalated"
             break
@@ -6954,6 +7634,7 @@ fn run_agent_worker_route_with_jobs(
         }
     }
 
+    run_on_done_hooks(plug_reg, workdir, status, submission)
     if cleanup_jobs_on_exit {
         let _ = job_cleanup_all(mut job_reg)
     }
@@ -7320,7 +8001,8 @@ fn execute_session_prompt_ex(
     let sid = f"s_{t0}"
     let mode = plan.mode
     let eff_workers = if mode == SessionMode.Direct { 1 } else { max(max_workers, 1) }
-    let coord = coordinator_new(max(budget_micro, 0), max((max_turns + 4) * eff_workers * 3, 1), eff_workers, eff_workers, max(eff_workers, 2))?
+    let coord_max_turns = if max_turns <= 0 { 1000000 } else { max((max_turns + 4) * eff_workers * 3, 1) }
+    let coord = coordinator_new(max(budget_micro, 0), coord_max_turns, eff_workers, eff_workers, max(eff_workers, 2))?
     let empty_ign: [str] = []
     let wd = watchdog_new(t0, 1, empty_ign, 90000, 180000)
     let trace_handle = trace_new_with_run_id(trace_path, sid, t0)?
@@ -7585,6 +8267,154 @@ priv fn cmd_session(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, 
     return Ok(session_exit_code(summary.outcome))
 }
 
+fn repl_slash_commands() -> [str] {
+    return ["/clear", "/complete", "/diff", "/exit", "/help", "/lsp", "/mcp", "/plugins", "/quit", "/status"]
+}
+
+priv fn repl_render_git_diff(repo_dir: str, target_file: str, use_color: bool) -> str needs { fs, exec } {
+    let tf = target_file.trim()
+    if tf != "" {
+        let norm = match normalize_rel_path(tf) {
+            Ok(p) => p
+            Err(e) => return f"[mage] /diff error: {e}"
+        }
+        let full = match safe_resolve_path(repo_dir, norm) {
+            Ok(p) => p
+            Err(e) => return f"[mage] /diff error: {e}"
+        }
+        let old_text = match git_exec(repo_dir, ["show", f"HEAD:{norm}"], 5000) {
+            Ok(t) => if t.0 == 0 { t.1 } else { "" }
+            Err(_) => ""
+        }
+        let new_text = match fs_read_text(full) {
+            Ok(s) => s
+            Err(_) => ""
+        }
+        return tui_render_diff(norm, old_text, new_text, 120, use_color)
+    }
+    match git_exec(repo_dir, ["diff", "--name-only"], 5000) {
+        Ok(t) {
+            if t.0 != 0 {
+                return "[mage] /diff: not a git repository or git diff unavailable"
+            }
+            let mut files: [str] = []
+            for ln in t.1.lines() {
+                let p = ln.trim()
+                if p != "" {
+                    files.push(p)
+                }
+            }
+            if files.len() == 0 {
+                return "[mage] /diff: no working tree changes"
+            }
+            let sb = StrBuf.new(512)
+            let limit = min(files.len(), 5)
+            let mut idx: i64 = 0
+            while idx < limit {
+                let fpath = files[idx]
+                let old_text = match git_exec(repo_dir, ["show", f"HEAD:{fpath}"], 5000) {
+                    Ok(ot) => if ot.0 == 0 { ot.1 } else { "" }
+                    Err(_) => ""
+                }
+                let new_text = match safe_resolve_path(repo_dir, fpath) {
+                    Ok(full) => match fs_read_text(full) {
+                        Ok(s) => s
+                        Err(_) => ""
+                    }
+                    Err(_) => ""
+                }
+                if idx > 0 {
+                    sb.push("\n")
+                }
+                sb.push(tui_render_diff(fpath, old_text, new_text, 80, use_color))
+                idx += 1
+            }
+            if files.len() > limit {
+                sb.push(f"\n... ({files.len() - limit} more modified files)")
+            }
+            return sb.to_str()
+        }
+        Err(e) => return f"[mage] /diff error: {e}"
+    }
+}
+
+fn repl_handle_slash_command(
+    line: str,
+    repo_dir: str,
+    route: ModelRoute,
+    total_turns: i64,
+    history_len: i64,
+    last_status: str,
+    plug_reg: PluginRegistry,
+    mcp_servers: [McpServerConfig],
+    use_color: bool
+) -> (str, str) needs { fs, exec } {
+    let trimmed = line.trim()
+    if trimmed == "/exit" or trimmed == "/quit" {
+        return ("exit", "")
+    }
+    if trimmed == "/help" {
+        return ("handled", "Commands: /status, /clear, /exit, /quit, /diff, /lsp <file>, /mcp, /plugins, /complete <prefix>, or enter any coding prompt.")
+    }
+    if trimmed == "/clear" {
+        return ("clear", "[mage] cleared conversation history")
+    }
+    if trimmed == "/status" {
+        return ("handled", f"[mage] route={route.protocol}:{route.model} turns={total_turns} history_msgs={history_len} last={last_status}")
+    }
+    if trimmed == "/diff" or trimmed.starts_with("/diff ") {
+        let arg = if trimmed.len() > 5 { trimmed[5..].trim() } else { "" }
+        return ("handled", repl_render_git_diff(repo_dir, arg, use_color))
+    }
+    if trimmed == "/lsp" or trimmed.starts_with("/lsp ") {
+        let arg = if trimmed.len() > 4 { trimmed[4..].trim() } else { "" }
+        if arg == "" {
+            return ("handled", "usage: /lsp <file>")
+        }
+        match lsp_detect_server(repo_dir, arg) {
+            Ok(spec) {
+                let args_s = str_join(spec.args, " ")
+                let roots_s = str_join(spec.root_markers, ",")
+                return ("handled", f"[mage] lsp file={arg} lang={spec.lang} bin={spec.bin} args=[{args_s}] roots=[{roots_s}]")
+            }
+            Err(e) => return ("handled", f"[mage] {e}")
+        }
+    }
+    if trimmed == "/mcp" {
+        if mcp_servers.len() == 0 {
+            return ("handled", "[mage] mcp servers: 0")
+        }
+        let sb = StrBuf.new(256)
+        sb.push(f"[mage] mcp servers: {mcp_servers.len()}")
+        for s in mcp_servers {
+            let target = if s.transport == "http" { s.url } else { s.cmd }
+            sb.push(f"\n  - {s.name} ({s.transport}): {target} timeout_ms={s.timeout_ms}")
+        }
+        return ("handled", sb.to_str())
+    }
+    if trimmed == "/plugins" {
+        let sb = StrBuf.new(256)
+        sb.push(f"[mage] plugins tools={plug_reg.tools.len()} hooks={plug_reg.hooks.len()}")
+        for t in plug_reg.tools {
+            sb.push(f"\n  tool: {t.name} -> {t.command}")
+        }
+        for h in plug_reg.hooks {
+            sb.push(f"\n  hook: {h.event}/{h.name} fail_closed={h.fail_closed} -> {h.command}")
+        }
+        return ("handled", sb.to_str())
+    }
+    if trimmed == "/complete" or trimmed.starts_with("/complete ") {
+        let prefix = if trimmed.len() > 9 { trimmed[9..].trim() } else { "/" }
+        let eff_prefix = if prefix == "" { "/" } else { prefix }
+        let matches = tui_complete_slash(eff_prefix, repl_slash_commands())
+        if matches.len() == 0 {
+            return ("handled", f"[mage] complete({eff_prefix}): (none)")
+        }
+        return ("handled", f"[mage] complete({eff_prefix}): {str_join(matches, \" \")}")
+    }
+    return ("prompt", "")
+}
+
 priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async, rand } {
     let (intent, config_path, trace_path, api_url_override, api_key_override, model_override, route_name) = parse_session_args(argv)?
     let cfg = if config_path.trim() != "" {
@@ -7597,8 +8427,19 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
     let vplan = discover_verify_plan(intent.repo_dir, verify_override)
     let eff_workers = if intent.workers_explicit { intent.max_workers } else { max(cfg.max_workers, 1) }
     let eff_budget = if intent.budget_explicit { intent.budget_micro_usd } else { cfg.budget_micro_usd }
-    print(f"mage v0.3.3 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    let (plug_reg, mcp_servers) = load_workspace_extensions(intent.repo_dir)
+    let mut use_color = true
+    match env_get("NO_COLOR") {
+        Some(v) {
+            if v.trim() != "" {
+                use_color = false
+            }
+        }
+        None {}
+    }
+    print(f"mage v0.5.0 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
+    let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
     let mut last_status = "idle"
     let mut total_turns: i64 = 0
@@ -7618,24 +8459,33 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         if line == "" {
             continue
         }
-        if line == "/exit" or line == "/quit" {
+        tui_history_push(mut prompt_history, line, 200)
+        let (slash_act, slash_out) = repl_handle_slash_command(
+            line,
+            intent.repo_dir,
+            route,
+            total_turns,
+            history.len(),
+            last_status,
+            plug_reg,
+            mcp_servers,
+            use_color
+        )
+        if slash_act == "exit" {
             break
         }
-        if line == "/help" {
-            print("Commands: /status, /clear, /exit, /quit, or enter any coding prompt.")
-            continue
-        }
-        if line == "/clear" {
+        if slash_act == "clear" {
             history = []
-            print("[mage] cleared conversation history")
+            print(slash_out)
             continue
         }
-        if line == "/status" {
-            print(f"[mage] route={route.protocol}:{route.model} turns={total_turns} history_msgs={history.len()} last={last_status}")
+        if slash_act == "handled" {
+            print(slash_out)
             continue
         }
         let empty_files: [str] = []
         let plan = build_execution_plan(line, empty_files, eff_workers, intent.mode_hint, false)
+        let turn_t0 = now_ms()
         match execute_session_prompt_ex(
             line,
             intent.repo_dir,
@@ -7656,6 +8506,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         ) {
             Ok(tup) {
                 let (summary, rr, next_hist) = tup
+                let turn_elapsed = max(now_ms() - turn_t0, 0)
                 history = next_hist
                 total_turns += rr.turns
                 last_status = session_outcome_str(summary.outcome)
@@ -7663,6 +8514,20 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
                     print(rr.submission.trim())
                 }
                 print(format_session_status(summary))
+                let st = TuiStatus(
+                    route_name: if route.name != "" { route.name } else { route.protocol },
+                    model: route.model,
+                    turns: total_turns,
+                    input_tokens: rr.input_tokens,
+                    output_tokens: rr.output_tokens,
+                    cache_hit_pct: rr.cache_hit_pct,
+                    cost_micro_usd: summary.cost_micro_usd,
+                    active_workers: eff_workers,
+                    phase: last_status,
+                    elapsed_ms: turn_elapsed,
+                    width: 120
+                )
+                print(tui_render_status_bar(st, use_color))
             }
             Err(e) {
                 last_status = f"error: {e}"
@@ -7684,7 +8549,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.3.9 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.0 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

@@ -259,11 +259,11 @@ fn canonical_system_prompt() -> str {
 }
 
 fn canonical_anthropic_tools_json() -> str {
-    return r#"[{"name":"read","description":"Read Hashline-formatted lines (<line>:<2-hex>| content) plus rev and file_sha256 (max 400 lines / 24576 chars). Automatically records the file revision for subsequent edit/write calls.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"]}},{"name":"search","description":"Bounded literal substring search across workspace files, skipping .git and target.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"max_matches":{"type":"integer"}},"required":["pattern"]}},{"name":"edit","description":"Atomic MVCC edit supporting Hashline mode (start_anchor, end_anchor, replacement) or exact replace (old_text, new_text). Automatically uses this worker's tracked revision from preload/read/edit/write when expected_sha256/expected_rev is omitted (rejects unread files); explicit expected_sha256 or expected_rev is also supported. Runs inline magic check on .mg files.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"start_anchor":{"type":"string"},"end_anchor":{"type":"string"},"replacement":{"type":"string"},"expected_sha256":{"type":"string"},"expected_rev":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"]}},{"name":"write","description":"Create a new file or version-checked atomic replace of an existing file. Automatically uses this worker's tracked revision from preload/read/edit/write when expected_rev is omitted (rejects unread existing files); explicit expected_rev is also supported. Runs inline magic check on .mg files.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"expected_rev":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},{"name":"run","description":"Execute a command in workdir with timeout (shell fallback if args omitted) and spill full output to an artifact log.","input_schema":{"type":"object","properties":{"cmd":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}},"required":["cmd"]}},{"name":"artifact","description":"Read numbered line slices from a spilled command output log.","input_schema":{"type":"object","properties":{"artifact":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["artifact"]}},{"name":"job_start","description":"Start a persistent background command and return its job_id.","input_schema":{"type":"object","properties":{"cmd":{"type":"string"},"cwd":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["cmd"]}},{"name":"job_status","description":"Poll status and exit code of a background job.","input_schema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}},{"name":"job_logs","description":"Tail recent output lines from a background job log.","input_schema":{"type":"object","properties":{"job_id":{"type":"string"},"tail_lines":{"type":"integer"},"max_bytes":{"type":"integer"}},"required":["job_id"]}},{"name":"job_kill","description":"Terminate a running background job.","input_schema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}},{"name":"job_list","description":"List all background jobs in this session.","input_schema":{"type":"object","properties":{}}},{"name":"submit","description":"Complete the task and return a concise structured summary.","input_schema":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]},"cache_control":{"type":"ephemeral"}}]"#
+    return r#"[{"name":"read","description":"Read Hashline-formatted lines (<line>:<2-hex>| content) plus rev and file_sha256 (max 400 lines / 24576 chars). Automatically records the file revision for subsequent edit/write calls.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"]}},{"name":"search","description":"Fast ripgrep-backed search across workspace files with optional path and glob filters.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"max_matches":{"type":"integer"}},"required":["pattern"]}},{"name":"find_files","description":"List workspace files matching an optional glob or substring pattern (.gitignore-aware).","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"max_files":{"type":"integer"}}}},{"name":"outline","description":"Extract top-level declarations with 1-based line numbers from a source file.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"max_symbols":{"type":"integer"}},"required":["path"]}},{"name":"lsp_info","description":"Inspect language server configuration or run LSP hover/definition/references/diagnostics on a file.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"action":{"type":"string"},"line":{"type":"integer"},"col":{"type":"integer"}},"required":["path"]}},{"name":"edit","description":"Atomic MVCC edit supporting Hashline mode (start_anchor, end_anchor, replacement) or exact replace (old_text, new_text). Automatically uses this worker's tracked revision from preload/read/edit/write when expected_sha256/expected_rev is omitted (rejects unread files); explicit expected_sha256 or expected_rev is also supported. Runs inline magic check on .mg files.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"start_anchor":{"type":"string"},"end_anchor":{"type":"string"},"replacement":{"type":"string"},"expected_sha256":{"type":"string"},"expected_rev":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"]}},{"name":"write","description":"Create a new file or version-checked atomic replace of an existing file. Automatically uses this worker's tracked revision from preload/read/edit/write when expected_rev is omitted (rejects unread existing files); explicit expected_rev is also supported. Runs inline magic check on .mg files.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"expected_rev":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},{"name":"run","description":"Execute a command in workdir with timeout (shell fallback if args omitted) and spill full output to an artifact log.","input_schema":{"type":"object","properties":{"cmd":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}},"required":["cmd"]}},{"name":"artifact","description":"Read numbered line slices from a spilled command output log.","input_schema":{"type":"object","properties":{"artifact":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["artifact"]}},{"name":"job_start","description":"Start a persistent background command and return its job_id.","input_schema":{"type":"object","properties":{"cmd":{"type":"string"},"cwd":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["cmd"]}},{"name":"job_status","description":"Poll status and exit code of a background job.","input_schema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}},{"name":"job_logs","description":"Tail recent output lines from a background job log.","input_schema":{"type":"object","properties":{"job_id":{"type":"string"},"tail_lines":{"type":"integer"},"max_bytes":{"type":"integer"}},"required":["job_id"]}},{"name":"job_kill","description":"Terminate a running background job.","input_schema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}},{"name":"job_list","description":"List all background jobs in this session.","input_schema":{"type":"object","properties":{}}},{"name":"submit","description":"Complete the task and return a concise structured summary.","input_schema":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]},"cache_control":{"type":"ephemeral"}}]"#
 }
 
 fn canonical_openai_tools_json() -> str {
-    return r#"[{"type":"function","function":{"name":"read","description":"Read Hashline-formatted lines (<line>:<2-hex>| content) plus rev and file_sha256 (max 400 lines / 24576 chars). Automatically records the file revision for subsequent edit/write calls.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"]}}},{"type":"function","function":{"name":"search","description":"Bounded literal substring search across workspace files, skipping .git and target.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"max_matches":{"type":"integer"}},"required":["pattern"]}}},{"type":"function","function":{"name":"edit","description":"Atomic MVCC edit supporting Hashline mode (start_anchor, end_anchor, replacement) or exact replace (old_text, new_text). Automatically uses this worker's tracked revision from preload/read/edit/write when expected_sha256/expected_rev is omitted (rejects unread files); explicit expected_sha256 or expected_rev is also supported. Runs inline magic check on .mg files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_anchor":{"type":"string"},"end_anchor":{"type":"string"},"replacement":{"type":"string"},"expected_sha256":{"type":"string"},"expected_rev":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"write","description":"Create a new file or version-checked atomic replace of an existing file. Automatically uses this worker's tracked revision from preload/read/edit/write when expected_rev is omitted (rejects unread existing files); explicit expected_rev is also supported. Runs inline magic check on .mg files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"expected_rev":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"run","description":"Execute a command in workdir with timeout (shell fallback if args omitted) and spill full output to an artifact log.","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}},"required":["cmd"]}}},{"type":"function","function":{"name":"artifact","description":"Read numbered line slices from a spilled command output log.","parameters":{"type":"object","properties":{"artifact":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["artifact"]}}},{"type":"function","function":{"name":"job_start","description":"Start a persistent background command and return its job_id.","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"cwd":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["cmd"]}}},{"type":"function","function":{"name":"job_status","description":"Poll status and exit code of a background job.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}}},{"type":"function","function":{"name":"job_logs","description":"Tail recent output lines from a background job log.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"tail_lines":{"type":"integer"},"max_bytes":{"type":"integer"}},"required":["job_id"]}}},{"type":"function","function":{"name":"job_kill","description":"Terminate a running background job.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}}},{"type":"function","function":{"name":"job_list","description":"List all background jobs in this session.","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"submit","description":"Complete the task and return a concise structured summary.","parameters":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}}]"#
+    return r#"[{"type":"function","function":{"name":"read","description":"Read Hashline-formatted lines (<line>:<2-hex>| content) plus rev and file_sha256 (max 400 lines / 24576 chars). Automatically records the file revision for subsequent edit/write calls.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"]}}},{"type":"function","function":{"name":"search","description":"Fast ripgrep-backed search across workspace files with optional path and glob filters.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"max_matches":{"type":"integer"}},"required":["pattern"]}}},{"type":"function","function":{"name":"find_files","description":"List workspace files matching an optional glob or substring pattern (.gitignore-aware).","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"max_files":{"type":"integer"}}}}},{"type":"function","function":{"name":"outline","description":"Extract top-level declarations with 1-based line numbers from a source file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"max_symbols":{"type":"integer"}},"required":["path"]}}},{"type":"function","function":{"name":"lsp_info","description":"Inspect language server configuration or run LSP hover/definition/references/diagnostics on a file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"action":{"type":"string"},"line":{"type":"integer"},"col":{"type":"integer"}},"required":["path"]}}},{"type":"function","function":{"name":"edit","description":"Atomic MVCC edit supporting Hashline mode (start_anchor, end_anchor, replacement) or exact replace (old_text, new_text). Automatically uses this worker's tracked revision from preload/read/edit/write when expected_sha256/expected_rev is omitted (rejects unread files); explicit expected_sha256 or expected_rev is also supported. Runs inline magic check on .mg files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_anchor":{"type":"string"},"end_anchor":{"type":"string"},"replacement":{"type":"string"},"expected_sha256":{"type":"string"},"expected_rev":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"write","description":"Create a new file or version-checked atomic replace of an existing file. Automatically uses this worker's tracked revision from preload/read/edit/write when expected_rev is omitted (rejects unread existing files); explicit expected_rev is also supported. Runs inline magic check on .mg files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"expected_rev":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"run","description":"Execute a command in workdir with timeout (shell fallback if args omitted) and spill full output to an artifact log.","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}},"required":["cmd"]}}},{"type":"function","function":{"name":"artifact","description":"Read numbered line slices from a spilled command output log.","parameters":{"type":"object","properties":{"artifact":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["artifact"]}}},{"type":"function","function":{"name":"job_start","description":"Start a persistent background command and return its job_id.","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"cwd":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["cmd"]}}},{"type":"function","function":{"name":"job_status","description":"Poll status and exit code of a background job.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}}},{"type":"function","function":{"name":"job_logs","description":"Tail recent output lines from a background job log.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"tail_lines":{"type":"integer"},"max_bytes":{"type":"integer"}},"required":["job_id"]}}},{"type":"function","function":{"name":"job_kill","description":"Terminate a running background job.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}}},{"type":"function","function":{"name":"job_list","description":"List all background jobs in this session.","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"submit","description":"Complete the task and return a concise structured summary.","parameters":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}}]"#
 }
 
 fn make_user_text_message(text: str) -> str {
@@ -318,13 +318,34 @@ fn build_anthropic_request(model: str, max_tokens: i64, messages_json: [str]) ->
     return build_anthropic_request_ex(model, max_tokens, messages_json, false)
 }
 
-priv fn append_provider_ignore_json(sb: StrBuf, provider_ignore: [str]) {
+fn is_openrouter_endpoint(api_url: str) -> bool {
+    return api_url.to_lower().contains("openrouter.ai")
+}
+
+priv fn append_provider_routing_json(sb: StrBuf, is_openrouter: bool, provider_ignore: [str]) {
     let mut clean: [str] = []
     for p in provider_ignore {
         let tr = p.trim()
         if tr != "" {
             clean.push(tr)
         }
+    }
+    if is_openrouter {
+        if clean.len() == 0 {
+            sb.push(",\"provider\":{\"sort\":\"throughput\"}")
+            return
+        }
+        sb.push(",\"provider\":{\"sort\":\"throughput\",\"ignore\":[")
+        let mut i: i64 = 0
+        while i < clean.len() {
+            if i > 0 {
+                sb.push(",")
+            }
+            sb.push(json_escape(clean[i]))
+            i += 1
+        }
+        sb.push("]}")
+        return
     }
     if clean.len() == 0 {
         return
@@ -341,12 +362,14 @@ priv fn append_provider_ignore_json(sb: StrBuf, provider_ignore: [str]) {
     sb.push("]}")
 }
 
-fn build_openai_request_with_ignore(
+fn build_openai_request_for_url(
+    api_url: str,
     model: str,
     max_tokens: i64,
     messages_json: [str],
     stream: bool,
-    provider_ignore: [str]
+    provider_ignore: [str],
+    reasoning_effort: str
 ) -> str {
     let sb = StrBuf.new(4096)
     sb.push("{\"model\":")
@@ -356,7 +379,13 @@ fn build_openai_request_with_ignore(
     if stream {
         sb.push(",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
     }
-    append_provider_ignore_json(sb, provider_ignore)
+    let eff = reasoning_effort.trim()
+    if eff != "" {
+        sb.push(",\"reasoning\":{\"effort\":")
+        sb.push(json_escape(eff))
+        sb.push("}")
+    }
+    append_provider_routing_json(sb, is_openrouter_endpoint(api_url), provider_ignore)
     sb.push(",\"tools\":")
     sb.push(canonical_openai_tools_json())
     sb.push(",\"tool_choice\":\"auto\",\"messages\":[{\"role\":\"system\",\"content\":")
@@ -370,6 +399,16 @@ fn build_openai_request_with_ignore(
     return sb.to_str()
 }
 
+fn build_openai_request_with_ignore(
+    model: str,
+    max_tokens: i64,
+    messages_json: [str],
+    stream: bool,
+    provider_ignore: [str]
+) -> str {
+    return build_openai_request_for_url("", model, max_tokens, messages_json, stream, provider_ignore, "")
+}
+
 fn build_openai_request_ex(model: str, max_tokens: i64, messages_json: [str], stream: bool) -> str {
     let empty: [str] = []
     return build_openai_request_with_ignore(model, max_tokens, messages_json, stream, empty)
@@ -379,6 +418,35 @@ fn build_openai_request(model: str, max_tokens: i64, messages_json: [str]) -> st
     return build_openai_request_ex(model, max_tokens, messages_json, false)
 }
 
+fn build_openai_raw_chat_request_for_url(
+    api_url: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: i64,
+    provider_ignore: [str],
+    reasoning_effort: str
+) -> str {
+    let sb = StrBuf.new(2048)
+    sb.push("{\"model\":")
+    sb.push(json_escape(model))
+    sb.push(",\"max_tokens\":")
+    sb.push_i64(max_tokens)
+    let eff = reasoning_effort.trim()
+    if eff != "" {
+        sb.push(",\"reasoning\":{\"effort\":")
+        sb.push(json_escape(eff))
+        sb.push("}")
+    }
+    append_provider_routing_json(sb, is_openrouter_endpoint(api_url), provider_ignore)
+    sb.push(",\"messages\":[{\"role\":\"system\",\"content\":")
+    sb.push(json_escape(system_prompt))
+    sb.push("},{\"role\":\"user\",\"content\":")
+    sb.push(json_escape(user_prompt))
+    sb.push("}]}")
+    return sb.to_str()
+}
+
 fn build_openai_raw_chat_request(
     model: str,
     system_prompt: str,
@@ -386,19 +454,7 @@ fn build_openai_raw_chat_request(
     max_tokens: i64,
     provider_ignore: [str]
 ) -> str {
-    let sb = StrBuf.new(2048)
-    sb.push("{\"model\":")
-    sb.push(json_escape(model))
-    sb.push(",\"max_tokens\":")
-    sb.push_i64(max_tokens)
-    sb.push(",\"reasoning\":{\"effort\":\"low\"}")
-    append_provider_ignore_json(sb, provider_ignore)
-    sb.push(",\"messages\":[{\"role\":\"system\",\"content\":")
-    sb.push(json_escape(system_prompt))
-    sb.push("},{\"role\":\"user\",\"content\":")
-    sb.push(json_escape(user_prompt))
-    sb.push("}]}")
-    return sb.to_str()
+    return build_openai_raw_chat_request_for_url("", model, system_prompt, user_prompt, max_tokens, provider_ignore, "low")
 }
 
 fn build_anthropic_raw_chat_request(
@@ -1558,7 +1614,7 @@ fn call_provider_with_ignore(
     let eff_max_tokens = if max_tokens <= 0 { 16384 } else { max_tokens }
     let use_openai = is_openai_endpoint(api_url)
     let payload = if use_openai {
-        build_openai_request_with_ignore(model, eff_max_tokens, messages_json, true, provider_ignore)
+        build_openai_request_for_url(api_url, model, eff_max_tokens, messages_json, true, provider_ignore, "")
     } else {
         build_anthropic_request_ex(model, eff_max_tokens, messages_json, true)
     }
@@ -1578,7 +1634,7 @@ fn call_provider_raw_chat(
     let eff_max_tokens = if max_tokens <= 0 { 1024 } else { max_tokens }
     let use_openai = is_openai_endpoint(api_url)
     let payload = if use_openai {
-        build_openai_raw_chat_request(model, system_prompt, user_prompt, eff_max_tokens, provider_ignore)
+        build_openai_raw_chat_request_for_url(api_url, model, system_prompt, user_prompt, eff_max_tokens, provider_ignore, "low")
     } else {
         build_anthropic_raw_chat_request(model, system_prompt, user_prompt, eff_max_tokens)
     }

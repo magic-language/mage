@@ -748,7 +748,7 @@ test "e2e prompt-first: direct disables delegate, swarm enforces max_workers and
     let it_w1 = parse_cli_intent(["--workers", "1", "fix bug"])?
     assert it_w1.workers_explicit
     assert it_w1.max_workers == 1
-    assert it_w1.max_turns == 45
+    assert it_w1.max_turns == 0
 
     let dir_direct = f"/tmp/mage_e2e_direct_{rand_u64()}"
     let _ = e2e_init_repo(dir_direct, "readme.txt", "hi\n")?
@@ -1015,7 +1015,7 @@ test "e2e interactive repl reads stdin line by line and handles slash commands" 
     let (rc, out, err) = exec_run_ex(bin, ["repl", "--dir", dir], dir, env_map, "/help\n/status\n/clear\n/exit\n", 10000)?
     assert rc == 0
     assert err == "" or not err.contains("panic")
-    assert out.contains("mage v0.3.3 interactive session")
+    assert out.contains("mage v0.5.0 interactive session")
     assert out.contains("Commands: /status, /clear, /exit, /quit")
     assert out.contains("turns=0 history_msgs=0")
     assert out.contains("cleared conversation history")
