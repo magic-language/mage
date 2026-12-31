@@ -161,7 +161,7 @@ test "merge conflict reports conflicted files and leaves base branch untouched" 
     assert br_out.trim() == ""
 }
 
-test "integration worktree create and cleanup are isolated and idempotent" with fs, exec, rand {
+test "integration worktree create and cleanup are isolated and idempotent" with fs, exec, rand, fake_clock(2000) {
     let dir = f"/tmp/mage_test_rf_wt_{rand_u64()}"
     init_test_repo(dir)?
     let head_before = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
@@ -180,10 +180,18 @@ test "integration worktree create and cleanup are isolated and idempotent" with 
     let repo_status = tgit_ok(dir, ["status", "--porcelain"], 10000)?
     assert repo_status == ""
 
-    fs_write_text(f"{iw.worktree_path}/scratch.txt", "isolated\n")?
+    let scratch = f"{iw.worktree_path}/scratch.txt"
+    fs_write_text(scratch, "isolated\n")?
     assert not fs_exists(f"{dir}/scratch.txt")?
+    let preserved = cleanup_integration_worktree(iw)?
+    assert preserved.contains(f"[preserved integration_worktree={iw.worktree_path}]")
+    assert fs_read_text(scratch)? == "isolated\n"
+    assert tgit_ok(dir, ["rev-parse", iw.temp_branch], 10000)? == wt_head
 
-    cleanup_integration_worktree(iw)?
+    assert fs_remove(scratch) == 0
+    fs_mkdir_all(f"{iw.worktree_path}/.mage")?
+    fs_write_text(f"{iw.worktree_path}/.mage/checkpoint.json", "{}")?
+    assert cleanup_integration_worktree(iw)? == ""
     assert not fs_exists(iw.worktree_path)?
     let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
     assert br_rc == 0
@@ -632,7 +640,7 @@ test "rename within owned scope is accepted and promoted" with fs, exec, rand, f
     assert br_out.trim() == ""
 }
 
-test "cleanup reports failures instead of silently ignoring them" with fs, exec, rand {
+test "cleanup reports failures instead of silently ignoring them" with fs, exec, rand, fake_clock(2000) {
     let dir = f"/tmp/mage_test_rf_cleanup_{rand_u64()}"
     init_test_repo(dir)?
     let iw = create_integration_worktree(dir, "master", "run_cleanup")?
@@ -652,4 +660,107 @@ test "cleanup reports failures instead of silently ignoring them" with fs, exec,
     let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
     assert br_rc == 0
     assert br_out.trim() == ""
+}
+
+priv fn assert_preserved_refinery_note(dir: str, res: IsolatedMergeResult, name: str, contents: str) -> Result<void, str> needs { fs, exec } {
+    let marker = "[preserved integration_worktree="
+    let start = res.error_msg.find(marker)
+    if start < 0 {
+        return Err(f"missing preservation message: {res.error_msg}")
+    }
+    let tail = res.error_msg[start + marker.len()..]
+    let end = tail.find("]")
+    if end < 0 {
+        return Err(f"invalid preservation message: {res.error_msg}")
+    }
+    let wp = tail[..end]
+    let note = f"{wp}/{name}"
+    if fs_read_text(note)? != contents {
+        return Err(f"note content changed: {note}")
+    }
+    let branch = tgit_ok(wp, ["symbolic-ref", "HEAD"], 10000)?
+    if not branch.starts_with("refs/heads/mage/integrate/") or tgit_ok(dir, ["rev-parse", branch], 10000)? != res.merged_sha {
+        return Err(f"integration branch not preserved: {branch}")
+    }
+    let _ = fs_remove(note)
+    let _ = tgit_ok(dir, ["worktree", "remove", wp], 10000)?
+    let _ = tgit_ok(dir, ["branch", "-D", branch[11..]], 10000)?
+    return Ok()
+}
+
+test "successful promotion preserves an ignored note created during verification" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_ignored_note_{rand_u64()}"
+    init_test_repo(dir)?
+    fs_write_text(f"{dir}/.gitignore", "local-note.txt\n")?
+    let _ = tgit_ok(dir, ["add", ".gitignore"], 10000)?
+    let _ = tgit_ok(dir, ["commit", "-m", "ignore local notes"], 10000)?
+
+    let res = integrate_branch_isolated(dir, "master", "worker", "ignored_note", "echo ignored-note > local-note.txt && git check-ignore -q local-note.txt", 10000)?
+    assert res.ok
+    assert res.failure_phase == ""
+    assert res.evidence.verify_passed
+    assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == res.merged_sha
+    assert_preserved_refinery_note(dir, res, "local-note.txt", "ignored-note\n")?
+}
+
+test "rejected promotion preserves an untracked note created during verification" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_untracked_note_{rand_u64()}"
+    init_test_repo(dir)?
+    let before = tgit_ok(dir, ["rev-parse", "master"], 10000)?
+
+    let res = integrate_branch_isolated(dir, "master", "worker", "untracked_note", "echo untracked-note > local-note.txt; exit 3", 10000)?
+    assert not res.ok
+    assert res.failure_phase == "verify_failed"
+    assert res.verify_exit_code == 3
+    assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == before
+    assert_preserved_refinery_note(dir, res, "local-note.txt", "untracked-note\n")?
+}
+
+test "expired refinery deadline prevents worktree creation" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_expired_{rand_u64()}"
+    init_test_repo(dir)?
+    let before = tgit_ok(dir, ["rev-parse", "master"], 10000)?
+
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "expired", "true", 10000, [], true, now_ms())?
+    assert not res.ok
+    assert res.failure_phase == "hard_timeout"
+    assert res.error_msg == "hard_timeout before promotion"
+    assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == before
+    assert not tgit_ok(dir, ["worktree", "list", "--porcelain"], 10000)?.contains("mage_refinery_expired_")
+    assert not tgit_ok(dir, ["branch", "--list"], 10000)?.contains("mage/integrate/")
+}
+
+test "slow verifier hits the hard deadline without promoting" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_slow_verify_{rand_u64()}"
+    init_test_repo(dir)?
+    let before = tgit_ok(dir, ["rev-parse", "master"], 10000)?
+    let verify = f"touch '{dir}/.git/verify-started'; sleep 3; touch '{dir}/.git/verify-finished'"
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_verify", verify, 10000, [], true, now_ms() + 500)?
+    assert not res.ok
+    assert res.failure_phase == "hard_timeout"
+    assert res.error_msg == "hard_timeout before promotion"
+    assert fs_exists(f"{dir}/.git/verify-started")?
+    assert not fs_exists(f"{dir}/.git/verify-finished")?
+    assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == before
+    assert not fs_exists(f"{dir}/worker.txt")?
+}
+
+test "slow integration merge hook hits the hard deadline without promoting" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_slow_merge_{rand_u64()}"
+    init_test_repo(dir)?
+    let before = tgit_ok(dir, ["rev-parse", "master"], 10000)?
+    let hook = f"{dir}/.git/hooks/post-merge"
+    fs_write_text(hook, f"#!/bin/sh\ntouch '{dir}/.git/merge-started'\nsleep 3\ntouch '{dir}/.git/merge-finished'\n")?
+    let env_map: Map<str, str> = {}
+    let (rc, _, _) = exec_run_ex("chmod", ["+x", hook], dir, env_map, "", 10000)?
+    assert rc == 0
+
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_merge", "true", 10000, [], true, now_ms() + 500)?
+    assert not res.ok
+    assert res.failure_phase == "hard_timeout"
+    assert res.error_msg == "hard_timeout before promotion"
+    assert fs_exists(f"{dir}/.git/merge-started")?
+    assert not fs_exists(f"{dir}/.git/merge-finished")?
+    assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == before
+    assert not fs_exists(f"{dir}/worker.txt")?
 }
