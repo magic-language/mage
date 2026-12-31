@@ -292,6 +292,67 @@ fn is_read_only_tool(name: str) -> bool {
     return is_readonly_exploration_tool(name) or name == "artifact" or name == "lsp_info"
 }
 
+fn compute_route_cache_hit_pct(proto: str, input_tokens: i64, cache_read_tokens: i64, cache_write_tokens: i64) -> i64 {
+    if proto == "anthropic_messages" {
+        return compute_anthropic_cache_hit_pct(input_tokens, cache_read_tokens, cache_write_tokens)
+    }
+    return compute_openai_cache_hit_pct(input_tokens, cache_read_tokens)
+}
+
+fn resolve_repo_base_sha(workdir: str) -> str needs { exec } {
+    match git_exec(workdir, ["rev-parse", "HEAD"], 5000) {
+        Ok(t) => {
+            if t.0 == 0 {
+                return t.1.trim()
+            }
+            return ""
+        }
+        Err(_) {
+            return ""
+        }
+    }
+}
+
+fn command_output_is_unfinished(output: str, exit_code: i64) -> bool {
+    if exit_code < 0 {
+        return true
+    }
+    if output.contains("status=still_running") {
+        return true
+    }
+    return false
+}
+
+fn command_counts_as_verification(output: str, exit_code: i64) -> bool {
+    if command_output_is_unfinished(output, exit_code) {
+        return false
+    }
+    return exit_code == 0
+}
+
+fn tool_call_can_parallelize(name: str) -> bool {
+    if name.starts_with("mcp__") {
+        return false
+    }
+    if name == "delegate" {
+        return false
+    }
+    return is_read_only_tool(name)
+}
+priv fn lsp_frame_is_response_for(frame_json: str, want_id: i64) -> bool {
+    let t = frame_json.trim()
+    if t == "" or not json_valid(t) {
+        return false
+    }
+    match json_get_raw(t, "id") {
+        Ok(raw) {
+            let v = raw.trim()
+            return v == f"{want_id}"
+        }
+        Err(_) => return false
+    }
+}
+
 fn tool_lsp_info(workdir: str, rel_path: str, action: str, line: i64, col: i64) -> Result<str, str> needs { fs, exec, env } {
     let full = safe_resolve_path(workdir, rel_path)?
     let spec = lsp_detect_server(workdir, rel_path)?
@@ -324,11 +385,16 @@ fn tool_lsp_info(workdir: str, rel_path: str, action: str, line: i64, col: i64) 
     }
     let frames = lsp_run_stdio_exchange(spec.bin, spec.args, workdir, sb.to_str(), 10000)?
     let out = StrBuf.new(512)
+    let mut matched_id: i64 = 0
     out.push(f"lang={spec.lang} bin={spec.bin} action={act} frames={frames.len()}")
     for fr in frames {
         if act == "hover" {
+            if not lsp_frame_is_response_for(fr, 2) {
+                continue
+            }
             match lsp_parse_hover_resp(fr) {
                 Ok(h) {
+                    matched_id += 1
                     if h.found {
                         out.push("\n")
                         out.push(h.contents)
@@ -337,8 +403,12 @@ fn tool_lsp_info(workdir: str, rel_path: str, action: str, line: i64, col: i64) 
                 Err(_) {}
             }
         } else if act == "definition" or act == "references" {
+            if not lsp_frame_is_response_for(fr, 2) {
+                continue
+            }
             match lsp_parse_locations_resp(fr) {
                 Ok(locs) {
+                    matched_id += 1
                     for loc in locs {
                         out.push(f"\n{loc.file}:{loc.line + 1}:{loc.col + 1}")
                     }
@@ -348,6 +418,7 @@ fn tool_lsp_info(workdir: str, rel_path: str, action: str, line: i64, col: i64) 
         } else if act == "diagnostics" {
             match lsp_parse_diagnostics_notif(fr) {
                 Ok(diags) {
+                    matched_id += 1
                     for d in diags {
                         out.push(f"\n{d.file}:{d.line + 1}:{d.col + 1} [sev={d.severity}] {d.message}")
                     }
@@ -356,6 +427,7 @@ fn tool_lsp_info(workdir: str, rel_path: str, action: str, line: i64, col: i64) 
             }
         }
     }
+    out.push(f" matched={matched_id}")
     return Ok(out.to_str())
 }
 
@@ -1204,7 +1276,7 @@ priv fn dispatch_mutating_tool(
                 Ok(stup) => {
                     let (still_running, sout, src, _sjid) = stup
                     ToolExecOutcome(
-                        ok: still_running or src == 0,
+                        ok: (not still_running) and src == 0,
                         output: sout,
                         is_submit: false,
                         submission: "",
@@ -1213,7 +1285,7 @@ priv fn dispatch_mutating_tool(
                         end_ms: t_exec1,
                         duration_ms: exec_dur,
                         queue_wait_ms: wait_ms,
-                        exit_code: if still_running { 0 } else { src },
+                        exit_code: if still_running { -1 } else { src },
                         files_scanned: 0,
                         bytes_scanned: 0,
                         matches: 0,
@@ -1257,8 +1329,9 @@ priv fn dispatch_mutating_tool(
         return match res {
             Ok(pair) => {
                 let (rc, out) = pair
+                let unfinished = command_output_is_unfinished(out, rc)
                 ToolExecOutcome(
-                    ok: rc == 0,
+                    ok: (not unfinished) and rc == 0,
                     output: out,
                     is_submit: false,
                     submission: "",
@@ -1267,7 +1340,7 @@ priv fn dispatch_mutating_tool(
                     end_ms: t_exec1,
                     duration_ms: exec_dur,
                     queue_wait_ms: wait_ms,
-                    exit_code: rc,
+                    exit_code: if unfinished { -1 } else { rc },
                     files_scanned: 0,
                     bytes_scanned: 0,
                     matches: 0,
@@ -2067,6 +2140,14 @@ priv fn compute_context_chars(messages: [str], use_openai: bool) -> i64 {
     return clamp(total, 0, 100000000)
 }
 
+priv fn compaction_overhead_tokens(system_prompt: str, tools: [CanonicalToolSpec], output_tokens: i64) -> i64 {
+    let tools_chars = canonical_tools_schema_chars(tools)
+    let mut chars = system_prompt.len() + tools_chars
+    chars = clamp(chars, 0, 4000000000)
+    let tool_tokens = estimate_tokens_from_chars(chars)
+    return tool_tokens + clamp(output_tokens, 0, 100000000) + 64
+}
+
 fn canonical_tools_schema_chars(tools: [CanonicalToolSpec]) -> i64 {
     let mut total: i64 = 0
     for t in tools {
@@ -2424,6 +2505,18 @@ priv fn git_exec_env(repo_dir: str, git_args: [str], env_map: Map<str, str>, tim
     return exec_run_ex("git", git_args, repo_dir, env_map, "", timeout_ms)
 }
 
+fn failed_run_pass_ceiling(best_test_pass_count: i64, best_check_ok: bool) -> i64 {
+    requires best_test_pass_count >= -1
+    let v = max(best_test_pass_count, -1)
+    if v < 0 {
+        return -1
+    }
+    if best_check_ok {
+        return v - 1
+    }
+    return v
+}
+
 fn can_salvage_max_turns_checkpoint(
     is_max_turns: bool,
     accepted_mutations: i64,
@@ -2482,7 +2575,198 @@ fn format_wrap_up_nudge(remaining: i64) -> str {
     return f"[mage] Only {remaining} turns remaining. Stop exploring unrelated files, run your final verification check/test, and call submit now if your assigned fix is ready."
 }
 
-fn create_best_checkpoint_snapshot(
+struct SnapshotIndexEdits {
+    to_add: [str]
+    to_remove: [str]
+}
+
+priv fn split_nul_fields(raw: str) -> [str] {
+    let mut out: [str] = []
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i < raw.len() {
+        if raw.byte_at(i) == 0 {
+            out.push(raw[start..i])
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < raw.len() {
+        out.push(raw[start..raw.len()])
+    }
+    return out
+}
+
+priv fn porcelain_z_push_add(edits: SnapshotIndexEdits, raw_path: str, untracked: bool) {
+    let p = unquote_git_path(raw_path)
+    if p == "" {
+        return
+    }
+    let norm = match normalize_rel_path(p) {
+        Ok(n) => n
+        Err(_) => p
+    }
+    if untracked and is_worker_mage_runtime_untracked(norm) {
+        return
+    }
+    if not str_list_contains(edits.to_add, norm) {
+        edits.to_add.push(norm)
+    }
+}
+
+priv fn porcelain_z_push_remove(edits: SnapshotIndexEdits, raw_path: str) {
+    let p = unquote_git_path(raw_path)
+    if p == "" {
+        return
+    }
+    let norm = match normalize_rel_path(p) {
+        Ok(n) => n
+        Err(_) => p
+    }
+    if is_worker_mage_runtime_untracked(norm) {
+        return
+    }
+    if not str_list_contains(edits.to_remove, norm) {
+        edits.to_remove.push(norm)
+    }
+}
+
+fn parse_porcelain_z(raw: str) -> SnapshotIndexEdits {
+    let mut edits = SnapshotIndexEdits(to_add: [], to_remove: [])
+    let fields = split_nul_fields(raw)
+    let mut i: i64 = 0
+    while i < fields.len() {
+        let f = fields[i]
+        i += 1
+        if f.len() < 4 {
+            continue
+        }
+        let xs = f[0..1]
+        let ys = f[1..2]
+        let path = f[3..]
+        let is_untracked = xs == "?" and ys == "?"
+        let is_rename = xs == "R" or ys == "R"
+        let is_copy = xs == "C" or ys == "C"
+        let is_delete = xs == "D" or ys == "D"
+        if is_copy {
+            porcelain_z_push_add(edits, path, false)
+            if i < fields.len() {
+                let orig = fields[i]
+                i += 1
+                let _ = orig
+            }
+            continue
+        }
+        if is_rename {
+            porcelain_z_push_add(edits, path, false)
+            let mut orig = ""
+            if i < fields.len() {
+                orig = fields[i]
+                i += 1
+            }
+            if orig != "" {
+                porcelain_z_push_remove(edits, orig)
+            }
+            continue
+        }
+        if is_delete {
+            porcelain_z_push_remove(edits, path)
+            continue
+        }
+        if is_untracked {
+            porcelain_z_push_add(edits, path, true)
+            continue
+        }
+        porcelain_z_push_add(edits, path, false)
+    }
+    return edits
+}
+
+priv fn git_exec_checked(
+    repo_dir: str,
+    git_args: [str],
+    env_map: Map<str, str>,
+    timeout_ms: i64,
+    label: str
+) -> Result<(str, str), str> needs { exec } {
+    let res = match git_exec_env(repo_dir, git_args, env_map, timeout_ms) {
+        Ok(t) => t
+        Err(e) => return Err(f"{label} error: {e}")
+    }
+    if res.0 != 0 {
+        return Err(f"{label} failed (rc={res.0}): {res.2.trim()}")
+    }
+    return Ok((res.1, res.2))
+}
+
+priv fn build_checkpoint_commit(
+    workdir: str,
+    task_id: str,
+    turn: i64,
+    test_pass_count: i64
+) -> Result<str, str> needs { fs, exec } {
+    let idx_file = f"{workdir}/.mage/best.index"
+    let env_map: Map<str, str> = {}
+    env_map.set("GIT_INDEX_FILE", idx_file)
+    let _ = fs_remove(idx_file)
+    let _ = git_exec_checked(workdir, ["read-tree", "HEAD"], env_map, 5000, "checkpoint git read-tree")?
+    let st = match git_exec(workdir, ["status", "--porcelain", "-z", "--untracked-files=all"], 10000) {
+        Ok(t) => t
+        Err(e) => return Err(f"checkpoint git status error: {e}")
+    }
+    if st.0 != 0 {
+        return Err(f"checkpoint git status failed (rc={st.0}): {st.2.trim()}")
+    }
+    let edits = parse_porcelain_z(st.1)
+    if edits.to_add.len() > 0 {
+        let mut add_args: [str] = ["add", "--"]
+        for p in edits.to_add {
+            add_args.push(p)
+        }
+        let _ = git_exec_checked(workdir, add_args, env_map, 30000, "checkpoint git add")?
+    }
+    if edits.to_remove.len() > 0 {
+        let mut rm_args: [str] = ["update-index", "--force-remove", "--"]
+        for p in edits.to_remove {
+            rm_args.push(p)
+        }
+        let _ = git_exec_checked(workdir, rm_args, env_map, 30000, "checkpoint git update-index")?
+    }
+    let wt = git_exec_checked(workdir, ["write-tree"], env_map, 5000, "checkpoint git write-tree")?
+    let tree_sha = wt.0.trim()
+    if tree_sha == "" {
+        return Err("checkpoint git write-tree produced an empty tree sha")
+    }
+    let df = match git_exec(workdir, ["diff", "--name-only", "HEAD", tree_sha], 10000) {
+        Ok(t) => t
+        Err(e) => return Err(f"checkpoint git diff error: {e}")
+    }
+    if df.0 != 0 {
+        return Err(f"checkpoint git diff failed (rc={df.0}): {df.2.trim()}")
+    }
+    let mut diff_count: i64 = 0
+    for ln in df.1.lines() {
+        let p = ln.trim()
+        if p == "" or p == ".mage" or p.starts_with(".mage/") {
+            continue
+        }
+        diff_count += 1
+    }
+    if diff_count <= 0 {
+        return Err("checkpoint snapshot has no tree diff against HEAD")
+    }
+    let cmsg = f"mage checkpoint {task_id} turn {turn} tests={test_pass_count}"
+    let ct = git_exec_checked(workdir, ["commit-tree", tree_sha, "-p", "HEAD", "-m", cmsg], env_map, 5000, "checkpoint git commit-tree")?
+    let sha = ct.0.trim()
+    if sha == "" {
+        return Err("checkpoint git commit-tree produced an empty commit sha")
+    }
+    let safe_tid = sanitize_id(task_id)
+    let _ = git_exec_checked(workdir, ["update-ref", f"refs/mage/best/{safe_tid}", sha], env_map, 5000, "checkpoint git update-ref")?
+    return Ok(sha)
+}
+
+fn create_best_checkpoint_snapshot_checked(
     workdir: str,
     task_id: str,
     turn: i64,
@@ -2490,59 +2774,15 @@ fn create_best_checkpoint_snapshot(
     test_pass_count: i64,
     check_ok: bool,
     has_git: bool
-) -> str needs { fs, exec, clock } {
-    let mut commit_sha = ""
-    if has_git {
-        let idx_file = f"{workdir}/.mage/best.index"
-        let env_map: Map<str, str> = {}
-        env_map.set("GIT_INDEX_FILE", idx_file)
-        let _ = fs_remove(idx_file)
-        match git_exec_env(workdir, ["read-tree", "HEAD"], env_map, 5000) {
-            Ok(rt) {
-                let (rt_rc, _, _) = rt
-                if rt_rc == 0 {
-                    match git_exec(workdir, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"], 5000) {
-                        Ok(st) {
-                            let (st_rc, st_out, _) = st
-                            if st_rc == 0 {
-                                let dirty = parse_porcelain_paths(st_out)
-                                if dirty.len() > 0 {
-                                    let mut add_args: [str] = ["add", "--"]
-                                    for dp in dirty {
-                                        add_args.push(dp)
-                                    }
-                                    let _ = git_exec_env(workdir, add_args, env_map, 10000)
-                                }
-                            }
-                        }
-                        Err(_) {}
-                    }
-                    match git_exec_env(workdir, ["write-tree"], env_map, 5000) {
-                        Ok(wt) {
-                            let (wt_rc, tree_out, _) = wt
-                            let tree_sha = tree_out.trim()
-                            if wt_rc == 0 and tree_sha != "" {
-                                match git_exec(workdir, ["commit-tree", tree_sha, "-p", "HEAD", "-m", f"mage checkpoint {task_id} turn {turn} tests={test_pass_count}"], 5000) {
-                                    Ok(ct) {
-                                        let (ct_rc, ct_out, _) = ct
-                                        let sha = ct_out.trim()
-                                        if ct_rc == 0 and sha != "" {
-                                            commit_sha = sha
-                                            let safe_tid = sanitize_id(task_id)
-                                            let _ = git_exec(workdir, ["update-ref", f"refs/mage/best/{safe_tid}", sha], 5000)
-                                        }
-                                    }
-                                    Err(_) {}
-                                }
-                            }
-                        }
-                        Err(_) {}
-                    }
-                }
-            }
-            Err(_) {}
-        }
-        let _ = fs_remove(idx_file)
+) -> Result<str, str> needs { fs, exec, clock } {
+    if not has_git {
+        return Err("checkpoint snapshot requires a git repository")
+    }
+    let built = build_checkpoint_commit(workdir, task_id, turn, test_pass_count)
+    let _ = fs_remove(f"{workdir}/.mage/best.index")
+    let commit_sha = match built {
+        Ok(s) => s
+        Err(e) => return Err(e)
     }
     let cp = BestCheckpoint(
         best_turn: turn,
@@ -2552,8 +2792,67 @@ fn create_best_checkpoint_snapshot(
         best_commit_sha: commit_sha,
         updated_at_ms: now_ms()
     )
-    let _ = save_best_checkpoint(f"{workdir}/.mage/best_checkpoint.json", cp)
-    return commit_sha
+    match save_best_checkpoint(f"{workdir}/.mage/best_checkpoint.json", cp) {
+        Ok(_) => {}
+        Err(e) => return Err(f"checkpoint persistence failed: {e}")
+    }
+    return Ok(commit_sha)
+}
+
+fn create_best_checkpoint_snapshot(
+    workdir: str,
+    task_id: str,
+    turn: i64,
+    mutations: i64,
+    test_pass_count: i64,
+    check_ok: bool,
+    has_git: bool
+) -> str needs { fs, exec, clock } {
+    match create_best_checkpoint_snapshot_checked(workdir, task_id, turn, mutations, test_pass_count, check_ok, has_git) {
+        Ok(s) => {
+            if s.trim() != "" {
+                return s.trim()
+            }
+            return ""
+        }
+        Err(_) => return ""
+    }
+}
+
+fn empty_best_checkpoint() -> BestCheckpoint {
+    return BestCheckpoint(
+        best_turn: 0,
+        best_mutations: 0,
+        best_test_pass_count: -1,
+        best_check_ok: false,
+        best_commit_sha: "",
+        updated_at_ms: 0
+    )
+}
+
+fn load_seeded_best_checkpoint(workdir: str) -> BestCheckpoint needs { fs } {
+    let path = f"{workdir}/.mage/best_checkpoint.json"
+    let loaded = match load_best_checkpoint(path) {
+        Ok(cp) => cp
+        Err(_) => return empty_best_checkpoint()
+    }
+    let sha = loaded.best_commit_sha.trim()
+    if sha == "" {
+        return empty_best_checkpoint()
+    }
+    let passes = max(loaded.best_test_pass_count, -1)
+    let muts = max(loaded.best_mutations, 0)
+    if passes < 0 and not loaded.best_check_ok and muts <= 0 {
+        return empty_best_checkpoint()
+    }
+    return BestCheckpoint(
+        best_turn: max(loaded.best_turn, 0),
+        best_mutations: muts,
+        best_test_pass_count: passes,
+        best_check_ok: loaded.best_check_ok,
+        best_commit_sha: sha,
+        updated_at_ms: loaded.updated_at_ms
+    )
 }
 
 fn build_resume_context(workdir: str) -> str needs { fs, exec } {
@@ -3171,6 +3470,12 @@ fn run_agent_worker_wd(
     let mut best_test_pass_count: i64 = -1
     let mut best_check_ok = false
     let mut best_checkpoint_sha = ""
+    let seeded_cp = load_seeded_best_checkpoint(workdir)
+    best_turn = seeded_cp.best_turn
+    best_mutations = seeded_cp.best_mutations
+    best_test_pass_count = seeded_cp.best_test_pass_count
+    best_check_ok = seeded_cp.best_check_ok
+    best_checkpoint_sha = seeded_cp.best_commit_sha
     let mut cur_rev_test_passes: i64 = -1
     let mut all_pricing_known = true
     let mut unknown_cost_turns: i64 = 0
@@ -3849,6 +4154,17 @@ fn run_agent_worker_wd(
             }
 
             let rej_reason = classify_tool_rejection_reason(tc.name, oc.ok, oc.output)
+            let (oc_h, oc_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
+            let oc_rev = RevisionEvidence(
+                task_id: task_id,
+                tree_sha: oc_t,
+                head_sha: oc_h,
+                verify_cmd: "",
+                verify_status: "unverified",
+                verify_passed: false,
+                verify_exit_code: -1,
+                checked_at_ms: 0
+            )
             trace_emit_tool_call_ex(
                 trace_handle,
                 task_id,
@@ -3887,6 +4203,20 @@ fn run_agent_worker_wd(
                 )
             }
 
+            if cur_rev_evidence.verify_passed and not evidence_matches_rev(cur_rev_evidence, oc_h, oc_t) {
+                cur_rev_evidence = RevisionEvidence(
+                    task_id: task_id,
+                    tree_sha: "",
+                    head_sha: "",
+                    verify_cmd: "",
+                    verify_status: "unverified",
+                    verify_passed: false,
+                    verify_exit_code: -1,
+                    checked_at_ms: 0
+                )
+                cur_rev_test_passes = -1
+                turn_test_passes = -1
+            }
             if oc.ok {
                 let rev_seen = extract_rev_token(oc.output)
                 if rev_seen != "" {
@@ -3925,7 +4255,7 @@ fn run_agent_worker_wd(
                         )
                     }
                 }
-                if tc.name == "run" {
+                if tc.name == "run" and command_counts_as_verification(oc.output, oc.exit_code) {
                     let parsed_tp = parse_test_pass_count(oc.output)
                     if parsed_tp >= 0 {
                         let (run_h, run_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
@@ -3933,18 +4263,16 @@ fn run_agent_worker_wd(
                             turn_test_passes = parsed_tp
                         }
                         cur_rev_test_passes = turn_test_passes
-                        if oc.exit_code == 0 {
-                            cur_rev_evidence = RevisionEvidence(
-                                task_id: task_id,
-                                tree_sha: run_t,
-                                head_sha: run_h,
-                                verify_cmd: "run",
-                                verify_status: "passed",
-                                verify_passed: true,
-                                verify_exit_code: 0,
-                                checked_at_ms: now_ms()
-                            )
-                        }
+                        cur_rev_evidence = RevisionEvidence(
+                            task_id: task_id,
+                            tree_sha: run_t,
+                            head_sha: run_h,
+                            verify_cmd: "run",
+                            verify_status: "passed",
+                            verify_passed: true,
+                            verify_exit_code: 0,
+                            checked_at_ms: now_ms()
+                        )
                     }
                 }
                 watchdog_clear_worker_error(wd, worker_id, now_ms())
@@ -3970,9 +4298,10 @@ fn run_agent_worker_wd(
                     tool_result_blocks.push(make_tool_result_block(tc.id, ok_out, false))
                 }
             } else {
-                if tc.name == "run" {
+                if tc.name == "run" and not command_output_is_unfinished(oc.output, oc.exit_code) {
                     let parsed_tp = parse_test_pass_count(oc.output)
-                    if parsed_tp > turn_test_passes {
+                    let verified_cap = failed_run_pass_ceiling(best_test_pass_count, best_check_ok)
+                    if parsed_tp >= 0 and parsed_tp <= verified_cap and parsed_tp > turn_test_passes {
                         turn_test_passes = parsed_tp
                     }
                 }
@@ -4006,15 +4335,21 @@ fn run_agent_worker_wd(
             }
             ti += 1
         }
+        while ti < resp.tool_calls.len() {
+            let tcc = resp.tool_calls[ti]
+            if use_openai {
+                openai_tool_msgs.push(make_openai_tool_result_message(tcc.id, "tool_call cancelled: batch aborted before execution"))
+            } else {
+                tool_result_blocks.push(make_tool_result_block(tcc.id, "tool_call cancelled: batch aborted before execution", true))
+            }
+            ti += 1
+        }
 
-        if batch_has_run and not turn_mutated {
+        if batch_has_run {
             let post_batch_rev = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
             if post_batch_rev.0 != pre_batch_rev.0 or post_batch_rev.1 != pre_batch_rev.1 {
-                accepted_mutations += 1
-                if first_mutation_turn == 0 {
-                    first_mutation_turn = turns_done
-                }
-                turn_mutated = true
+                turn_test_passes = -1
+                cur_rev_test_passes = -1
                 cur_rev_evidence = RevisionEvidence(
                     task_id: task_id,
                     tree_sha: "",
@@ -4025,6 +4360,13 @@ fn run_agent_worker_wd(
                     verify_exit_code: -1,
                     checked_at_ms: 0
                 )
+                if not turn_mutated {
+                    accepted_mutations += 1
+                    if first_mutation_turn == 0 {
+                        first_mutation_turn = turns_done
+                    }
+                    turn_mutated = true
+                }
             }
         }
 
@@ -4053,20 +4395,27 @@ fn run_agent_worker_wd(
             let safe_new_t = max(turn_test_passes, -1)
             let safe_prev_m = max(best_mutations, 0)
             let safe_new_m = max(accepted_mutations, 0)
-            if is_better_checkpoint(safe_prev_t, best_check_ok, safe_prev_m, safe_new_t, rev_check_ok, safe_new_m) {
-                best_turn = turns_done
-                best_mutations = safe_new_m
-                best_test_pass_count = safe_new_t
-                best_check_ok = rev_check_ok
-                best_checkpoint_sha = create_best_checkpoint_snapshot(
+            if safe_new_m > 0 and is_better_checkpoint(safe_prev_t, best_check_ok, safe_prev_m, safe_new_t, rev_check_ok, safe_new_m) {
+                match create_best_checkpoint_snapshot_checked(
                     workdir,
                     task_id,
-                    best_turn,
-                    best_mutations,
-                    best_test_pass_count,
-                    best_check_ok,
+                    turns_done,
+                    safe_new_m,
+                    safe_new_t,
+                    rev_check_ok,
                     base_sha != ""
-                )
+                ) {
+                    Ok(new_sha) {
+                        if new_sha != "" {
+                            best_turn = turns_done
+                            best_mutations = safe_new_m
+                            best_test_pass_count = safe_new_t
+                            best_check_ok = rev_check_ok
+                            best_checkpoint_sha = new_sha
+                        }
+                    }
+                    Err(_) {}
+                }
             }
         }
         watchdog_update_worker(wd, worker_id, task_id, "tools", turns_done, accepted_mutations, total_cost_micro, now_ms())
@@ -4095,18 +4444,25 @@ fn run_agent_worker_wd(
     }
 
     run_on_done_hooks(plug_reg, workdir, status, submission)
-    let _ = job_cleanup_all(mut job_reg)
+    let _job_clean_n = job_cleanup_all(mut job_reg)
     let worker_wall = max(now_ms() - worker_t0, 1)
     trace_record_worker_wall(trace_handle, worker_wall)
-    let _ = trace_flush(trace_handle)
+    let mut persist_errors: [str] = []
+    let tf_rc = trace_flush(trace_handle)
+    if tf_rc < 0 {
+        persist_errors.push(f"trace_flush_failed: rc={tf_rc}")
+    }
 
     let snap = coord_snapshot(coord)
     let spent_cents_report = if use_micro_usd { (total_cost_micro + 9999) / 10000 } else { total_cost_units }
     let remaining_cents_report = if use_micro_usd { snap.remaining_units / 10000 } else { snap.remaining_units }
     let reserved_cents_report = if use_micro_usd { snap.reserved_units / 10000 } else { snap.reserved_units }
 
-    let next_action = if status == "submitted" or status == "completed" { "done" } else { "inspect_checkpoint_and_resume" }
-    save_checkpoint(checkpoint_path, HandoffCheckpoint(
+    let (cur_gate_h, cur_gate_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
+    let gate_verified = evidence_matches_rev(cur_rev_evidence, cur_gate_h, cur_gate_t)
+    let gate_ok = best_check_ok or gate_verified or best_test_pass_count >= 0
+    let next_action = if (status == "submitted" or status == "completed") and gate_ok { "done" } else { "inspect_checkpoint_and_resume" }
+    match save_checkpoint(checkpoint_path, HandoffCheckpoint(
         task: task,
         workdir: workdir,
         turns_used: turns_done,
@@ -4114,8 +4470,13 @@ fn run_agent_worker_wd(
         completed: completed_steps,
         failed_attempts: failed_attempts,
         next_action: next_action
-    ))?
-
+    )) {
+        Ok(_) {}
+        Err(ce) => persist_errors.push(f"checkpoint_save_failed: {ce}")
+    }
+    if persist_errors.len() > 0 {
+        return Err(f"persistence_failed: {str_join(persist_errors, "; ")}")
+    }
     let hit_pct = if use_openai {
         compute_openai_cache_hit_pct(clamp(total_input, 0, 100000000), clamp(total_cache_read, 0, 100000000))
     } else {
@@ -4612,6 +4973,63 @@ priv fn commit_worker_changes(
     return (ready, fail_phase, err_msg)
 }
 
+fn validate_salvage_candidate_commit(
+    wt_path: str,
+    base_sha: str,
+    candidate_sha: str
+) -> Result<i64, str> needs { exec } {
+    let cs = candidate_sha.trim()
+    if cs == "" {
+        return Err("empty_checkpoint_sha")
+    }
+    let cat = match git_exec(wt_path, ["cat-file", "-t", cs], 5000) {
+        Ok(t) => t
+        Err(e) => return Err(f"candidate lookup error: {e}")
+    }
+    if cat.0 != 0 {
+        return Err(f"candidate checkpoint {cs} is not available in this repository: {cat.2.trim()}")
+    }
+    if cat.1.trim() != "commit" {
+        return Err(f"candidate checkpoint {cs} is not a commit object")
+    }
+    let mut base = base_sha.trim()
+    if base == "" {
+        let hd = match git_exec(wt_path, ["rev-parse", "HEAD"], 5000) {
+            Ok(t) => t
+            Err(e) => return Err(f"candidate base resolve error: {e}")
+        }
+        if hd.0 != 0 {
+            return Err(f"candidate base resolve failed (rc={hd.0}): {hd.2.trim()}")
+        }
+        base = hd.1.trim()
+    }
+    if base == "" {
+        return Err("candidate base is undetermined")
+    }
+    if base == cs {
+        return Err("candidate checkpoint is the unmodified baseline (identical to base HEAD)")
+    }
+    let df = match git_exec(wt_path, ["diff", "--name-only", base, cs], 10000) {
+        Ok(t) => t
+        Err(e) => return Err(f"candidate diff error: {e}")
+    }
+    if df.0 != 0 {
+        return Err(f"candidate diff against base failed (rc={df.0}): {df.2.trim()}")
+    }
+    let mut changed: i64 = 0
+    for ln in df.1.lines() {
+        let p = ln.trim()
+        if p == "" or p == ".mage" or p.starts_with(".mage/") {
+            continue
+        }
+        changed += 1
+    }
+    if changed <= 0 {
+        return Err("baseline_exclusion: candidate checkpoint has no diff against base HEAD")
+    }
+    return Ok(changed)
+}
+
 fn salvage_best_checkpoint_in_worktree(
     wt_path: str,
     base_sha: str,
@@ -4628,6 +5046,15 @@ fn salvage_best_checkpoint_in_worktree(
         let sv_t1 = now_ms()
         trace_emit_worktree_op(trace_handle, task_id, worker_id, "salvage_checkpoint", sv_t0, sv_t1, max(sv_t1 - sv_t0, 0), false, "empty_checkpoint_sha")
         return (false, "salvage_checkpoint", "empty best_checkpoint_sha")
+    }
+    match validate_salvage_candidate_commit(wt_path, base_sha, clean_sha) {
+        Ok(_) => {}
+        Err(ve) => {
+            let sv_t1 = now_ms()
+            let msg = f"salvage refused before any reset/clean: {ve}"
+            trace_emit_worktree_op(trace_handle, task_id, worker_id, "salvage_checkpoint", sv_t0, sv_t1, max(sv_t1 - sv_t0, 0), false, msg)
+            return (false, "salvage_checkpoint", msg)
+        }
     }
     match git_exec(wt_path, ["reset", "--hard", clean_sha], 15000) {
         Err(e) {
@@ -6584,6 +7011,7 @@ fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, cloc
     let wd = watchdog_new(t0, 1, provider_ignore, 90000, 180000)
     let trace_handle = trace_new(trace_path, t0)?
     let no_owned: [str] = []
+    let resolved_base_sha = resolve_repo_base_sha(workdir)
     let r = run_agent_worker_wd(
         "single",
         "worker-1",
@@ -6591,7 +7019,7 @@ fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, cloc
         api_key,
         model,
         workdir,
-        "",
+        resolved_base_sha,
         no_owned,
         false,
         false,
@@ -7118,14 +7546,6 @@ fn run_agent_worker_route_with_jobs(
     let eff_timeout = if route.timeout_ms > 0 { route.timeout_ms } else { 90000 }
     let ctx_limit = route_context_limit(route)
     let mut compact_cfg = default_compact_config(ctx_limit)
-    if compact_trigger_pct >= 20 and compact_trigger_pct <= 95 {
-        compact_cfg = CompactConfig(
-            context_limit_tokens: ctx_limit,
-            trigger_pct: compact_trigger_pct,
-            keep_recent_messages: compact_cfg.keep_recent_messages,
-            max_summary_chars: compact_cfg.max_summary_chars
-        )
-    }
 
     let mut known_revs: Map<str, str> = {}
     let mut initial_task = task
@@ -7145,6 +7565,15 @@ fn run_agent_worker_route_with_jobs(
     let (plug_reg, mcp_servers) = load_workspace_extensions(workdir)
     let tools_list = route_tools_with_extensions(allow_delegate, plug_reg, mcp_servers)
     let sys_prompt = canonical_system_prompt()
+    let compact_overhead = compaction_overhead_tokens(sys_prompt, tools_list, eff_max_tokens)
+    if compact_trigger_pct >= 20 and compact_trigger_pct <= 95 {
+        compact_cfg = CompactConfig(
+            context_limit_tokens: ctx_limit,
+            trigger_pct: compact_trigger_pct,
+            keep_recent_messages: compact_cfg.keep_recent_messages,
+            max_summary_chars: compact_cfg.max_summary_chars
+        )
+    }
     let has_git_repo = base_sha != ""
     let max_retries: i64 = 3
     let guard_allow_noop = is_team_mode and allow_noop
@@ -7194,6 +7623,12 @@ fn run_agent_worker_route_with_jobs(
     let mut best_test_pass_count: i64 = -1
     let mut best_check_ok = false
     let mut best_checkpoint_sha = ""
+    let seeded_cp = load_seeded_best_checkpoint(workdir)
+    best_turn = seeded_cp.best_turn
+    best_mutations = seeded_cp.best_mutations
+    best_test_pass_count = seeded_cp.best_test_pass_count
+    best_check_ok = seeded_cp.best_check_ok
+    best_checkpoint_sha = seeded_cp.best_commit_sha
     let mut cur_rev_test_passes: i64 = -1
     let mut all_pricing_known = true
     let mut unknown_cost_turns: i64 = 0
@@ -7473,6 +7908,17 @@ fn run_agent_worker_route_with_jobs(
         watchdog_update_worker(wd, worker_id, task_id, "llm", turns_done, accepted_mutations, total_cost_micro, now_ms())
 
         let serial_msgs = route_canonical_messages_to_compact_json(history)
+        let msgs_tokens_est = estimate_messages_tokens(serial_msgs)
+        let avail_tokens = max(compact_cfg.context_limit_tokens - compact_overhead, 1024)
+        if msgs_tokens_est + compact_overhead > compact_cfg.context_limit_tokens {
+            let tight_cfg = CompactConfig(
+                context_limit_tokens: avail_tokens,
+                trigger_pct: compact_cfg.trigger_pct,
+                keep_recent_messages: compact_cfg.keep_recent_messages,
+                max_summary_chars: compact_cfg.max_summary_chars
+            )
+            compact_cfg = tight_cfg
+        }
         match compact_messages_strict(serial_msgs, compact_cfg) {
             Ok(comp) {
                 if comp.compacted {
@@ -7492,7 +7938,6 @@ fn run_agent_worker_route_with_jobs(
                 break
             }
         }
-
         let mut safe_ctx: i64 = 0
 
         let mut got_resp: Option<TurnResult> = None
@@ -7832,17 +8277,10 @@ fn run_agent_worker_route_with_jobs(
             break
         }
 
-        let mut regular_calls: [ToolCall] = []
-        let mut has_special = false
         let mut batch_has_run = false
         for tc in resp.tool_calls {
-            if tc.name == "delegate" or tc.name.starts_with("mcp__") {
-                has_special = true
-            } else {
-                if tc.name == "run" {
-                    batch_has_run = true
-                }
-                regular_calls.push(tc)
+            if tc.name == "run" {
+                batch_has_run = true
             }
         }
         let pre_batch_rev = if batch_has_run {
@@ -7853,36 +8291,26 @@ fn run_agent_worker_route_with_jobs(
         let mut reg_run_mutated = false
 
         let mut outcomes: [ToolExecOutcome] = []
-        if not has_special {
-            outcomes = execute_tool_batch_with_jobs_ext(
-                workdir,
-                spill_dir,
-                turns_done,
-                resp.tool_calls,
-                owned_files,
-                allow_unrestricted,
-                coord,
-                mut known_revs,
-                mut job_reg,
-                is_team_mode,
-                guard_allow_noop,
-                accepted_mutations,
-                turns_since_mutation,
-                plug_reg
-            )
-            if batch_has_run {
-                let post_reg_rev = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
-                if post_reg_rev.0 != pre_batch_rev.0 or post_reg_rev.1 != pre_batch_rev.1 {
-                    reg_run_mutated = true
+        let call_total = resp.tool_calls.len()
+        let mut ci: i64 = 0
+        while ci < call_total {
+            let tc_ord = resp.tool_calls[ci]
+            if is_read_only_tool(tc_ord.name) and not tc_ord.name.starts_with("mcp__") and tc_ord.name != "delegate" {
+                let mut span: [ToolCall] = []
+                while ci < call_total {
+                    let tcx = resp.tool_calls[ci]
+                    if is_read_only_tool(tcx.name) and not tcx.name.starts_with("mcp__") and tcx.name != "delegate" {
+                        span.push(tcx)
+                        ci += 1
+                    } else {
+                        break
+                    }
                 }
-            }
-        } else {
-            let reg_out = if regular_calls.len() > 0 {
-                execute_tool_batch_with_jobs_ext(
+                let span_out = execute_tool_batch_with_jobs_ext(
                     workdir,
                     spill_dir,
                     turns_done,
-                    regular_calls,
+                    span,
                     owned_files,
                     allow_unrestricted,
                     coord,
@@ -7894,103 +8322,78 @@ fn run_agent_worker_route_with_jobs(
                     turns_since_mutation,
                     plug_reg
                 )
-            } else {
-                []
-            }
-            if batch_has_run {
-                let post_reg_rev = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
-                if post_reg_rev.0 != pre_batch_rev.0 or post_reg_rev.1 != pre_batch_rev.1 {
-                    reg_run_mutated = true
+                for so in span_out {
+                    outcomes.push(so)
                 }
+                continue
             }
-            let mut r_idx: i64 = 0
-            for tc in resp.tool_calls {
-                if tc.name.starts_with("mcp__") {
-                    let ht0 = now_ms()
-                    let (h_blk, h_why) = run_pre_tool_hooks(plug_reg, workdir, tc.name, tc.input_json)
-                    if h_blk {
-                        let ht1 = now_ms()
-                        let mut boc = empty_outcome("exec", ht0, ht1)
-                        boc.output = h_why
-                        boc.exit_code = 1
-                        outcomes.push(boc)
-                    } else {
-                        outcomes.push(dispatch_mcp_tool_call(mcp_servers, tc))
-                    }
-                } else if tc.name == "delegate" {
-                    let ht0 = now_ms()
-                    let (h_blk, h_why) = run_pre_tool_hooks(plug_reg, workdir, tc.name, tc.input_json)
-                    if h_blk {
-                        let ht1 = now_ms()
-                        let mut boc = empty_outcome("exec", ht0, ht1)
-                        boc.output = h_why
-                        boc.exit_code = 1
-                        outcomes.push(boc)
-                        continue
-                    }
-                    let pre_del_rev = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
-                    if pre_del_rev.0 == "rev_error" or pre_del_rev.0 != last_clean_rev.0 or pre_del_rev.1 != last_clean_rev.1 {
-                        direct_mutations += 1
-                    }
-                    let dt0 = now_ms()
-                    let dres = if allow_delegate {
-                        execute_delegate_tool(workdir, tc.input_json, route, review_enabled, reviewer_route, api_key_override, verify_cmd, max_workers, compact_trigger_pct, coord, wd, trace_handle)
-                    } else {
-                        Err("delegate: delegation is disabled in direct or single-worker mode")
-                    }
-                    let dt1 = now_ms()
-                    match dres {
-                        Ok(ds) {
-                            delegated_tasks_total += ds.tasks_total
-                            delegated_tasks_merged += ds.tasks_merged
-                            delegated_turns += ds.total_turns
-                            delegated_cost_micro += ds.total_cost_micro_usd
-                            total_cost_micro += ds.total_cost_micro_usd
-                            if ds.unknown_cost_turns > 0 {
-                                all_pricing_known = false
-                                unknown_cost_turns += ds.unknown_cost_turns
-                            }
-                            if has_git_repo {
-                                match check_integration_worktree_clean(workdir) {
-                                    Ok(_) {}
-                                    Err(_) {
-                                        direct_mutations += 1
-                                    }
+            if tc_ord.name.starts_with("mcp__") {
+                let ht0 = now_ms()
+                let (h_blk, h_why) = run_pre_tool_hooks(plug_reg, workdir, tc_ord.name, tc_ord.input_json)
+                if h_blk {
+                    let ht1 = now_ms()
+                    let mut boc = empty_outcome("exec", ht0, ht1)
+                    boc.output = h_why
+                    boc.exit_code = 1
+                    outcomes.push(boc)
+                } else {
+                    outcomes.push(dispatch_mcp_tool_call(mcp_servers, tc_ord))
+                }
+                ci += 1
+                continue
+            }
+            if tc_ord.name == "delegate" {
+                let ht0 = now_ms()
+                let (h_blk, h_why) = run_pre_tool_hooks(plug_reg, workdir, tc_ord.name, tc_ord.input_json)
+                if h_blk {
+                    let ht1 = now_ms()
+                    let mut boc = empty_outcome("exec", ht0, ht1)
+                    boc.output = h_why
+                    boc.exit_code = 1
+                    outcomes.push(boc)
+                    ci += 1
+                    continue
+                }
+                let pre_del_rev = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
+                if pre_del_rev.0 == "rev_error" or pre_del_rev.0 != last_clean_rev.0 or pre_del_rev.1 != last_clean_rev.1 {
+                    direct_mutations += 1
+                }
+                let dt0 = now_ms()
+                let dres = if allow_delegate {
+                    execute_delegate_tool(workdir, tc_ord.input_json, route, review_enabled, reviewer_route, api_key_override, verify_cmd, max_workers, compact_trigger_pct, coord, wd, trace_handle)
+                } else {
+                    Err("delegate: delegation is disabled in direct or single-worker mode")
+                }
+                let dt1 = now_ms()
+                match dres {
+                    Ok(ds) {
+                        delegated_tasks_total += ds.tasks_total
+                        delegated_tasks_merged += ds.tasks_merged
+                        delegated_turns += ds.total_turns
+                        delegated_cost_micro += ds.total_cost_micro_usd
+                        total_cost_micro += ds.total_cost_micro_usd
+                        if ds.unknown_cost_turns > 0 {
+                            all_pricing_known = false
+                            unknown_cost_turns += ds.unknown_cost_turns
+                        }
+                        if has_git_repo {
+                            match check_integration_worktree_clean(workdir) {
+                                Ok(_) {}
+                                Err(_) {
+                                    direct_mutations += 1
                                 }
                             }
-                            let (pd_h, pd_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
-                            if pd_h == "rev_error" {
-                                direct_mutations += 1
-                            }
-                            post_delegate_head = pd_h
-                            post_delegate_tree = pd_t
-                            last_clean_rev = (pd_h, pd_t)
-                            outcomes.push(ToolExecOutcome(
-                                ok: ds.ok,
-                                output: ds.output,
-                                is_submit: false,
-                                submission: "",
-                                category: "exec",
-                                start_ms: dt0,
-                                end_ms: dt1,
-                                duration_ms: max(dt1 - dt0, 0),
-                                queue_wait_ms: 0,
-                                exit_code: if ds.ok { 0 } else { 1 },
-                                files_scanned: 0,
-                                bytes_scanned: 0,
-                                matches: 0,
-                                ran_check: false,
-                                check_ok: true,
-                                check_exit_code: 0,
-                                check_start_ms: 0,
-                                check_end_ms: 0,
-                                check_ms: 0,
-                                check_queue_wait_ms: 0
-                            ))
                         }
-                        Err(e) => outcomes.push(ToolExecOutcome(
-                            ok: false,
-                            output: e,
+                        let (pd_h, pd_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
+                        if pd_h == "rev_error" {
+                            direct_mutations += 1
+                        }
+                        post_delegate_head = pd_h
+                        post_delegate_tree = pd_t
+                        last_clean_rev = (pd_h, pd_t)
+                        outcomes.push(ToolExecOutcome(
+                            ok: ds.ok,
+                            output: ds.output,
                             is_submit: false,
                             submission: "",
                             category: "exec",
@@ -7998,7 +8401,7 @@ fn run_agent_worker_route_with_jobs(
                             end_ms: dt1,
                             duration_ms: max(dt1 - dt0, 0),
                             queue_wait_ms: 0,
-                            exit_code: 1,
+                            exit_code: if ds.ok { 0 } else { 1 },
                             files_scanned: 0,
                             bytes_scanned: 0,
                             matches: 0,
@@ -8011,10 +8414,59 @@ fn run_agent_worker_route_with_jobs(
                             check_queue_wait_ms: 0
                         ))
                     }
-                } else {
-                    outcomes.push(reg_out[r_idx])
-                    r_idx += 1
+                    Err(e) => outcomes.push(ToolExecOutcome(
+                        ok: false,
+                        output: e,
+                        is_submit: false,
+                        submission: "",
+                        category: "exec",
+                        start_ms: dt0,
+                        end_ms: dt1,
+                        duration_ms: max(dt1 - dt0, 0),
+                        queue_wait_ms: 0,
+                        exit_code: 1,
+                        files_scanned: 0,
+                        bytes_scanned: 0,
+                        matches: 0,
+                        ran_check: false,
+                        check_ok: true,
+                        check_exit_code: 0,
+                        check_start_ms: 0,
+                        check_end_ms: 0,
+                        check_ms: 0,
+                        check_queue_wait_ms: 0
+                    ))
                 }
+                ci += 1
+                continue
+            }
+            let single_call: [ToolCall] = [tc_ord]
+            let single_out = execute_tool_batch_with_jobs_ext(
+                workdir,
+                spill_dir,
+                turns_done,
+                single_call,
+                owned_files,
+                allow_unrestricted,
+                coord,
+                mut known_revs,
+                mut job_reg,
+                is_team_mode,
+                guard_allow_noop,
+                accepted_mutations,
+                turns_since_mutation,
+                plug_reg
+            )
+            for so in single_out {
+                outcomes.push(so)
+            }
+            ci += 1
+        }
+        if batch_has_run {
+            let post_reg_rev = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
+            if post_reg_rev.0 != pre_batch_rev.0 or post_reg_rev.1 != pre_batch_rev.1 {
+                reg_run_mutated = true
+                last_clean_rev = post_reg_rev
             }
         }
 
@@ -8029,6 +8481,21 @@ fn run_agent_worker_route_with_jobs(
             let tc = resp.tool_calls[ti]
             let oc = outcomes[ti]
             let rej_reason = classify_tool_rejection_reason(tc.name, oc.ok, oc.output)
+            let (oc_h, oc_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
+            if cur_rev_evidence.verify_passed and not evidence_matches_rev(cur_rev_evidence, oc_h, oc_t) {
+                cur_rev_evidence = RevisionEvidence(
+                    task_id: task_id,
+                    tree_sha: "",
+                    head_sha: "",
+                    verify_cmd: "",
+                    verify_status: "unverified",
+                    verify_passed: false,
+                    verify_exit_code: -1,
+                    checked_at_ms: 0
+                )
+                cur_rev_test_passes = -1
+                turn_test_passes = -1
+            }
             trace_emit_tool_call_ex(
                 trace_handle,
                 task_id,
@@ -8095,26 +8562,24 @@ fn run_agent_worker_route_with_jobs(
                         )
                     }
                 }
-                if tc.name == "run" {
+                if tc.name == "run" and command_counts_as_verification(oc.output, oc.exit_code) {
                     let parsed_tp = parse_test_pass_count(oc.output)
                     if parsed_tp >= 0 {
                         if parsed_tp > turn_test_passes {
                             turn_test_passes = parsed_tp
                         }
                         cur_rev_test_passes = turn_test_passes
-                        if oc.exit_code == 0 {
-                            let (run_h, run_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
-                            cur_rev_evidence = RevisionEvidence(
-                                task_id: task_id,
-                                tree_sha: run_t,
-                                head_sha: run_h,
-                                verify_cmd: "run",
-                                verify_status: "passed",
-                                verify_passed: true,
-                                verify_exit_code: 0,
-                                checked_at_ms: now_ms()
-                            )
-                        }
+                        let (run_h, run_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
+                        cur_rev_evidence = RevisionEvidence(
+                            task_id: task_id,
+                            tree_sha: run_t,
+                            head_sha: run_h,
+                            verify_cmd: "run",
+                            verify_status: "passed",
+                            verify_passed: true,
+                            verify_exit_code: 0,
+                            checked_at_ms: now_ms()
+                        )
                     }
                 }
                 watchdog_clear_worker_error(wd, worker_id, now_ms())
@@ -8128,11 +8593,19 @@ fn run_agent_worker_route_with_jobs(
                 }
                 history.push(CanonicalMessage(role: "tool", content: oc.output, tool_call_id: tc.id, tool_calls: [], continuation: []))
             } else {
+                let mut run_wall_text = oc.output
+                if tc.name == "run" and not command_output_is_unfinished(oc.output, oc.exit_code) {
+                    let parsed_tp = parse_test_pass_count(run_wall_text)
+                    let verified_cap = failed_run_pass_ceiling(best_test_pass_count, best_check_ok)
+                    if parsed_tp >= 0 and parsed_tp <= verified_cap and parsed_tp > turn_test_passes {
+                        turn_test_passes = parsed_tp
+                    }
+                }
                 let key = make_attempt_key(tc.name, tc.input_json, last_rev, oc.output)
                 let verdict = record_failure(mut failure_history, key)
                 watchdog_record_worker_error(wd, worker_id, key, now_ms())
                 failed_attempts.push(f"step_{turns_done}:{tc.name}:{oc.output}")
-                let mut err_out = oc.output
+                let mut err_out = run_wall_text
                 if verdict == 1 {
                     err_out = f"{oc.output}\n{corrective_hint(tc.name, oc.output)}"
                 } else if verdict >= 2 {
@@ -8146,26 +8619,33 @@ fn run_agent_worker_route_with_jobs(
             }
             ti += 1
         }
+        while ti < resp.tool_calls.len() {
+            let tcx_c = resp.tool_calls[ti]
+            history.push(CanonicalMessage(role: "tool", content: "tool_call cancelled: batch aborted before execution", tool_call_id: tcx_c.id, tool_calls: [], continuation: []))
+            ti += 1
+        }
 
         if reg_run_mutated {
             direct_mutations += 1
+            turn_check_ok = false
+            cur_rev_test_passes = -1
+            turn_test_passes = -1
+            cur_rev_evidence = RevisionEvidence(
+                task_id: task_id,
+                tree_sha: "",
+                head_sha: "",
+                verify_cmd: "",
+                verify_status: "unverified",
+                verify_passed: false,
+                verify_exit_code: -1,
+                checked_at_ms: 0
+            )
             if not turn_mutated {
                 accepted_mutations += 1
                 if first_mutation_turn == 0 {
                     first_mutation_turn = turns_done
                 }
                 turn_mutated = true
-                turn_check_ok = false
-                cur_rev_evidence = RevisionEvidence(
-                    task_id: task_id,
-                    tree_sha: "",
-                    head_sha: "",
-                    verify_cmd: "",
-                    verify_status: "unverified",
-                    verify_passed: false,
-                    verify_exit_code: -1,
-                    checked_at_ms: 0
-                )
             }
         }
 
@@ -8194,20 +8674,27 @@ fn run_agent_worker_route_with_jobs(
             let safe_new_t = max(turn_test_passes, -1)
             let safe_prev_m = max(best_mutations, 0)
             let safe_new_m = max(accepted_mutations, 0)
-            if is_better_checkpoint(safe_prev_t, best_check_ok, safe_prev_m, safe_new_t, rev_check_ok, safe_new_m) {
-                best_turn = turns_done
-                best_mutations = safe_new_m
-                best_test_pass_count = safe_new_t
-                best_check_ok = rev_check_ok
-                best_checkpoint_sha = create_best_checkpoint_snapshot(
+            if safe_new_m > 0 and is_better_checkpoint(safe_prev_t, best_check_ok, safe_prev_m, safe_new_t, rev_check_ok, safe_new_m) {
+                match create_best_checkpoint_snapshot_checked(
                     workdir,
                     task_id,
-                    best_turn,
-                    best_mutations,
-                    best_test_pass_count,
-                    best_check_ok,
+                    turns_done,
+                    safe_new_m,
+                    safe_new_t,
+                    rev_check_ok,
                     has_git_repo
-                )
+                ) {
+                    Ok(new_sha) {
+                        if new_sha != "" {
+                            best_turn = turns_done
+                            best_mutations = safe_new_m
+                            best_test_pass_count = safe_new_t
+                            best_check_ok = rev_check_ok
+                            best_checkpoint_sha = new_sha
+                        }
+                    }
+                    Err(_) {}
+                }
             }
         }
 
@@ -8246,13 +8733,20 @@ fn run_agent_worker_route_with_jobs(
     }
     let worker_wall = max(now_ms() - worker_t0, 1)
     trace_record_worker_wall(trace_handle, worker_wall)
-    let _ = trace_flush(trace_handle)
+    let mut persist_errors: [str] = []
+    let tf_rc = trace_flush(trace_handle)
+    if tf_rc < 0 {
+        persist_errors.push(f"trace_flush_failed: rc={tf_rc}")
+    }
     let snap = coord_snapshot(coord)
     let spent_cents_report = (total_cost_micro + 9999) / 10000
     let remaining_cents_report = snap.remaining_units / 10000
     let reserved_cents_report = snap.reserved_units / 10000
-    let next_action = if status == "submitted" or status == "completed" { "done" } else { "inspect_checkpoint_and_resume" }
-    let _ = save_checkpoint(checkpoint_path, HandoffCheckpoint(
+    let (cur_gate_h, cur_gate_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
+    let gate_verified = evidence_matches_rev(cur_rev_evidence, cur_gate_h, cur_gate_t)
+    let gate_ok = best_check_ok or gate_verified or best_test_pass_count >= 0
+    let next_action = if (status == "submitted" or status == "completed") and gate_ok { "done" } else { "inspect_checkpoint_and_resume" }
+    match save_checkpoint(checkpoint_path, HandoffCheckpoint(
         task: task,
         workdir: workdir,
         turns_used: turns_done,
@@ -8260,10 +8754,16 @@ fn run_agent_worker_route_with_jobs(
         completed: completed_steps,
         failed_attempts: failed_attempts,
         next_action: next_action
-    ))
+    )) {
+        Ok(_) {}
+        Err(ce) => persist_errors.push(f"checkpoint_save_failed: {ce}")
+    }
+    if persist_errors.len() > 0 {
+        return Err(f"persistence_failed: {str_join(persist_errors, "; ")}")
+    }
     let avg_ttft = if ok_turns > 0 { sum_ttft_ms / ok_turns } else { 0 }
     let avg_tps = if ok_turns > 0 { sum_decode_tps / ok_turns } else { 0 }
-    let hit_pct = compute_openai_cache_hit_pct(clamp(total_input, 0, 100000000), clamp(total_cache_read, 0, 100000000))
+    let hit_pct = compute_route_cache_hit_pct(proto, clamp(total_input, 0, 100000000), clamp(total_cache_read, 0, 100000000), clamp(total_cache_write, 0, 100000000))
 
     let rr = RunResult(
         status: status,
@@ -8890,7 +9390,7 @@ priv fn repl_render_git_diff(repo_dir: str, target_file: str, use_color: bool) -
         }
         return tui_render_diff(norm, old_text, new_text, 120, use_color)
     }
-    match git_exec(repo_dir, ["diff", "--name-only"], 5000) {
+    match git_exec(repo_dir, ["diff", "--name-only", "HEAD"], 5000) {
         Ok(t) {
             if t.0 != 0 {
                 return "[mage] /diff: not a git repository or git diff unavailable"
@@ -8898,9 +9398,22 @@ priv fn repl_render_git_diff(repo_dir: str, target_file: str, use_color: bool) -
             let mut files: [str] = []
             for ln in t.1.lines() {
                 let p = ln.trim()
-                if p != "" {
+                if p != "" and not str_list_contains(files, p) {
                     files.push(p)
                 }
+            }
+            match git_exec(repo_dir, ["ls-files", "--others", "--exclude-standard"], 5000) {
+                Ok(ut) {
+                    if ut.0 == 0 {
+                        for ln in ut.1.lines() {
+                            let p = ln.trim()
+                            if p != "" and not p.starts_with(".mage/") and p != ".mage" and not str_list_contains(files, p) {
+                                files.push(p)
+                            }
+                        }
+                    }
+                }
+                Err(_) {}
             }
             if files.len() == 0 {
                 return "[mage] /diff: no working tree changes"
