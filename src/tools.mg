@@ -847,6 +847,9 @@ fn tool_edit_hashline(
     if had_trailing_nl and updated != "" and not updated.ends_with("\n") {
         updated = updated + "\n"
     }
+    if updated == content {
+        return Ok(f"ok path={rel_path} rev={cur_rev} file_sha256={cur_sha} changed=false noop_write=true")
+    }
     atomic_write_file(full, updated)?
     let new_sha = file_sha256(updated)
     let new_rev = new_sha[..12]
@@ -874,6 +877,9 @@ fn tool_edit(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_
         return Err("edit: old_text_not_unique")
     }
     let updated = content[..pos] + new_text + rest
+    if updated == content {
+        return Ok(f"ok path={rel_path} rev={cur_rev} file_sha256={cur_sha} changed=false noop_write=true")
+    }
     atomic_write_file(full, updated)?
     let new_sha = file_sha256(updated)
     let new_rev = new_sha[..12]
@@ -900,6 +906,9 @@ fn tool_write(workdir: str, rel_path: str, expected_rev: str, content: str) -> R
         let cur_rev = cur_sha[..12]
         if cur_rev != expected_rev and cur_sha != expected_rev {
             return Err(f"stale_revision: expected={expected_rev} current={cur_rev}")
+        }
+        if cur == content {
+            return Ok(f"ok path={rel_path} rev={cur_rev} file_sha256={cur_sha} bytes={content.len()} changed=false noop_write=true")
         }
     }
     atomic_write_file(full, content)?

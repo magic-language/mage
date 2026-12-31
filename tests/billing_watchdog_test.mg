@@ -145,9 +145,9 @@ test "compute_turn_charge metered math is exact micro-USD with cache tokens" {
     assert r_round.cost_micro_usd == 1
 
     let r_zero = compute_turn_charge(BillingMode.ApiMetered, "openai", "gpt-5", 0, 0, 0, 0)
-    assert r_zero.cost_micro_usd == 0
-    assert r_zero.pricing_known
-    assert r_zero.note == "metered"
+    assert r_zero.cost_micro_usd >= 1000
+    assert not r_zero.pricing_known
+    assert r_zero.note == "missing_usage_fallback"
 
     let r_clamp = compute_turn_charge(BillingMode.ApiMetered, "openai", "gpt-4.1", 100, 0, 300, 0)
     assert r_clamp.cost_micro_usd == 150
@@ -157,8 +157,8 @@ test "compute_turn_charge metered math is exact micro-USD with cache tokens" {
     assert r_neg.output_tokens == 0
     assert r_neg.cache_read_tokens == 0
     assert r_neg.cache_write_tokens == 0
-    assert r_neg.cost_micro_usd == 0
-    assert r_neg.pricing_known
+    assert r_neg.cost_micro_usd >= 1000
+    assert not r_neg.pricing_known
 }
 
 test "compute_turn_charge charges conservative fallback for unknown models while keeping pricing_known false" {
@@ -310,7 +310,7 @@ test "billing charge records preserve request identity and clamp negatives per m
 
     let unk_neg = compute_turn_charge(BillingMode.Unknown, "", "", -5, -5, -5, -5)
     assert not unk_neg.pricing_known
-    assert unk_neg.cost_micro_usd == 1
+    assert unk_neg.cost_micro_usd >= 1000
     assert unk_neg.price_version == "unpriced"
     assert unk_neg.note == "unknown_billing_mode"
     assert unk_neg.billing_mode == BillingMode.Unknown

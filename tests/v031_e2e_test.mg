@@ -1015,7 +1015,7 @@ test "e2e interactive repl reads stdin line by line and handles slash commands" 
     let (rc, out, err) = exec_run_ex(bin, ["repl", "--dir", dir], dir, env_map, "/help\n/status\n/clear\n/exit\n", 10000)?
     assert rc == 0
     assert err == "" or not err.contains("panic")
-    assert out.contains("mage v0.3.2 interactive session")
+    assert out.contains("mage v0.3.3 interactive session")
     assert out.contains("Commands: /status, /clear, /exit, /quit")
     assert out.contains("turns=0 history_msgs=0")
     assert out.contains("cleared conversation history")
@@ -1420,16 +1420,15 @@ test "e2e v032 P1-2: truncated peer review stop_reason rejected, content hashing
     let coord = coordinator_new(5000000, 10, 1, 1, 1)?
     let wd = watchdog_new(84000, 1, [], 90000, 180000)
     let tr = trace_new_with_run_id("", "t_trunc_rev", 84000)?
-    let mut rev_res: Result<(PeerReviewVerdict, i64, bool), str> = Err("uninit")
+    let mut rev_res = peer_review_error_outcome("uninit", 0, true, 0, 0)
     scope {
         spawn mock_truncated_approve_reviewer_server(srv, ch)
         rev_res = run_peer_review_check_route("t1", "rev-1", 1, rev_r, "k", gdir, gbase, "update a.txt", ["a.txt"], 10000, coord, wd, tr)
     }
     let _ = recv(ch)
-    match rev_res {
-        Ok(_) => assert false
-        Err(e) => assert e.contains("peer_review_truncated")
-    }
+    assert not rev_res.ok
+    assert rev_res.error_msg.contains("peer_review_truncated")
+    assert rev_res.cost_micro_usd > 0
 
     let ngdir = f"/tmp/mage_e2e_v032_nogit_hash_{rand_u64()}"
     fs_mkdir_all(ngdir)?
@@ -1612,4 +1611,491 @@ test "e2e v032 P1-3: live read dispatcher defaults to 400 lines, consecutive tur
     let rc_l = leg_exit?
     assert rc_l == 0
     assert leg_rep == "warn10=true block11=true unlock13=true"
+}
+
+test "e2e v033 P0-1: tracked .mage/config.toml rejected by cleanliness while untracked .mage/spill/x.log allowed" with fs, exec, fake_clock(90000), rand {
+    let dir = f"/tmp/mage_e2e_v033_p01_{rand_u64()}"
+    let _ = e2e_init_repo(dir, "base.txt", "base\n")?
+    let base_br = e2e_git_ok(dir, ["rev-parse", "--abbrev-ref", "HEAD"])?
+    fs_mkdir_all(f"{dir}/.mage")?
+    fs_write_text(f"{dir}/.mage/config.toml", "default_route = \"main\"\n")?
+    let _ = e2e_git_ok(dir, ["add", ".mage/config.toml"])?
+    let _ = e2e_git_ok(dir, ["commit", "-m", "track mage config"])?
+    let base_before = e2e_git_ok(dir, ["rev-parse", f"refs/heads/{base_br}"])?
+
+    let _ = e2e_git_ok(dir, ["checkout", "-b", "w_cfg_dirty"])?
+    fs_write_text(f"{dir}/feat.txt", "feature\n")?
+    let _ = e2e_git_ok(dir, ["add", "feat.txt"])?
+    let _ = e2e_git_ok(dir, ["commit", "-m", "add feat"])?
+    let _ = e2e_git_ok(dir, ["checkout", base_br])?
+
+    let r_tracked = integrate_branch_isolated(
+        dir,
+        base_br,
+        "w_cfg_dirty",
+        "t_tracked_cfg",
+        "echo tampered >> .mage/config.toml",
+        15000
+    )?
+    assert not r_tracked.ok
+    assert r_tracked.failure_phase == "dirty_after_verify"
+    assert r_tracked.error_msg.contains("dirty_after_verify")
+    assert e2e_git_ok(dir, ["rev-parse", f"refs/heads/{base_br}"])? == base_before
+
+    let r_evil_untracked = integrate_branch_isolated(
+        dir,
+        base_br,
+        "w_cfg_dirty",
+        "t_untracked_evil",
+        "echo sneaked > .mage/evil.txt",
+        15000
+    )?
+    assert not r_evil_untracked.ok
+    assert r_evil_untracked.failure_phase == "dirty_after_verify"
+    assert e2e_git_ok(dir, ["rev-parse", f"refs/heads/{base_br}"])? == base_before
+
+    let r_spill = integrate_branch_isolated(
+        dir,
+        base_br,
+        "w_cfg_dirty",
+        "t_spill_ok",
+        "mkdir -p .mage/spill && echo log > .mage/spill/x.log",
+        15000
+    )?
+    assert r_spill.ok
+    assert e2e_git_ok(dir, ["rev-parse", f"refs/heads/{base_br}"])? != base_before
+}
+
+priv fn mock_zero_usage_server(srv: i64, report_ch: chan<i64>) needs { net, async } {
+    let conn = match http_accept(srv) {
+        Ok(c) => c
+        Err(_) => {
+            send(report_ch, 0)
+            return
+        }
+    }
+    let resp = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"Done without usage metadata.\"}}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}"
+    let _ = http_respond(conn, 200, "application/json", resp)
+    send(report_ch, 1)
+}
+
+test "e2e v033 P0-2: BillingMode.Unknown reserves >= fallback settlement and metered all-zero usage settles non-zero unpriced" with fs, net, exec, env, fake_clock(91000), async, rand {
+    let unk_route = ModelRoute(
+        name: "unk_cheap",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        base_url: "https://api.openai.com/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "unknown",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let (unk_hold, unk_known) = estimate_worst_case_route_micro_usd(unk_route, 1000, 1024)
+    assert not unk_known
+    let unk_settle = compute_turn_charge(BillingMode.Unknown, "openai", "gpt-4o-mini", 500, 1024, 0, 0)
+    assert not unk_settle.pricing_known
+    assert unk_hold >= unk_settle.cost_micro_usd
+
+    let zero_metered = compute_turn_charge(BillingMode.ApiMetered, "openai", "gpt-5", 0, 0, 0, 0)
+    assert zero_metered.cost_micro_usd >= 1000
+    assert not zero_metered.pricing_known
+    let zero_unknown = compute_turn_charge(BillingMode.Unknown, "openai", "gpt-4o-mini", 0, 0, 0, 0)
+    assert zero_unknown.cost_micro_usd >= 1000
+    assert not zero_unknown.pricing_known
+    let zero_sub = compute_turn_charge(BillingMode.Subscription, "anthropic", "claude-opus-4", 0, 0, 0, 0)
+    assert zero_sub.cost_micro_usd == 0
+    assert zero_sub.pricing_known
+    let zero_local = compute_turn_charge(BillingMode.LocalFree, "local", "llama", 0, 0, 0, 0)
+    assert zero_local.cost_micro_usd == 0
+    assert zero_local.pricing_known
+
+    let dir = f"/tmp/mage_e2e_v033_p02_{rand_u64()}"
+    let _ = e2e_init_repo(dir, "a.txt", "v1\n")?
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<i64> = chan(1)
+    let r = ModelRoute(
+        name: "zero_u",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-5",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let plan = build_execution_plan("Answer briefly", [], 1, "direct", false)
+    let mut jreg = job_registry_new(f"{dir}/.mage/jobs")
+    let mut res: Result<(SessionSummary, RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_zero_usage_server(srv, ch)
+        res = execute_session_prompt_ex("Answer briefly", dir, empty_mage_config(), r, "k", discover_verify_plan(dir, ""), false, plan, 1, 3, 5000000, 75, "", [], mut jreg, true)
+    }
+    let _ = recv(ch)
+    let (sum, rr, _) = res?
+    assert sum.outcome == SessionOutcome.Completed
+    assert rr.cost_micro_usd >= 1000
+    assert not rr.pricing_known
+    assert rr.unknown_cost_turns == 1
+    assert sum.cost_micro_usd >= 1000
+    assert not sum.pricing_known
+    assert sum.unknown_cost_turns == 1
+}
+
+priv fn mock_v033_review_error_server(srv: i64, invalid_json_mode: bool, report_ch: chan<i64>) needs { net, async } {
+    let mut hits: i64 = 0
+    let mut i: i64 = 0
+    while i < 5 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        let body = http_req_body(conn)
+        hits += 1
+        if body.contains("independent, read-only code reviewer") {
+            let resp = if invalid_json_mode {
+                "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"not-valid-json-at-all\"}}],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":50}}"
+            } else {
+                "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"{\\\"verdict\\\":\\\"approve\\\",\\\"reason\\\":\\\"ok\\\",\\\"issues\\\":[]}\"}}],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":50}}"
+            }
+            let _ = http_respond(conn, 200, "application/json", resp)
+        } else if hits == 1 {
+            let resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"new.txt\\\",\\\"content\\\":\\\"hello\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+            let _ = http_respond(conn, 200, "application/json", resp)
+        } else {
+            let resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"s1\",\"type\":\"function\",\"function\":{\"name\":\"submit\",\"arguments\":\"{\\\"summary\\\":\\\"Added new.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+            let _ = http_respond(conn, 200, "application/json", resp)
+        }
+        i += 1
+    }
+    send(report_ch, hits)
+}
+
+test "e2e v033 P1-1: truncated and invalid-JSON unpriced reviewer errors preserve cost and pricing_known=false in summary" with fs, net, exec, env, fake_clock(92000), async, rand {
+    let mut mode_idx: i64 = 0
+    while mode_idx < 2 {
+        let is_invalid_json = mode_idx == 1
+        let dir = f"/tmp/mage_e2e_v033_p11_{mode_idx}_{rand_u64()}"
+        let _ = e2e_init_repo(dir, "base.txt", "v1\n")?
+        let srv = http_listen("127.0.0.1:0")?
+        defer http_close(srv)
+        let port = http_local_port(srv)?
+        let ch: chan<i64> = chan(1)
+        let worker_r = ModelRoute(
+            name: "wrk",
+            protocol: "openai_chat",
+            provider: "openai",
+            model: "gpt-4o-mini",
+            base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+            api_key_env: "",
+            billing_mode: "api_metered",
+            cli_bin: "",
+            max_tokens: 1024,
+            timeout_ms: 15000
+        )
+        let rev_r = ModelRoute(
+            name: "rev_unpriced",
+            protocol: "openai_chat",
+            provider: "openai",
+            model: "mystery-reviewer-v99",
+            base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+            api_key_env: "",
+            billing_mode: "api_metered",
+            cli_bin: "",
+            max_tokens: 1024,
+            timeout_ms: 15000
+        )
+        let mut cfg = empty_mage_config()
+        cfg.routes.set("wrk", worker_r)
+        cfg.routes.set("rev_unpriced", rev_r)
+        cfg.roles = RoleRoutes(default_route: "wrk", planner: "", worker: "wrk", reviewer: "rev_unpriced", fast: "", overrides: {})
+        let plan = build_execution_plan("Create new.txt", [], 1, "direct", false)
+        let mut jreg = job_registry_new(f"{dir}/.mage/jobs")
+        let mut res: Result<(SessionSummary, RunResult, [CanonicalMessage]), str> = Err("uninit")
+        scope {
+            spawn mock_v033_review_error_server(srv, is_invalid_json, ch)
+            res = execute_session_prompt_ex("Create new.txt", dir, cfg, worker_r, "k", discover_verify_plan(dir, ""), false, plan, 1, 5, 5000000, 75, "", [], mut jreg, true)
+            let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+        }
+        let hits = recv(ch)
+        let (sum, rr, _) = res?
+        assert hits == 3
+        assert sum.outcome == SessionOutcome.Failed
+        if is_invalid_json {
+            assert sum.summary.contains("peer_review_invalid_json")
+        } else {
+            assert sum.summary.contains("peer_review_truncated")
+        }
+        assert rr.pricing_known
+        assert sum.cost_micro_usd > rr.cost_micro_usd
+        assert not sum.pricing_known
+        assert sum.unknown_cost_turns == 1
+        assert sum.turns_used == rr.turns + 1
+        mode_idx += 1
+    }
+}
+
+test "e2e v033 P1-2: non-ASCII and space filenames hashed cleanly, failed git status returns rev_error, and chunked pread hashes multi-chunk binary files" with fs, exec, rand {
+    assert unquote_git_path("\"caf\\303\\251 file.txt\"") == "café file.txt"
+    assert unquote_git_path("\"a \\\"b\\\" \\\\c.txt\"") == "a \"b\" \\c.txt"
+    assert unquote_git_path("plain space.txt") == "plain space.txt"
+
+    let gdir = f"/tmp/mage_e2e_v033_p12_{rand_u64()}"
+    let _ = e2e_init_repo(gdir, "README.md", "hi\n")?
+    let non_ascii_name = "café notes file.txt"
+    fs_write_text(f"{gdir}/{non_ascii_name}", "alpha\n")?
+    let (h_a, t_a) = capture_worktree_rev(gdir, true, 0)
+    assert h_a != "rev_error"
+    assert not t_a.starts_with("rev_error:")
+    fs_write_text(f"{gdir}/{non_ascii_name}", "beta!\n")?
+    let (_, t_b) = capture_worktree_rev(gdir, true, 0)
+    assert not t_b.starts_with("rev_error:")
+    assert t_a != t_b
+
+    let mut big_bytes: [u8] = []
+    let mut bi: i64 = 0
+    while bi < 140000 {
+        big_bytes.push(u8((bi * 31 + 7) % 256))
+        bi += 1
+    }
+    let big_path = f"{gdir}/multi_chunk.bin"
+    fs_write_bytes(big_path, big_bytes)?
+    let bh1 = hash_file_bytes_sha256(big_path)
+    assert bh1 != "unreadable"
+    assert bh1.len() == 64
+    let (_, gt1) = capture_worktree_rev(gdir, true, 0)
+    big_bytes[139999] = u8((i64(big_bytes[139999]) + 1) % 256)
+    fs_write_bytes(big_path, big_bytes)?
+    let bh2 = hash_file_bytes_sha256(big_path)
+    assert bh2 != "unreadable"
+    assert bh1 != bh2
+    let (_, gt2) = capture_worktree_rev(gdir, true, 0)
+    assert gt1 != gt2
+
+    let bad_dir = f"/tmp/mage_e2e_v033_p12_nogit_{rand_u64()}"
+    fs_mkdir_all(bad_dir)?
+    let (err_h, err_t) = capture_worktree_rev(bad_dir, true, 0)
+    assert err_h == "rev_error"
+    assert err_t.starts_with("rev_error:git_status_")
+}
+
+priv fn mock_noop_write_guard_server(srv: i64, report_ch: chan<str>) needs { net, async } {
+    let mut saw_noop_flag = false
+    let mut saw_warn_10 = false
+    let mut saw_block_11 = false
+    let mut turn: i64 = 1
+    while turn <= 14 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        let body = http_req_body(conn)
+        if body.contains("changed=false noop_write=true") {
+            saw_noop_flag = true
+        }
+        if turn == 11 and body.contains("progress_guard_warn:") {
+            saw_warn_10 = true
+        }
+        if turn == 12 and body.contains("progress_guard:") and body.contains("run unlocks after your first edit") {
+            saw_block_11 = true
+        }
+        let mut resp = ""
+        if turn == 1 {
+            resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+        } else if turn == 5 or turn == 9 {
+            resp = f"{{\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"content\":\"\",\"tool_calls\":[{{\"id\":\"nw{turn}\",\"type\":\"function\",\"function\":{{\"name\":\"write\",\"arguments\":\"{{\\\"path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"same\\\\n\\\"}}\"}}}}]}}}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}"
+        } else if turn <= 11 {
+            resp = f"{{\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"content\":\"\",\"tool_calls\":[{{\"id\":\"p{turn}\",\"type\":\"function\",\"function\":{{\"name\":\"run\",\"arguments\":\"{{\\\"cmd\\\":\\\"echo noop_probe_{turn}\\\"}}\"}}}}]}}}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}"
+        } else if turn == 12 {
+            resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"w12\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"changed\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+        } else {
+            resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"s13\",\"type\":\"function\",\"function\":{\"name\":\"submit\",\"arguments\":\"{\\\"summary\\\":\\\"Updated note.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+        }
+        let _ = http_respond(conn, 200, "application/json", resp)
+        turn += 1
+    }
+    send(report_ch, f"noop={saw_noop_flag} warn10={saw_warn_10} block11={saw_block_11}")
+}
+
+test "e2e v033 P1-3: identical-content write and edit mark noop_write=true and do not reset progress_guard" with fs, net, exec, env, fake_clock(93000), async, rand {
+    let dir = f"/tmp/mage_e2e_v033_p13_{rand_u64()}"
+    let _ = e2e_init_repo(dir, "note.txt", "same\n")?
+    let rev0 = file_rev("same\n")
+    let nw = tool_write(dir, "note.txt", rev0, "same\n")?
+    assert nw.contains("changed=false noop_write=true")
+    let ne = tool_edit(dir, "note.txt", rev0, "same", "same")?
+    assert ne.contains("changed=false noop_write=true")
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<str> = chan(1)
+    let r = ModelRoute(
+        name: "noop_g",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let coord = coordinator_new(5000000, 30, 1, 1, 1)?
+    let wd = watchdog_new(93000, 1, [], 90000, 180000)
+    let tr = trace_new_with_run_id("", "t_noop_pg", 93000)?
+    let mut res: Result<(RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_noop_write_guard_server(srv, ch)
+        res = run_agent_worker_route("t_noop", "w1", r, "k", dir, "", [], false, false, false, "", 1, "Update note.txt", [], 15, 75, coord, wd, tr)
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let rep = recv(ch)
+    let (rr, _) = res?
+    assert rr.status == "submitted"
+    assert rr.accepted_mutations == 1
+    assert rep == "noop=true warn10=true block11=true"
+}
+
+priv fn mock_mixed_delegate_parent_edit_server(srv: i64, do_parent_edit: bool, report_ch: chan<str>) needs { net, async } {
+    let mut rev_hits: i64 = 0
+    let mut saw_parent_sneak = false
+    let mut parent_turn: i64 = 0
+    let mut sub_turn: i64 = 0
+    let mut i: i64 = 0
+    while i < 12 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        let body = http_req_body(conn)
+        if body.contains("independent, read-only code reviewer") {
+            rev_hits += 1
+            if body.contains("parent_sneak.txt") {
+                saw_parent_sneak = true
+                let resp = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"verdict\\\":\\\"reject\\\",\\\"reason\\\":\\\"unreviewed parent sneak edit rejected\\\",\\\"issues\\\":[\\\"parent_sneak.txt\\\"]}\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+                let _ = http_respond(conn, 200, "application/json", resp)
+            } else {
+                let resp = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"verdict\\\":\\\"approve\\\",\\\"reason\\\":\\\"subtask looks good\\\",\\\"issues\\\":[]}\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+                let _ = http_respond(conn, 200, "application/json", resp)
+            }
+        } else if not body.contains("Delegate sub.txt") and body.contains("Write sub.txt for delegated task") {
+            sub_turn += 1
+            let resp = if sub_turn == 1 {
+                "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"sw1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"sub.txt\\\",\\\"content\\\":\\\"from_delegate\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+            } else {
+                "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"ss1\",\"type\":\"function\",\"function\":{\"name\":\"submit\",\"arguments\":\"{\\\"summary\\\":\\\"Created sub.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+            }
+            let _ = http_respond(conn, 200, "application/json", resp)
+        } else {
+            parent_turn += 1
+            let mut resp = ""
+            if parent_turn == 1 {
+                resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"d1\",\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"arguments\":\"{\\\"tasks\\\":[{\\\"id\\\":\\\"sub1\\\",\\\"prompt\\\":\\\"Write sub.txt for delegated task\\\",\\\"owned_files\\\":[\\\"sub.txt\\\"]}]}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+            } else if do_parent_edit and parent_turn == 2 {
+                resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"pw1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"parent_sneak.txt\\\",\\\"content\\\":\\\"direct parent edit\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+            } else {
+                resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"ps1\",\"type\":\"function\",\"function\":{\"name\":\"submit\",\"arguments\":\"{\\\"summary\\\":\\\"All done\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+            }
+            let _ = http_respond(conn, 200, "application/json", resp)
+        }
+        i += 1
+    }
+    send(report_ch, f"rev_hits={rev_hits} saw_parent_sneak={saw_parent_sneak}")
+}
+
+test "e2e v033 P1-4: mixed delegation plus direct parent edit still runs final peer review while delegation-only skips redundant final review" with fs, net, exec, env, fake_clock(94000), async, rand {
+    let dir_mix = f"/tmp/mage_e2e_v033_p14_mix_{rand_u64()}"
+    let _ = e2e_init_repo(dir_mix, "README.md", "hi\n")?
+    let srv_mix = http_listen("127.0.0.1:0")?
+    defer http_close(srv_mix)
+    let pm = http_local_port(srv_mix)?
+    let ch_mix: chan<str> = chan(1)
+    let r_mix = ModelRoute(
+        name: "mix",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        base_url: f"http://127.0.0.1:{pm}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let mut cfg_mix = empty_mage_config()
+    cfg_mix.routes.set("mix", r_mix)
+    cfg_mix.roles = RoleRoutes(default_route: "mix", planner: "", worker: "mix", reviewer: "mix", fast: "", overrides: {})
+    let plan_mix = build_execution_plan("Delegate sub.txt then edit parent", [], 2, "swarm", false)
+    let mut jreg_mix = job_registry_new(f"{dir_mix}/.mage/jobs")
+    let mut res_mix: Result<(SessionSummary, RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_mixed_delegate_parent_edit_server(srv_mix, true, ch_mix)
+        res_mix = execute_session_prompt_ex("Delegate sub.txt then edit parent", dir_mix, cfg_mix, r_mix, "k", discover_verify_plan(dir_mix, ""), false, plan_mix, 2, 6, 5000000, 75, "", [], mut jreg_mix, true)
+        let _ = http_get(f"http://127.0.0.1:{pm}/shutdown")
+    }
+    let rep_mix = recv(ch_mix)
+    let (sum_mix, rr_mix, _) = res_mix?
+    assert rr_mix.delegated_tasks_total == 1
+    assert rr_mix.direct_mutations == 1
+    assert rep_mix == "rev_hits=2 saw_parent_sneak=true"
+    assert sum_mix.outcome == SessionOutcome.Failed
+    assert sum_mix.summary.contains("peer_review:reject")
+
+    let dir_pure = f"/tmp/mage_e2e_v033_p14_pure_{rand_u64()}"
+    let _ = e2e_init_repo(dir_pure, "README.md", "hi\n")?
+    let srv_pure = http_listen("127.0.0.1:0")?
+    defer http_close(srv_pure)
+    let pp = http_local_port(srv_pure)?
+    let ch_pure: chan<str> = chan(1)
+    let r_pure = ModelRoute(
+        name: "pure",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        base_url: f"http://127.0.0.1:{pp}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let mut cfg_pure = empty_mage_config()
+    cfg_pure.routes.set("pure", r_pure)
+    cfg_pure.roles = RoleRoutes(default_route: "pure", planner: "", worker: "pure", reviewer: "pure", fast: "", overrides: {})
+    let plan_pure = build_execution_plan("Delegate sub.txt only", [], 2, "swarm", false)
+    let mut jreg_pure = job_registry_new(f"{dir_pure}/.mage/jobs")
+    let mut res_pure: Result<(SessionSummary, RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_mixed_delegate_parent_edit_server(srv_pure, false, ch_pure)
+        res_pure = execute_session_prompt_ex("Delegate sub.txt only", dir_pure, cfg_pure, r_pure, "k", discover_verify_plan(dir_pure, ""), false, plan_pure, 2, 6, 5000000, 75, "", [], mut jreg_pure, true)
+        let _ = http_get(f"http://127.0.0.1:{pp}/shutdown")
+    }
+    let rep_pure = recv(ch_pure)
+    let (sum_pure, rr_pure, _) = res_pure?
+    assert rr_pure.delegated_tasks_total == 1
+    assert rr_pure.direct_mutations == 0
+    assert rep_pure == "rev_hits=1 saw_parent_sneak=false"
+    assert sum_pure.outcome == SessionOutcome.Completed
 }

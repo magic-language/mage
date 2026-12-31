@@ -85,16 +85,80 @@ priv fn rf_symbolic_head_ref(repo_dir: str) -> str needs { exec } {
     return ""
 }
 
-priv fn rf_strip_quotes(s: str) -> str {
-    let t = s.trim()
-    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\"") {
-        return t[1..t.len() - 1]
+priv fn rf_is_octal_byte(b: i64) -> bool {
+    return b >= 48 and b <= 55
+}
+
+fn unquote_git_path(raw: str) -> str {
+    let mut s = raw
+    if s.ends_with("\r") {
+        s = s[..s.len() - 1]
     }
-    return t
+    if s.len() < 2 or not s.starts_with("\"") or not s.ends_with("\"") {
+        return s
+    }
+    let inner = s[1..s.len() - 1]
+    let n = inner.len()
+    let mut out: [u8] = []
+    let mut i: i64 = 0
+    while i < n {
+        let b = inner.byte_at(i)
+        if b == 92 and i + 1 < n {
+            let nxt = inner.byte_at(i + 1)
+            if rf_is_octal_byte(nxt) and i + 3 < n and rf_is_octal_byte(inner.byte_at(i + 2)) and rf_is_octal_byte(inner.byte_at(i + 3)) {
+                let d0 = nxt - 48
+                let d1 = inner.byte_at(i + 2) - 48
+                let d2 = inner.byte_at(i + 3) - 48
+                let val = (d0 * 64 + d1 * 8 + d2) % 256
+                out.push(u8(val))
+                i += 4
+                continue
+            }
+            if nxt == 110 {
+                out.push(u8(10))
+            } else if nxt == 114 {
+                out.push(u8(13))
+            } else if nxt == 116 {
+                out.push(u8(9))
+            } else if nxt == 98 {
+                out.push(u8(8))
+            } else if nxt == 102 {
+                out.push(u8(12))
+            } else if nxt == 97 {
+                out.push(u8(7))
+            } else if nxt == 118 {
+                out.push(u8(11))
+            } else if nxt == 34 {
+                out.push(u8(34))
+            } else if nxt == 92 {
+                out.push(u8(92))
+            } else {
+                out.push(u8(nxt))
+            }
+            i += 2
+            continue
+        }
+        out.push(u8(b))
+        i += 1
+    }
+    return match bytes_to_str(out) {
+        Ok(decoded) => decoded
+        Err(_) => inner
+    }
+}
+
+fn is_allowed_mage_untracked_path(path: str) -> bool {
+    if path == ".mage/trajectory.jsonl" or path == ".mage/checkpoint.json" or path == ".mage/best_checkpoint.json" {
+        return true
+    }
+    if path.starts_with(".mage/spill/") or path.starts_with(".mage/jobs/") {
+        return true
+    }
+    return false
 }
 
 fn check_integration_worktree_clean(worktree_path: str) -> Result<void, str> needs { exec } {
-    let (rc, out, err) = rf_git(worktree_path, ["status", "--porcelain", "--untracked-files=all"], 15000)?
+    let (rc, out, err) = rf_git(worktree_path, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"], 15000)?
     if rc != 0 {
         return Err(f"dirty_after_verify: git status failed (rc={rc}): {rf_clip(err.trim(), 300)}")
     }
@@ -104,9 +168,11 @@ fn check_integration_worktree_clean(worktree_path: str) -> Result<void, str> nee
         if tr == "" {
             continue
         }
-        let path_part = if line.len() >= 4 { rf_strip_quotes(line[3..].trim()) } else { tr }
-        if path_part == ".mage" or path_part.starts_with(".mage/") {
-            continue
+        if line.len() >= 4 and line.starts_with("?? ") {
+            let path_part = unquote_git_path(line[3..])
+            if is_allowed_mage_untracked_path(path_part) {
+                continue
+            }
         }
         dirty_items.push(tr)
         if dirty_items.len() >= 5 {

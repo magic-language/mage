@@ -6,6 +6,40 @@ struct PeerReviewVerdict {
     issues: [str]
 }
 
+struct PeerReviewOutcome {
+    ok: bool
+    verdict: PeerReviewVerdict
+    error_msg: str
+    cost_micro_usd: i64
+    pricing_known: bool
+    turns_charged: i64
+    unknown_cost_turns: i64
+}
+
+fn peer_review_error_outcome(
+    error_msg: str,
+    cost_micro_usd: i64,
+    pricing_known: bool,
+    turns_charged: i64,
+    unknown_cost_turns: i64
+) -> PeerReviewOutcome {
+    return PeerReviewOutcome(
+        ok: false,
+        verdict: PeerReviewVerdict(
+            verdict: "error",
+            approve: false,
+            partial_review: false,
+            reason: error_msg,
+            issues: []
+        ),
+        error_msg: error_msg,
+        cost_micro_usd: cost_micro_usd,
+        pricing_known: pricing_known,
+        turns_charged: turns_charged,
+        unknown_cost_turns: unknown_cost_turns
+    )
+}
+
 struct BoundedReviewDiff {
     text: str
     truncated: bool

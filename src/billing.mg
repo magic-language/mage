@@ -341,6 +341,33 @@ priv fn is_anthropic_provider_kind(provider_kind: str) -> bool {
     return p == "anthropic" or p == "anthropic_messages"
 }
 
+priv fn missing_usage_floor_micro_usd() -> i64 {
+    ensures result >= 1000
+    let c = calc_fallback_charge_micro_usd(100, 256, 0, 0)
+    return max(c, 1000)
+}
+
+priv fn missing_usage_charge_record(
+    mode: BillingMode,
+    provider_kind: str,
+    model: str,
+    note: str
+) -> ChargeRecord {
+    return ChargeRecord(
+        billing_mode: mode,
+        provider: provider_kind,
+        model: model,
+        price_version: "unpriced",
+        pricing_known: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cost_micro_usd: missing_usage_floor_micro_usd(),
+        note: note
+    )
+}
+
 fn estimate_worst_case_route_micro_usd(route: ModelRoute, ctx_chars: i64, max_output: i64) -> (i64, bool) {
     let bmode = parse_billing_mode(route.billing_mode)
     if allows_zero_hold(bmode) {
@@ -349,6 +376,11 @@ fn estimate_worst_case_route_micro_usd(route: ModelRoute, ctx_chars: i64, max_ou
     let safe_chars = clamp(ctx_chars, 0, 100000000)
     let safe_out = clamp(if max_output <= 0 { 4096 } else { max_output }, 1, 1000000)
     let est_in = (safe_chars + 2) / 3 + 256
+    let floor_micro = missing_usage_floor_micro_usd()
+    if bmode == BillingMode.Unknown {
+        let fallback_cost = calc_fallback_charge_micro_usd(est_in, safe_out, 0, 0)
+        return (max(fallback_cost, floor_micro), false)
+    }
     match lookup_model_price(route.provider, route.model) {
         Some(price) {
             let cost = calc_charge_micro_usd(
@@ -361,20 +393,11 @@ fn estimate_worst_case_route_micro_usd(route: ModelRoute, ctx_chars: i64, max_ou
                 0,
                 0
             )
-            return (max(cost, 1), true)
+            return (max(cost, floor_micro), true)
         }
         None {
-            let fallback_cost = calc_charge_micro_usd(
-                est_in,
-                safe_out,
-                0,
-                0,
-                3000,
-                15000,
-                0,
-                0
-            )
-            return (max(fallback_cost, 1), false)
+            let fallback_cost = calc_fallback_charge_micro_usd(est_in, safe_out, 0, 0)
+            return (max(fallback_cost, floor_micro), false)
         }
     }
 }
@@ -397,11 +420,20 @@ fn compute_turn_charge(
     } else {
         max(safe_in - safe_cr, 0)
     }
+    let all_zero_usage = safe_in == 0 and safe_out == 0 and safe_cr == 0 and safe_cw == 0
     let rec = match mode {
         BillingMode.Subscription => zero_cost_record(mode, provider_kind, model, "subscription", true, safe_in, safe_out, safe_cr, safe_cw, "subscription_included")
         BillingMode.LocalFree => zero_cost_record(mode, provider_kind, model, "local", true, safe_in, safe_out, safe_cr, safe_cw, "local_free")
-        BillingMode.ApiMetered => metered_charge_record(mode, provider_kind, model, safe_in, safe_out, safe_cr, safe_cw, uncached_in)
-        BillingMode.Unknown => fallback_cost_record(mode, provider_kind, model, safe_in, safe_out, safe_cr, safe_cw, uncached_in, "unknown_billing_mode")
+        BillingMode.ApiMetered => if all_zero_usage {
+            missing_usage_charge_record(mode, provider_kind, model, "missing_usage_fallback")
+        } else {
+            metered_charge_record(mode, provider_kind, model, safe_in, safe_out, safe_cr, safe_cw, uncached_in)
+        }
+        BillingMode.Unknown => if all_zero_usage {
+            missing_usage_charge_record(mode, provider_kind, model, "unknown_billing_mode")
+        } else {
+            fallback_cost_record(mode, provider_kind, model, safe_in, safe_out, safe_cr, safe_cw, uncached_in, "unknown_billing_mode")
+        }
     }
     return rec
 }
