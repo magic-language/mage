@@ -2067,6 +2067,53 @@ priv fn compute_context_chars(messages: [str], use_openai: bool) -> i64 {
     return clamp(total, 0, 100000000)
 }
 
+fn canonical_tools_schema_chars(tools: [CanonicalToolSpec]) -> i64 {
+    let mut total: i64 = 0
+    for t in tools {
+        total += t.name.len() + t.description.len() + t.parameters_json.len() + 64
+    }
+    return clamp(total, 0, 100000000)
+}
+
+fn canonical_messages_payload_chars(msgs: [CanonicalMessage]) -> i64 {
+    let mut total: i64 = 0
+    for m in msgs {
+        total += m.content.len() + 32
+        for c in m.continuation {
+            total += c.len() + 4
+        }
+        for tc in m.tool_calls {
+            total += tc.id.len() + tc.name.len() + tc.input_json.len() + 24
+        }
+    }
+    return clamp(total, 0, 100000000)
+}
+
+fn coord_turn_limit_for_max_turns(max_turns: i64, multiplier: i64) -> i64 {
+    if max_turns <= 0 {
+        return 1000000
+    }
+    let mult = if multiplier <= 0 { 1 } else { multiplier }
+    return max(max_turns * mult, 1)
+}
+
+fn repair_effective_max_turns(max_waves: i64, max_workers: i64, max_turns: i64) -> Result<i64, str> {
+    if max_waves <= 0 or max_workers <= 0 {
+        return Err("repair: --max-waves and --workers must be > 0")
+    }
+    if max_turns <= 0 {
+        return Ok(0)
+    }
+    return Ok(max_turns)
+}
+
+fn repair_coord_turn_limit(max_waves: i64, max_workers: i64, max_turns: i64) -> i64 {
+    if max_turns <= 0 {
+        return 1000000
+    }
+    return max(max_waves * max_workers * (max_turns + 6) * 2, 1)
+}
+
 fn deterministic_backoff_ms(worker_id: str, turn: i64, attempt: i64, retry_after_ms: i64) -> i64 {
     let mut h: i64 = 0
     let mut i: i64 = 0
@@ -2857,6 +2904,20 @@ fn run_agent_worker_wd(
         checked_at_ms: 0
     )
     let eff_budget_wait = if budget_wait_timeout_ms <= 0 { 30000 } else { budget_wait_timeout_ms }
+    let mut hard_timeout_wd_ms: i64 = 0
+    match env_get("MAGE_HARD_TIMEOUT_S") {
+        Some(hv) => {
+            match hv.trim().parse_i64() {
+                Some(n) => {
+                    if n > 0 {
+                        hard_timeout_wd_ms = n * 1000
+                    }
+                }
+                None {}
+            }
+        }
+        None {}
+    }
     let (plug_reg, mcp_servers) = load_workspace_extensions(workdir)
     let sup_interval = resolve_supervisor_interval()
     let mut consecutive_readonly_turns: i64 = 0
@@ -2867,20 +2928,128 @@ fn run_agent_worker_wd(
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
+            if hard_timeout_wd_ms > 0 and max(now_ms() - worker_t0, 0) >= hard_timeout_wd_ms {
+                let _ = trace_flush(trace_handle)
+                status = "hard_timeout"
+                break
+            }
             let sup_sys = "You are a concise coding-session supervisor. Output strict JSON only: {\"action\":\"continue\"|\"handover\"|\"stop\",\"guidance\":\"...\"}."
             let sup_prompt = build_supervisor_checkin_prompt(turns_done, accepted_mutations, total_cost_micro, completed_steps, failed_attempts)
+            let sup_chars = sup_sys.len() + sup_prompt.len()
+            let (sup_hold_micro, _) = estimate_worst_case_route_micro_usd(worker_route, sup_chars, 256)
+            let sup_want_hold = if use_micro_usd {
+                sup_hold_micro
+            } else if allows_zero_hold(worker_bmode) {
+                0
+            } else {
+                max((sup_hold_micro + 9999) / 10000, 1)
+            }
+            let sup_acq = coord_acquire_provider_turn_for_mode(coord, worker_bmode, sup_want_hold, eff_budget_wait)
+            let (sup_lease, sup_wait_ms, sup_hold_units) = match sup_acq {
+                Ok(tup) => tup
+                Err(reason) {
+                    trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin_denied", f"turn={turns_done} reason={reason}")
+                    let _ = trace_flush(trace_handle)
+                    status = reason
+                    break
+                }
+            }
+            let sup_hold_micro_eff = if use_micro_usd { sup_hold_units } else { sup_hold_units * 10000 }
             let sup_ign = watchdog_get_openrouter_ignored_providers(wd, now_ms())
             let mut sup_action = "continue"
             let mut sup_guidance = ""
-            match call_provider_raw_chat(api_url, api_key, model, sup_sys, sup_prompt, 256, 30000, sup_ign) {
+            let mut sup_ok = false
+            let mut sup_turn_micro: i64 = 0
+            let mut sup_forfeited_micro: i64 = 0
+            let mut sup_overrun_micro: i64 = 0
+            let mut sup_in_tok: i64 = 0
+            let mut sup_out_tok: i64 = 0
+            let mut sup_start_ms: i64 = now_ms()
+            let mut sup_end_ms: i64 = sup_start_ms
+            let sup_res = call_provider_raw_chat(api_url, api_key, model, sup_sys, sup_prompt, 256, 30000, sup_ign)
+            match sup_res {
                 Ok(sr) {
+                    let u = sr.usage
+                    let safe_in = clamp(u.input_tokens, 0, 100000000)
+                    let safe_out = clamp(u.output_tokens, 0, 100000000)
+                    let safe_cr = clamp(u.cache_read_tokens, 0, 100000000)
+                    let safe_cw = clamp(u.cache_write_tokens, 0, 100000000)
+                    let charge_prov = if use_openai { worker_route.provider } else { "anthropic" }
+                    let charge = compute_turn_charge(worker_bmode, charge_prov, model, safe_in, safe_out, safe_cr, safe_cw)
+                    if not charge.pricing_known {
+                        all_pricing_known = false
+                        unknown_cost_turns += 1
+                    }
+                    sup_turn_micro = charge.cost_micro_usd
+                    let sup_settle_units = if use_micro_usd { sup_turn_micro } else { (sup_turn_micro + 9999) / 10000 }
+                    match coord_settle_provider_turn_ex(coord, move sup_lease, sup_settle_units, false) {
+                        Ok(st) {
+                            sup_overrun_micro = if use_micro_usd { st.1 } else { st.1 * 10000 }
+                        }
+                        Err(_) {}
+                    }
+                    sup_ok = true
+                    sup_in_tok = safe_in
+                    sup_out_tok = safe_out
+                    sup_start_ms = if sr.start_ms > 0 { sr.start_ms } else { sup_start_ms }
+                    sup_end_ms = if sr.end_ms >= sup_start_ms { sr.end_ms } else { sup_start_ms }
+                    total_input += safe_in
+                    total_output += safe_out
+                    total_cache_read += safe_cr
+                    total_cache_write += safe_cw
+                    total_cost_micro += sup_turn_micro
+                    total_overrun_micro += sup_overrun_micro
                     let dec = parse_supervisor_decision(sr.assistant_text)
                     sup_action = dec.0
                     sup_guidance = dec.1
                 }
-                Err(_) {}
+                Err(_) {
+                    match coord_settle_provider_turn_ex(coord, move sup_lease, 0, true) {
+                        Ok(st) {
+                            sup_forfeited_micro = if use_micro_usd { st.2 } else { st.2 * 10000 }
+                        }
+                        Err(_) {}
+                    }
+                    total_forfeited_micro += sup_forfeited_micro
+                    sup_end_ms = now_ms()
+                }
             }
-            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin", f"turn={turns_done} action={sup_action} guidance={sup_guidance}")
+            trace_emit_llm_turn_ex(
+                trace_handle,
+                task_id,
+                worker_id,
+                turns_done,
+                -1,
+                model,
+                worker_route.provider,
+                200,
+                "supervisor_checkin",
+                0,
+                0,
+                sup_chars,
+                sup_in_tok,
+                0,
+                sup_out_tok,
+                0,
+                sup_start_ms,
+                sup_end_ms,
+                0,
+                0,
+                max(sup_end_ms - sup_start_ms, 0),
+                0,
+                sup_turn_micro,
+                sup_hold_micro_eff,
+                sup_turn_micro,
+                sup_forfeited_micro,
+                sup_overrun_micro,
+                sup_wait_ms,
+                0,
+                0,
+                false,
+                if sup_ok { "ok" } else { "error" },
+                if sup_ok { "" } else { "supervisor_call_failed" }
+            )
+            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin", f"turn={turns_done} action={sup_action} guidance={sup_guidance} cost_micro_usd={sup_turn_micro}")
             let _ = trace_flush(trace_handle)
             if sup_action == "stop" {
                 status = "supervisor_stopped"
@@ -3798,7 +3967,7 @@ fn run_agent_loop_with_trace(
     trace_path: str
 ) -> Result<RunResult, str> needs { fs, net, exec, env, clock, async } {
     let t0 = now_ms()
-    let coord = coordinator_new(budget_cents, max(max_turns * 2, 1), 1, 1, 1)?
+    let coord = coordinator_new(budget_cents, coord_turn_limit_for_max_turns(max_turns, 2), 1, 1, 1)?
     let trace_handle = trace_new(trace_path, t0)?
     let r = run_agent_worker("worker-1", api_url, api_key, model, workdir, task, max_turns, false, coord, trace_handle)?
     let _ = trace_emit_summary(trace_handle, 1)
@@ -5418,9 +5587,7 @@ fn run_repair_core_with_routes(
     verify_cmd: str,
     trace_path: str
 ) -> Result<RepairRunSummary, str> needs { io, fs, net, exec, env, clock, async, rand } {
-    if max_waves <= 0 or max_workers <= 0 or max_turns <= 0 {
-        return Err("repair: --max-waves, --workers, and --max-turns must be > 0")
-    }
+    let eff_max_turns = repair_effective_max_turns(max_waves, max_workers, max_turns)?
 
     let api_url = worker_route.base_url
     let model = worker_route.model
@@ -5435,7 +5602,7 @@ fn run_repair_core_with_routes(
     let wt_root = f"/tmp/mage_repair_{stamp}_{rand_u64()}"
     fs_mkdir_all(wt_root)?
 
-    let max_total_turns = max(max_waves * max_workers * (max_turns + 6) * 2, 1)
+    let max_total_turns = repair_coord_turn_limit(max_waves, max_workers, eff_max_turns)
     let coord = coordinator_new(budget_micro, max_total_turns, max_workers, eff_provider, eff_builds)?
     let wd = watchdog_new(stamp, 0, provider_ignore, 90000, 180000)
     let trace_handle = trace_new_with_run_id(trace_path, run_id, stamp)?
@@ -5564,7 +5731,7 @@ fn run_repair_core_with_routes(
                     worker_route,
                     reviewer_route,
                     true,
-                    max_turns,
+                    eff_max_turns,
                     max_tokens,
                     budget_wait_ms,
                     eff_verify,
@@ -6132,7 +6299,7 @@ fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, cloc
     let eff_task = if resume_worktree != "" { task + build_resume_context(workdir) } else { task }
     let t0 = now_ms()
     let budget_micro = max(budget_cents, 0) * 10000
-    let coord = coordinator_new(budget_micro, max(max_turns * 2, 1), 1, 1, 1)?
+    let coord = coordinator_new(budget_micro, coord_turn_limit_for_max_turns(max_turns, 2), 1, 1, 1)?
     let wd = watchdog_new(t0, 1, provider_ignore, 90000, 180000)
     let trace_handle = trace_new(trace_path, t0)?
     let no_owned: [str] = []
@@ -6262,7 +6429,7 @@ priv fn route_tools_with_delegate(allow_delegate: bool) -> [CanonicalToolSpec] {
     return tools
 }
 
-priv fn route_tools_with_extensions(
+fn route_tools_with_extensions(
     allow_delegate: bool,
     plug_reg: PluginRegistry,
     mcp_servers: [McpServerConfig]
@@ -6701,6 +6868,20 @@ fn run_agent_worker_route_with_jobs(
     let max_retries: i64 = 3
     let guard_allow_noop = is_team_mode and allow_noop
     let sup_interval = resolve_supervisor_interval()
+    let mut sup_hard_timeout_ms: i64 = 0
+    match env_get("MAGE_HARD_TIMEOUT_S") {
+        Some(hv) => {
+            match hv.trim().parse_i64() {
+                Some(n) => {
+                    if n > 0 {
+                        sup_hard_timeout_ms = n * 1000
+                    }
+                }
+                None {}
+            }
+        }
+        None {}
+    }
     let mut consecutive_readonly_turns: i64 = 0
     let mut readonly_nudge_sent = false
 
@@ -6789,9 +6970,27 @@ fn run_agent_worker_route_with_jobs(
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
+            if sup_hard_timeout_ms > 0 and max(now_ms() - worker_t0, 0) >= sup_hard_timeout_ms {
+                let _ = trace_flush(trace_handle)
+                status = "hard_timeout"
+                break
+            }
+            let sup_sys_prompt = "You are a concise coding-session supervisor. Output strict JSON only: {\"action\":\"continue\"|\"handover\"|\"stop\",\"guidance\":\"...\"}."
             let sup_prompt = build_supervisor_checkin_prompt(turns_done, accepted_mutations, total_cost_micro, completed_steps, failed_attempts)
+            let sup_chars = sup_sys_prompt.len() + sup_prompt.len()
+            let (sup_hold_micro, _) = estimate_worst_case_route_micro_usd(route, sup_chars, 256)
+            let sup_acq = coord_acquire_provider_turn_for_mode(coord, bmode, sup_hold_micro, 30000)
+            let (sup_lease, sup_wait_ms, sup_hold_units) = match sup_acq {
+                Ok(tup) => tup
+                Err(reason) {
+                    trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin_denied", f"turn={turns_done} reason={reason}")
+                    let _ = trace_flush(trace_handle)
+                    status = reason
+                    break
+                }
+            }
             let sup_req = TurnRequest(
-                system_prompt: "You are a concise coding-session supervisor. Output strict JSON only: {\"action\":\"continue\"|\"handover\"|\"stop\",\"guidance\":\"...\"}.",
+                system_prompt: sup_sys_prompt,
                 messages: [CanonicalMessage(role: "user", content: sup_prompt, tool_call_id: "", tool_calls: [], continuation: [])],
                 tools: [],
                 max_tokens: 256,
@@ -6802,15 +7001,96 @@ fn run_agent_worker_route_with_jobs(
             )
             let mut sup_action = "continue"
             let mut sup_guidance = ""
-            match complete_route_with_key_and_reasoning(route, api_key_override, sup_req, "low") {
+            let mut sup_ok = false
+            let mut sup_turn_micro: i64 = 0
+            let mut sup_forfeited_micro: i64 = 0
+            let mut sup_overrun_micro: i64 = 0
+            let mut sup_in_tok: i64 = 0
+            let mut sup_out_tok: i64 = 0
+            let mut sup_start_ms: i64 = now_ms()
+            let mut sup_end_ms: i64 = sup_start_ms
+            let sup_res = complete_route_with_key_and_reasoning(route, api_key_override, sup_req, "low")
+            match sup_res {
                 Ok(sr) {
+                    let u = sr.usage
+                    let safe_in = clamp(u.input_tokens, 0, 100000000)
+                    let safe_out = clamp(u.output_tokens, 0, 100000000)
+                    let safe_cr = clamp(u.cache_read_tokens, 0, 100000000)
+                    let safe_cw = clamp(u.cache_write_tokens, 0, 100000000)
+                    let charge = compute_turn_charge(bmode, route.provider, route.model, safe_in, safe_out, safe_cr, safe_cw)
+                    if not charge.pricing_known {
+                        all_pricing_known = false
+                        unknown_cost_turns += 1
+                    }
+                    sup_turn_micro = charge.cost_micro_usd
+                    match coord_settle_provider_turn_ex(coord, move sup_lease, sup_turn_micro, false) {
+                        Ok(st) {
+                            sup_overrun_micro = st.1
+                        }
+                        Err(_) {}
+                    }
+                    sup_ok = true
+                    sup_in_tok = safe_in
+                    sup_out_tok = safe_out
+                    sup_start_ms = max(now_ms() - max(sr.total_ms, 0), 0)
+                    sup_end_ms = now_ms()
+                    total_input += safe_in
+                    total_output += safe_out
+                    total_cache_read += safe_cr
+                    total_cache_write += safe_cw
+                    total_cost_micro += sup_turn_micro
+                    total_overrun_micro += sup_overrun_micro
                     let dec = parse_supervisor_decision(sr.assistant_text)
                     sup_action = dec.0
                     sup_guidance = dec.1
                 }
-                Err(_) {}
+                Err(_) {
+                    match coord_settle_provider_turn_ex(coord, move sup_lease, 0, true) {
+                        Ok(st) {
+                            sup_forfeited_micro = st.2
+                        }
+                        Err(_) {}
+                    }
+                    total_forfeited_micro += sup_forfeited_micro
+                    sup_end_ms = now_ms()
+                }
             }
-            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin", f"turn={turns_done} action={sup_action} guidance={sup_guidance}")
+            trace_emit_llm_turn_ex(
+                trace_handle,
+                task_id,
+                worker_id,
+                turns_done,
+                -1,
+                route.model,
+                route.provider,
+                200,
+                "supervisor_checkin",
+                0,
+                0,
+                sup_chars,
+                sup_in_tok,
+                0,
+                sup_out_tok,
+                0,
+                sup_start_ms,
+                sup_end_ms,
+                0,
+                0,
+                max(sup_end_ms - sup_start_ms, 0),
+                0,
+                sup_turn_micro,
+                sup_hold_units,
+                sup_turn_micro,
+                sup_forfeited_micro,
+                sup_overrun_micro,
+                sup_wait_ms,
+                0,
+                0,
+                false,
+                if sup_ok { "ok" } else { "error" },
+                if sup_ok { "" } else { "supervisor_call_failed" }
+            )
+            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "supervisor_checkin", f"turn={turns_done} action={sup_action} guidance={sup_guidance} cost_micro_usd={sup_turn_micro}")
             let _ = trace_flush(trace_handle)
             if sup_action == "stop" {
                 status = "supervisor_stopped"
@@ -6904,11 +7184,10 @@ fn run_agent_worker_route_with_jobs(
             }
         }
 
-        let mut ctx_chars: i64 = sys_prompt.len()
-        for hm in history {
-            ctx_chars += hm.content.len() + 32
-        }
-        let safe_ctx = clamp(ctx_chars, 0, 100000000)
+        let tools_schema_chars = canonical_tools_schema_chars(tools_list)
+        let msg_payload_chars = canonical_messages_payload_chars(history)
+        let ctx_chars = clamp(sys_prompt.len() + tools_schema_chars + msg_payload_chars, 0, 100000000)
+        let safe_ctx = ctx_chars
         let (want_hold, _) = estimate_worst_case_route_micro_usd(route, safe_ctx, eff_max_tokens)
 
         let mut got_resp: Option<TurnResult> = None

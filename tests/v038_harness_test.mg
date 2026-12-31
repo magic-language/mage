@@ -202,3 +202,57 @@ test "v043 terminal budget rejection relays wakeup to queued smaller-hold permit
     assert rc == "ok"
     assert c_dt < 100
 }
+
+priv fn zero_hold_waiter(
+    coord: Mutex<Coordinator>,
+    id: i64,
+    ready: chan<i64>,
+    done: chan<(i64, str, i64)>
+) needs { clock, async } {
+    send(ready, id)
+    let t0 = now_ms()
+    match coord_acquire_provider_turn_for_mode(coord, BillingMode.Subscription, 600, 5000) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            let dt = now_ms() - t0
+            let _ = coord_settle_provider_turn(coord, move lease, 0, false)
+            send(done, (id, "ok", dt))
+        }
+        Err(e) => send(done, (id, e, now_ms() - t0))
+    }
+}
+
+test "v044 zero-hold terminal rejection relays wakeup to queued subscription waiter" with fake_clock(1000), async {
+    let coord = coordinator_new(1000, 2, 4, 1, 1)?
+    let (lease_a, _, _) = coord_acquire_provider_turn_for_mode(coord, BillingMode.Subscription, 600, 5000)?
+    let ready: chan<i64> = chan(8)
+    let done: chan<(i64, str, i64)> = chan(8)
+    scope {
+        spawn zero_hold_waiter(coord, 1, ready, done)
+        let _ = recv(ready)
+        spawn zero_hold_waiter(coord, 2, ready, done)
+        let _ = recv(ready)
+        spawn zero_hold_waiter(coord, 3, ready, done)
+        let _ = recv(ready)
+        while coord_provider_waiters_count(coord) < 3 {
+            sleep_ms(1)
+        }
+        let _ = coord_settle_provider_turn(coord, move lease_a, 0, false)?
+    }
+    let mut ok_count: i64 = 0
+    let mut max_turns_count: i64 = 0
+    let mut i = 0
+    while i < 3 {
+        let (_, res, dt) = recv(done)
+        if res == "ok" {
+            ok_count = ok_count + 1
+        } else if res == "max_turns_reached" {
+            max_turns_count = max_turns_count + 1
+        }
+        assert dt < 100
+        i += 1
+    }
+    assert ok_count == 1
+    assert max_turns_count == 2
+    assert coord_provider_waiters_count(coord) == 0
+}

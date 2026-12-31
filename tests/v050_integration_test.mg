@@ -432,6 +432,279 @@ test "v050 progress_guard injects turn-6 read-only nudge when owned_files non-em
     assert rep == "nudge7=true"
 }
 
+priv fn mock_supervisor_stop_server(srv: i64, report_ch: chan<str>) needs { net, async } {
+    let mut saw_checkin = false
+    let mut req_no: i64 = 1
+    while req_no <= 30 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        let body = http_req_body(conn)
+        if body.contains("Periodic supervisor check-in at turn 20") {
+            saw_checkin = true
+            let sup_resp = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"action\":\"stop\",\"guidance\":\"wrap up now\"}"}}],"usage":{"prompt_tokens":80,"completion_tokens":20}}"#
+            let _ = http_respond(conn, 200, "application/json", sup_resp)
+            break
+        }
+        let r_rd = f"{{\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"c_{req_no}\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"note.txt\\\"}}\"}}}}]}}}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}"
+        let _ = http_respond(conn, 200, "application/json", r_rd)
+        req_no += 1
+    }
+    send(report_ch, f"checkin={saw_checkin}")
+}
+
+test "v050 supervisor checkin charges coordinator budget and increments cost and turns" with fs, net, exec, env, fake_clock(90000), async, rand {
+    let dir = f"/tmp/mage_v050_supcost_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/note.txt", "initial\n")?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<str> = chan(1)
+    let route = ModelRoute(
+        name: "sup-cost",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4.1",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let trace_path = f"{dir}/.mage/trace.jsonl"
+    let trace_handle = trace_new_with_run_id(trace_path, "run_supcost", 90000)?
+    let coord = coordinator_new(500000000, 0, 1, 1, 1)?
+    let wd = watchdog_new(90000, 1, [], 90000, 180000)
+    let mut job_reg = job_registry_new(f"{dir}/.mage/jobs")
+    let mut res: Result<(RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_supervisor_stop_server(srv, ch)
+        res = run_agent_worker_route_with_jobs(
+            "t_supcost",
+            "w1",
+            route,
+            false,
+            route,
+            "k",
+            dir,
+            "",
+            [],
+            true,
+            false,
+            false,
+            "",
+            1,
+            "Read note.txt repeatedly.",
+            [],
+            0,
+            75,
+            coord,
+            wd,
+            trace_handle,
+            mut job_reg,
+            true
+        )
+        match res {
+            Ok(tup) {
+                if tup.0.turns < 20 {
+                    let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+                }
+            }
+            Err(_) {
+                let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+            }
+        }
+    }
+    let rep = recv(ch)
+    let (rr, _) = res?
+    assert rr.status == "supervisor_stopped"
+    assert rr.turns == 20
+    assert rep == "checkin=true"
+    assert rr.cost_micro_usd > 0
+    assert rr.unknown_cost_turns == 0
+    let snap = coord_snapshot(coord)
+    assert snap.turns_used == 21
+    assert snap.remaining_units < snap.cap_units
+    let tr = fs_read_text(trace_path)?
+    assert tr.contains("supervisor_checkin")
+    assert tr.contains("action=stop")
+}
+
+test "v050 supervisor checkin stops cleanly when coordinator turn budget is exhausted" with fs, net, exec, env, fake_clock(95000), async, rand {
+    let dir = f"/tmp/mage_v050_supdeny_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/note.txt", "initial\n")?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<str> = chan(1)
+    let route = ModelRoute(
+        name: "sup-deny",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4.1",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let trace_handle = trace_new_with_run_id(f"{dir}/.mage/trace.jsonl", "run_supdeny", 95000)?
+    let coord = coordinator_new(500000000, 20, 1, 1, 1)?
+    let wd = watchdog_new(95000, 1, [], 90000, 180000)
+    let mut job_reg = job_registry_new(f"{dir}/.mage/jobs")
+    let mut res: Result<(RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_supervisor_stop_server(srv, ch)
+        res = run_agent_worker_route_with_jobs(
+            "t_supdeny",
+            "w1",
+            route,
+            false,
+            route,
+            "k",
+            dir,
+            "",
+            [],
+            true,
+            false,
+            false,
+            "",
+            1,
+            "Read note.txt repeatedly.",
+            [],
+            0,
+            75,
+            coord,
+            wd,
+            trace_handle,
+            mut job_reg,
+            true
+        )
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let rep = recv(ch)
+    let (rr, _) = res?
+    assert rr.status == "max_turns_reached"
+    assert rr.turns == 20
+    let _ = rep
+    let snap = coord_snapshot(coord)
+    assert snap.turns_used == 20
+}
+
+test "v050 unlimited max_turns zero accepted by repair validator and coordinator turn limit helper" {
+    let ok_zero = repair_effective_max_turns(3, 2, 0)?
+    assert ok_zero == 0
+    let ok_neg = repair_effective_max_turns(3, 2, -5)?
+    assert ok_neg == 0
+    let ok_pos = repair_effective_max_turns(3, 2, 7)?
+    assert ok_pos == 7
+    assert repair_effective_max_turns(0, 2, 5).is_err()
+    assert repair_effective_max_turns(3, 0, 5).is_err()
+
+    assert repair_coord_turn_limit(3, 4, 0) == 1000000
+    assert repair_coord_turn_limit(3, 4, 2) == max(3 * 4 * (2 + 6) * 2, 1)
+
+    assert coord_turn_limit_for_max_turns(0, 2) == 1000000
+    assert coord_turn_limit_for_max_turns(-3, 2) == 1000000
+    assert coord_turn_limit_for_max_turns(5, 2) == 10
+    assert coord_turn_limit_for_max_turns(1, 2) == 2
+    assert coord_turn_limit_for_max_turns(1, 0) == 1
+
+    let c_unlimited = coordinator_new(100000, coord_turn_limit_for_max_turns(0, 2), 1, 1, 1)?
+    let snap = coord_snapshot(c_unlimited)
+    assert snap.turns_used == 0
+}
+
+test "v050 extension tool schemas and tool call payloads increase preflight budget reservation" with fs, exec, env, net, fake_clock(96000), rand {
+    let dir = f"/tmp/mage_v050_schema_{rand_u64()}"
+    fs_mkdir_all(f"{dir}/.mage/tools")?
+
+    let sb = StrBuf.new(65536)
+    let mut i: i64 = 0
+    while i < 400 {
+        sb.push(f"\"field_{i}\":{{\"type\":\"string\",\"description\":\"field number {i} for the big mcp tool schema\"}},")
+        i += 1
+    }
+    let big_schema = f"{{\"type\":\"object\",\"properties\":{{{sb.to_str()}\"last\":{{\"type\":\"string\"}}}}}}"
+    assert big_schema.len() > 20000
+
+    fs_write_text(
+        f"{dir}/.mage/tools/01_big.json",
+        f"{{\"name\":\"big_mcp_tool\",\"description\":\"Big MCP style plugin tool with a very large schema\",\"command\":\"/bin/echo\",\"args\":[],\"schema\":{big_schema},\"timeout_ms\":1000,\"allow_mutation\":false}}"
+    )?
+
+    let (plug_reg, mcp_servers) = load_workspace_extensions(dir)
+    assert plug_reg.tools.len() == 1
+    let no_srv: [McpServerConfig] = []
+    let ext_tools = route_tools_with_extensions(false, plug_reg, no_srv)
+    let base_tools = canonical_tool_specs()
+    assert ext_tools.len() == base_tools.len() + 1
+
+    let base_chars = canonical_tools_schema_chars(base_tools)
+    let ext_chars = canonical_tools_schema_chars(ext_tools)
+    assert ext_chars > base_chars + 20000
+
+    let msgs = [CanonicalMessage(role: "user", content: "do the work", tool_call_id: "", tool_calls: [], continuation: [])]
+    let sys_len = canonical_system_prompt().len()
+    let payload = canonical_messages_payload_chars(msgs)
+    let route = ModelRoute(
+        name: "schema-route",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4.1",
+        base_url: "https://api.openai.com/v1/chat/completions",
+        api_key_env: "OPENAI_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 30000
+    )
+    let (base_hold, _) = estimate_worst_case_route_micro_usd(route, sys_len + base_chars + payload, 16384)
+    let (ext_hold, _) = estimate_worst_case_route_micro_usd(route, sys_len + ext_chars + payload, 16384)
+    assert base_hold > 0
+    assert ext_hold > base_hold
+
+    let small_call = [CanonicalMessage(
+        role: "assistant",
+        content: "",
+        tool_call_id: "",
+        tool_calls: [ToolCall(id: "c1", name: "write", input_json: "{}")],
+        continuation: []
+    )]
+    let big_args_sb = StrBuf.new(8192)
+    let mut j: i64 = 0
+    while j < 200 {
+        big_args_sb.push("0123456789")
+        j += 1
+    }
+    let big_call = [CanonicalMessage(
+        role: "assistant",
+        content: "",
+        tool_call_id: "",
+        tool_calls: [ToolCall(id: "c1", name: "write", input_json: f"{{\"content\":\"{big_args_sb.to_str()}\"}}")],
+        continuation: []
+    )]
+    let small_payload = canonical_messages_payload_chars(small_call)
+    let big_payload = canonical_messages_payload_chars(big_call)
+    assert big_payload > small_payload + 1500
+    let (call_hold_small, _) = estimate_worst_case_route_micro_usd(route, sys_len + base_chars + small_payload, 16384)
+    let (call_hold_big, _) = estimate_worst_case_route_micro_usd(route, sys_len + base_chars + big_payload, 16384)
+    assert call_hold_big > call_hold_small
+    let _ = mcp_servers
+}
+
 test "v050 trace span attribution records actual non-zero duration_ms and total_ms on peer_review and refinery_merge" with fs, fake_clock(70000), rand {
     let path = f"/tmp/mage_v050_trace_{rand_u64()}.jsonl"
     let handle = trace_new_with_run_id(path, "run_span_v050", 70000)?

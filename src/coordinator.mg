@@ -577,6 +577,7 @@ fn coord_acquire_provider_turn_for_mode(
         return coord_acquire_provider_turn_ex(coord, want_hold, budget_wait_timeout_ms)
     }
     let t0 = now_ms()
+    let mut was_woken = false
     while true {
         let mut acquired = false
         let mut err_msg = ""
@@ -604,14 +605,25 @@ fn coord_acquire_provider_turn_for_mode(
             }
         }
         if err_msg != "" {
+            let mut relay: Option<chan<bool>> = None
+            if was_woken {
+                lock coord as mut c {
+                    relay = fifo_pop(mut c.provider_waiters)
+                }
+            }
+            fifo_wake(relay)
             return Err(err_msg)
         }
         if acquired {
             let wait_ms = max(now_ms() - t0, 0)
             return Ok((open_zero_turn_lease(sid), wait_ms, 0))
         }
+        was_woken = false
         match wait_ch {
-            Some(ch) { let _ = recv(ch) }
+            Some(ch) {
+                let _ = recv(ch)
+                was_woken = true
+            }
             None {}
         }
     }
@@ -803,6 +815,14 @@ fn coord_build_waiters_count(coord: Mutex<Coordinator>) -> i64 {
     let mut n: i64 = 0
     lock coord as c {
         n = c.build_waiters.items.len() - c.build_waiters.head
+    }
+    return n
+}
+
+fn coord_provider_waiters_count(coord: Mutex<Coordinator>) -> i64 {
+    let mut n: i64 = 0
+    lock coord as c {
+        n = c.provider_waiters.items.len() - c.provider_waiters.head
     }
     return n
 }
