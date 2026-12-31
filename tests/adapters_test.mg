@@ -296,10 +296,12 @@ test "adapters cli_bridge argv construction and output parsing" {
     )
     let (cl_bin, cl_args) = cli_bridge_argv(claude_route, req)
     assert cl_bin == "claude"
-    assert cl_args.len() == 4
-    assert cl_args[0] == "-p"
-    assert cl_args[2] == "--output-format"
-    assert cl_args[3] == "json"
+    assert cl_args.len() == 6
+    assert cl_args[0] == "--model"
+    assert cl_args[1] == "sonnet"
+    assert cl_args[2] == "-p"
+    assert cl_args[4] == "--output-format"
+    assert cl_args[5] == "json"
 
     let gem_route = ModelRoute(
         name: "gm",
