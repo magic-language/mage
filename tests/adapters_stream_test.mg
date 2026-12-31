@@ -80,6 +80,13 @@ priv fn mock_sse_server(srv: i64, mode: str, report_ch: chan<str>) needs { net, 
         let _ = http_stream_write(conn, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n")
         let _ = http_stream_write(conn, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
         http_stream_end(conn)
+    } else if mode.starts_with("responses_item_") {
+        let status = mode[15..]
+        let body = r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"CANARY_TEXT"}]},{"type":"function_call","call_id":"call_1","name":"write","arguments":"{}","status":""# + status + "\"}]}}"
+        let _ = http_stream_start(conn, 200, "text/event-stream")
+        let _ = http_stream_write(conn, "event: response.in_progress\ndata: " + r#"{"type":"response.in_progress","response":{"status":"in_progress"}}"# + "\n\n")
+        let _ = http_stream_write(conn, "event: response.completed\ndata: " + body + "\n\n")
+        http_stream_end(conn)
     } else if mode == "responses_bad" or mode == "chat_bad" or mode == "anthropic_bad" or mode == "chat_malformed" {
         let _ = http_stream_start(conn, 200, "text/event-stream")
         if mode == "responses_bad" {
@@ -312,6 +319,40 @@ test "adapters HTTP streams reject invalid envelopes without exposing payloads" 
                 } else {
                     assert e.message.contains("json envelope contains an error")
                 }
+            }
+        }
+    }
+}
+
+test "Responses HTTP SSE requires completed output items before returning text or tool calls" with net, fake_clock(3750), async {
+    for status in ["completed", "failed", "incomplete", "in_progress"] {
+        let srv = http_listen("127.0.0.1:0")?
+        let port = http_local_port(srv)?
+        let route = stream_route("openai_responses", "test", f"http://127.0.0.1:{port}")
+        let req = stream_request(true)
+        let payload = build_adapter_request_body(route, req)?
+        let ch: chan<str> = chan(1)
+        let mode = "responses_item_" + status
+        let mut result = uninit_result()
+        scope {
+            spawn mock_sse_server(srv, mode, ch)
+            result = call_http_adapter(route, req, "", payload, 15000, now_ms())
+        }
+        let _ = recv(ch)
+        http_close(srv)
+        match result {
+            Ok(r) {
+                assert status == "completed"
+                assert r.was_streamed
+                assert r.assistant_text == "CANARY_TEXT"
+                assert r.tool_calls.len() == 1
+                assert r.tool_calls[0].name == "write"
+            }
+            Err(e) {
+                assert status != "completed"
+                assert e.http_status == 200
+                assert e.message.contains("status")
+                assert not e.message.contains("CANARY_TEXT")
             }
         }
     }
