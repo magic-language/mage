@@ -114,3 +114,43 @@ test "v038 progress_guard never blocks polyglot verification or verify scripts" 
     assert is_verification_run_cmd("go", ["test", "./..."])
     assert not is_verification_run_cmd("cat", ["src/main.mg"])
 }
+
+priv fn timed_out_budget_waiter(coord: Mutex<Coordinator>, done: chan<str>) needs { clock, async } {
+    match coord_acquire_provider_turn_ex(coord, 600, 10) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            let _ = coord_refund_provider_turn(coord, move lease)
+            send(done, "ok")
+        }
+        Err(e) => send(done, e)
+    }
+}
+
+priv fn live_budget_waiter(coord: Mutex<Coordinator>, done: chan<str>) needs { clock, async } {
+    match coord_acquire_provider_turn_ex(coord, 600, 500) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            let _ = coord_refund_provider_turn(coord, move lease)
+            send(done, "ok")
+        }
+        Err(e) => send(done, e)
+    }
+}
+
+test "v042 timed-out provider waiter cancels cleanly and never strands next live waiter" with fake_clock(1000), async {
+    let coord = coordinator_new(1000, 10, 4, 4, 1)?
+    let (lease1, _, _) = coord_acquire_provider_turn_ex(coord, 600, 100)?
+    let ch1: chan<str> = chan(1)
+    let ch2: chan<str> = chan(1)
+    scope {
+        spawn timed_out_budget_waiter(coord, ch1)
+        sleep_ms(30)
+        let r1 = recv(ch1)
+        assert r1 == "budget_exhausted"
+        spawn live_budget_waiter(coord, ch2)
+        sleep_ms(20)
+        let _ = coord_refund_provider_turn(coord, move lease1)
+    }
+    let r2 = recv(ch2)
+    assert r2 == "ok"
+}

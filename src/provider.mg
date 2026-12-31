@@ -66,7 +66,8 @@ struct AnthropicStreamAcc {
     block_types: [str]
     block_ids: [str]
     block_names: [str]
-    block_texts: [str]
+    chunk_blocks: [i64]
+    chunk_texts: [str]
     stop_reason: str
     saw_message_stop: bool
     saw_stop_reason: bool
@@ -740,7 +741,8 @@ fn anthropic_stream_acc_new() -> AnthropicStreamAcc {
         block_types: [],
         block_ids: [],
         block_names: [],
-        block_texts: [],
+        chunk_blocks: [],
+        chunk_texts: [],
         stop_reason: "",
         saw_message_stop: false,
         saw_stop_reason: false,
@@ -810,7 +812,6 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
             acc.block_types.push("")
             acc.block_ids.push("")
             acc.block_names.push("")
-            acc.block_texts.push("")
         }
         match json_get_raw(trimmed, "content_block") {
             Ok(cb) {
@@ -824,7 +825,8 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
                 if btype == "text" {
                     let t = match json_get_str(cb, "text") { Ok(s) => s, Err(_) => "" }
                     if t != "" {
-                        acc.block_texts[idx] = acc.block_texts[idx] + t
+                        acc.chunk_blocks.push(idx)
+                        acc.chunk_texts.push(t)
                         return Ok(true)
                     }
                 }
@@ -839,7 +841,6 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
             acc.block_types.push("text")
             acc.block_ids.push("")
             acc.block_names.push("")
-            acc.block_texts.push("")
         }
         match json_get_raw(trimmed, "delta") {
             Ok(d) {
@@ -847,13 +848,15 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
                 if dtype == "text_delta" {
                     let t = match json_get_str(d, "text") { Ok(s) => s, Err(_) => "" }
                     if t != "" {
-                        acc.block_texts[idx] = acc.block_texts[idx] + t
+                        acc.chunk_blocks.push(idx)
+                        acc.chunk_texts.push(t)
                         return Ok(true)
                     }
                 } else if dtype == "input_json_delta" {
                     let pj = match json_get_str(d, "partial_json") { Ok(s) => s, Err(_) => "" }
                     if pj != "" {
-                        acc.block_texts[idx] = acc.block_texts[idx] + pj
+                        acc.chunk_blocks.push(idx)
+                        acc.chunk_texts.push(pj)
                         return Ok(true)
                     }
                 } else if dtype == "thinking_delta" {
@@ -900,16 +903,31 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
     if not acc.saw_message_stop and not acc.saw_stop_reason {
         return Err("sse_incomplete: anthropic stream ended without message_stop or stop_reason")
     }
+    let nblocks = acc.block_types.len()
+    let mut assembled: [str] = []
+    let mut bi: i64 = 0
+    while bi < nblocks {
+        let sb = StrBuf.new(64)
+        let mut ci: i64 = 0
+        while ci < acc.chunk_blocks.len() {
+            if acc.chunk_blocks[ci] == bi {
+                sb.push(acc.chunk_texts[ci])
+            }
+            ci += 1
+        }
+        assembled.push(sb.to_str())
+        bi += 1
+    }
     let text_buf = StrBuf.new(256)
     let raw_buf = StrBuf.new(512)
     raw_buf.push("[")
     let mut calls: [ToolCall] = []
     let mut emitted: i64 = 0
     let mut i: i64 = 0
-    while i < acc.block_types.len() {
+    while i < nblocks {
         let bt = acc.block_types[i]
         if bt == "text" {
-            let txt = acc.block_texts[i]
+            let txt = assembled[i]
             if text_buf.len() > 0 {
                 text_buf.push("\n")
             }
@@ -924,7 +942,7 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
         } else if bt == "tool_use" {
             let cid = acc.block_ids[i]
             let cname = acc.block_names[i]
-            let raw_in = if acc.block_texts[i] != "" { acc.block_texts[i] } else { "{}" }
+            let raw_in = if assembled[i] != "" { assembled[i] } else { "{}" }
             if not json_valid(raw_in) {
                 if acc.stop_reason == "max_tokens" or acc.stop_reason == "length" {
                     i += 1

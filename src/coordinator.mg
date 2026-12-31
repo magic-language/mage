@@ -92,41 +92,89 @@ fn release_refinery(mut p: PermitPool) {
 
 struct FifoWaitQueue {
     items: [chan<bool>]
+    ids: [i64]
+    cancelled: Map<i64, bool>
+    next_id: i64
     head: i64
 }
 
 priv fn fifo_new() -> FifoWaitQueue {
-    return FifoWaitQueue(items: [], head: 0)
+    let empty_cancel: Map<i64, bool> = {}
+    return FifoWaitQueue(items: [], ids: [], cancelled: empty_cancel, next_id: 1, head: 0)
+}
+
+priv fn fifo_push_id(mut q: FifoWaitQueue, ch: chan<bool>) -> i64 {
+    let wid = q.next_id
+    q.next_id = q.next_id + 1
+    q.items.push(ch)
+    q.ids.push(wid)
+    return wid
 }
 
 priv fn fifo_push(mut q: FifoWaitQueue, ch: chan<bool>) {
-    q.items.push(ch)
+    let _ = fifo_push_id(mut q, ch)
 }
 
-priv fn fifo_pop(mut q: FifoWaitQueue) -> Option<chan<bool>> {
+priv fn fifo_cancel(mut q: FifoWaitQueue, wid: i64) -> bool {
+    let mut i = q.head
+    while i < q.ids.len() {
+        if q.ids[i] == wid {
+            q.cancelled.set(wid, true)
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+priv fn fifo_compact(mut q: FifoWaitQueue) {
     if q.head >= q.items.len() {
         if q.items.len() > 0 {
             q.items = []
+            q.ids = []
             q.head = 0
         }
-        return None
-    }
-    let ch = q.items[q.head]
-    q.head = q.head + 1
-    if q.head >= q.items.len() {
-        q.items = []
-        q.head = 0
     } else if q.head >= 64 and q.head * 2 >= q.items.len() {
         let mut rest: [chan<bool>] = []
+        let mut rest_ids: [i64] = []
         let mut i = q.head
         while i < q.items.len() {
-            rest.push(q.items[i])
+            let wid = q.ids[i]
+            match q.cancelled.get(wid) {
+                Some(_) {
+                    q.cancelled.remove(wid)
+                }
+                None {
+                    rest.push(q.items[i])
+                    rest_ids.push(wid)
+                }
+            }
             i += 1
         }
         q.items = rest
+        q.ids = rest_ids
         q.head = 0
     }
-    return Some(ch)
+}
+
+priv fn fifo_pop(mut q: FifoWaitQueue) -> Option<chan<bool>> {
+    while q.head < q.items.len() {
+        let ch = q.items[q.head]
+        let wid = q.ids[q.head]
+        q.head = q.head + 1
+        match q.cancelled.get(wid) {
+            Some(_) {
+                q.cancelled.remove(wid)
+                continue
+            }
+            None {
+                fifo_compact(mut q)
+                return Some(ch)
+            }
+        }
+    }
+    fifo_compact(mut q)
+    return None
 }
 
 priv fn fifo_wake(wake: Option<chan<bool>>) needs { async } {
@@ -385,6 +433,7 @@ fn coord_acquire_provider_turn_ex(
         let mut sid: i64 = 0
         let mut hold: i64 = 0
         let mut wait_ch: Option<chan<bool>> = None
+        let mut wait_id: i64 = 0
         lock coord as mut c {
             if c.budget.turns_used >= c.budget.max_turns {
                 err_msg = "max_turns_reached"
@@ -392,10 +441,15 @@ fn coord_acquire_provider_turn_ex(
                 match compute_turn_hold(c.budget, want_hold) {
                     Err(code) {
                         if code == 6 {
-                            waiting_inflight_budget = true
-                            let ch: chan<bool> = chan(1)
-                            fifo_push(mut c.provider_waiters, ch)
-                            wait_ch = Some(ch)
+                            let now_chk = now_ms()
+                            if budget_wait_start >= 0 and now_chk - budget_wait_start >= eff_wait_limit {
+                                err_msg = "budget_exhausted"
+                            } else {
+                                waiting_inflight_budget = true
+                                let ch: chan<bool> = chan(1)
+                                wait_id = fifo_push_id(mut c.provider_waiters, ch)
+                                wait_ch = Some(ch)
+                            }
                         } else {
                             err_msg = budget_err_msg(code)
                         }
@@ -416,7 +470,7 @@ fn coord_acquire_provider_turn_ex(
                             }
                         } else {
                             let ch: chan<bool> = chan(1)
-                            fifo_push(mut c.provider_waiters, ch)
+                            wait_id = fifo_push_id(mut c.provider_waiters, ch)
                             wait_ch = Some(ch)
                         }
                     }
@@ -440,11 +494,31 @@ fn coord_acquire_provider_turn_ex(
             }
             let elapsed = now - budget_wait_start
             if elapsed >= eff_wait_limit {
+                let mut relay: Option<chan<bool>> = None
+                lock coord as mut c {
+                    if wait_id > 0 and not fifo_cancel(mut c.provider_waiters, wait_id) {
+                        relay = fifo_pop(mut c.provider_waiters)
+                    }
+                }
+                fifo_wake(relay)
                 return Err("budget_exhausted")
             }
             let rem = max(eff_wait_limit - elapsed, 1)
             match wait_ch {
-                Some(ch) { let _ = recv_timeout(ch, rem) }
+                Some(ch) {
+                    match recv_timeout(ch, rem) {
+                        Some(_) {}
+                        None {
+                            let mut relay: Option<chan<bool>> = None
+                            lock coord as mut c {
+                                if wait_id > 0 and not fifo_cancel(mut c.provider_waiters, wait_id) {
+                                    relay = fifo_pop(mut c.provider_waiters)
+                                }
+                            }
+                            fifo_wake(relay)
+                        }
+                    }
+                }
                 None {}
             }
         } else {

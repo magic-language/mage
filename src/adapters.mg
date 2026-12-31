@@ -1431,6 +1431,22 @@ priv fn turn_result_from_stream(
     )
 }
 
+priv fn drain_sse_trailer(stream: http.StreamResponse, deadline_ms: i64) needs { net, clock } {
+    let mut tries: i64 = 0
+    while tries < 4 {
+        let rem = min(max(deadline_ms - now_ms(), 1), 300)
+        match stream.read_chunk(4096, rem) {
+            Ok(b) {
+                if b.len() == 0 {
+                    return
+                }
+            }
+            Err(_) => return
+        }
+        tries += 1
+    }
+}
+
 fn call_http_adapter(
     route: ModelRoute,
     req: TurnRequest,
@@ -1543,6 +1559,7 @@ fn call_http_adapter(
                             }
                         }
                         if aacc.saw_message_stop {
+                            drain_sse_trailer(stream, deadline_ms)
                             break
                         }
                     }
@@ -1635,6 +1652,7 @@ fn call_http_adapter(
                         }
                     }
                     if acc.saw_done {
+                        drain_sse_trailer(stream, deadline_ms)
                         break
                     }
                 }

@@ -297,11 +297,12 @@ priv fn empty_outcome(cat: str, t0: i64, t1: i64) -> ToolExecOutcome {
     )
 }
 
-priv fn dispatch_read_only_tool(workdir: str, spill_dir: str, tc: ToolCall) -> ToolExecOutcome needs { fs, clock } {
+priv fn dispatch_read_only_tool(coord: Mutex<Coordinator>, workdir: str, spill_dir: str, tc: ToolCall) -> ToolExecOutcome needs { fs, clock, async } {
     let t0 = now_ms()
     let mut matches: i64 = 0
     let mut files_scanned: i64 = 0
     let mut bytes_scanned: i64 = 0
+    let mut q_wait: i64 = 0
     let mut res: Result<str, str> = Err(f"unknown_read_tool: {tc.name}")
     if tc.name == "read" or tc.name == "read_file" {
         let path = parse_json_str_or(tc.input_json, "path", "")
@@ -311,6 +312,7 @@ priv fn dispatch_read_only_tool(workdir: str, spill_dir: str, tc: ToolCall) -> T
     } else if tc.name == "search" or tc.name == "grep" {
         let pattern = parse_json_str_or(tc.input_json, "pattern", "")
         let max_matches = parse_json_i64_or(tc.input_json, "max_matches", 50)
+        q_wait = coord_acquire_os_io(coord)
         match tool_search_ex(workdir, pattern, max_matches) {
             Ok(tup) {
                 let (out, m, fs_cnt, bs_cnt) = tup
@@ -323,6 +325,7 @@ priv fn dispatch_read_only_tool(workdir: str, spill_dir: str, tc: ToolCall) -> T
                 res = Err(e)
             }
         }
+        coord_release_os_io(coord)
     } else if tc.name == "list_dir" {
         let path = parse_json_str_or(tc.input_json, "path", ".")
         res = tool_list_dir(workdir, path)
@@ -344,7 +347,7 @@ priv fn dispatch_read_only_tool(workdir: str, spill_dir: str, tc: ToolCall) -> T
             start_ms: t0,
             end_ms: t1,
             duration_ms: dur,
-            queue_wait_ms: 0,
+            queue_wait_ms: q_wait,
             exit_code: 0,
             files_scanned: files_scanned,
             bytes_scanned: bytes_scanned,
@@ -366,7 +369,7 @@ priv fn dispatch_read_only_tool(workdir: str, spill_dir: str, tc: ToolCall) -> T
             start_ms: t0,
             end_ms: t1,
             duration_ms: dur,
-            queue_wait_ms: 0,
+            queue_wait_ms: q_wait,
             exit_code: 1,
             files_scanned: files_scanned,
             bytes_scanned: bytes_scanned,
@@ -384,12 +387,13 @@ priv fn dispatch_read_only_tool(workdir: str, spill_dir: str, tc: ToolCall) -> T
 
 priv fn read_only_worker(
     idx: i64,
+    coord: Mutex<Coordinator>,
     workdir: str,
     spill_dir: str,
     tc: ToolCall,
     ch: Channel<(i64, ToolExecOutcome)>
 ) needs { fs, clock, async } {
-    let out = dispatch_read_only_tool(workdir, spill_dir, tc)
+    let out = dispatch_read_only_tool(coord, workdir, spill_dir, tc)
     send(ch, (idx, out))
 }
 
@@ -1358,7 +1362,7 @@ fn execute_tool_batch_with_jobs(
                 scope {
                     let mut j = start
                     while j < i {
-                        spawn read_only_worker(j, workdir, spill_dir, calls[j], ch)
+                        spawn read_only_worker(j, coord, workdir, spill_dir, calls[j], ch)
                         j += 1
                     }
                 }
@@ -1371,7 +1375,7 @@ fn execute_tool_batch_with_jobs(
                     collected += 1
                 }
             } else {
-                outcomes[start] = dispatch_read_only_tool(workdir, spill_dir, calls[start])
+                outcomes[start] = dispatch_read_only_tool(coord, workdir, spill_dir, calls[start])
             }
             let mut r_idx = start
             while r_idx < i {
