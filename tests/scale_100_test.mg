@@ -6,6 +6,7 @@ import ../src/coordinator
 import ../src/adapters
 import ../src/config
 import ../src/provider
+import ../src/tools
 
 priv fn scale_turn_in_tokens(sel: i64) -> i64 {
     return 100 + sel * 40
@@ -481,7 +482,7 @@ priv fn d3_client_source(port: i64, mage_src_dir: str) -> str {
     return f"import {mage_src_dir}/coordinator\nimport {mage_src_dir}/billing\nimport {mage_src_dir}/budget\nimport {mage_src_dir}/adapters\nimport {mage_src_dir}/config\npriv fn d3_req() -> TurnRequest {{\n    return TurnRequest(\n        system_prompt: \"You are Mage.\",\n        messages: [CanonicalMessage(role: \"user\", content: \"ping\", tool_call_id: \"\", tool_calls: [], continuation: [])],\n        tools: [],\n        max_tokens: 512,\n        timeout_ms: 20000,\n        stream: false,\n        provider_ignore: [],\n        workdir: \".\"\n    )\n}}\npriv fn d3_worker(coord: Mutex<Coordinator>, route: ModelRoute, payload: str, report: chan<i64>) needs {{ net, clock, async }} {{\n    let mut settled: i64 = 0\n    let mut turn: i64 = 0\n    while turn < 3 {{\n        match coord_acquire_provider_turn_for_mode(coord, BillingMode.ApiMetered, 2000, 120000) {{\n            Ok(tup) {{\n                let (lease, _, _) = tup\n                let t0 = now_ms()\n                match call_http_adapter(route, d3_req(), \"test-key\", payload, 20000, t0) {{\n                    Ok(r) {{\n                        let charge = compute_turn_charge(BillingMode.ApiMetered, route.provider, route.model, r.usage.input_tokens, r.usage.output_tokens, r.usage.cache_read_tokens, r.usage.cache_write_tokens)\n                        match coord_settle_provider_turn(coord, move lease, charge.cost_micro_usd, false) {{\n                            Ok(_) {{ settled = settled + charge.cost_micro_usd }}\n                            Err(_) {{}}\n                        }}\n                    }}\n                    Err(_) {{ let _ = coord_refund_provider_turn(coord, move lease) }}\n                }}\n            }}\n            Err(_) {{}}\n        }}\n        turn = turn + 1\n    }}\n    send(report, settled)\n}}\nfn main() needs {{ net, clock, io, async }} {{\n    let coord = match coordinator_new(5000000, 1000, 20, 8, 8) {{\n        Ok(c) => c\n        Err(_) => {{ print(\"ERR:coord\")\n            return }}\n    }}\n    let route = ModelRoute(name: \"d3\", protocol: \"openai_chat\", provider: \"openai\", model: \"gpt-4o-mini\", base_url: \"http://127.0.0.1:{port}/v1/chat/completions\", api_key_env: \"\", billing_mode: \"api_metered\", cli_bin: \"\", max_tokens: 1024, timeout_ms: 20000)\n    let payload = match build_adapter_request_body(route, d3_req()) {{\n        Ok(p) => p\n        Err(_) => {{ print(\"ERR:payload\")\n            return }}\n    }}\n    let report: chan<i64> = chan(300)\n    let mut total: i64 = 0\n    scope {{\n        for i in range(100) {{\n            spawn d3_worker(coord, route, payload, report)\n        }}\n        let mut w: i64 = 0\n        while w < 100 {{\n            total = total + recv(report)\n            w += 1\n        }}\n    }}\n    let snap = coord_snapshot(coord)\n    print(f\"OK turns={{snap.turns_used}} spent={{snap.spent_units}} reserved={{snap.reserved_units}} settled={{total}}\")\n}}\n"
 }
 
-test "scale 100 sustained release-mode workers with independent server metering and peak concurrency proof" with fs, exec, rand, net, async {
+test "scale 100 sustained release-mode workers with independent server metering and peak concurrency proof" with fs, exec, rand, net, async, env {
     let tag = f"{rand_u64()}"
     let srv_c = f"/tmp/mage_d3_srv_{tag}.c"
     let srv_bin = f"/tmp/mage_d3_srv_{tag}"
@@ -512,8 +513,11 @@ test "scale 100 sustained release-mode workers with independent server metering 
         tries += 1
     }
     assert port > 0
-    fs_write_text(cli_mg, d3_client_source(port, "/home/ubuntu/.t3/projects/exp-lab/mage/src"))?
-    let magic_bin = "/home/ubuntu/.t3/projects/exp-lab/magic/target/release/magic"
+    let (root_rc, root, _) = exec_run("pwd", ["-P"], ".", 5000)?
+    assert root_rc == 0
+    assert fs_exists(f"{root.trim()}/magic.toml")?
+    fs_write_text(cli_mg, d3_client_source(port, f"{root.trim()}/src"))?
+    let magic_bin = resolve_magic_bin()
     let (mb_rc, _mb_out, _mb_err) = exec_run_ex(magic_bin, ["build", "--release", cli_mg, "-o", cli_bin], "/tmp", {}, "", 180000)?
     assert mb_rc == 0
     let (run_rc, run_out, _run_err) = exec_run_ex(cli_bin, [], "/tmp", {}, "", 180000)?
