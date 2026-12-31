@@ -202,12 +202,25 @@ fn classify_http_error(status: i64, retry_after_hdr: str, err_body: str, req_byt
             message: f"http_status_429: {preview}"
         )
     }
-    if status == 502 or status == 503 or status == 504 or status == 529 or status >= 500 {
+    if status == 503 or status == 529 {
         return ProviderError(
             kind: "retryable_server",
             http_status: status,
             retry_after_ms: ra_ms,
             confirmed_pre_gen: true,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: t1,
+            provider_name: prov,
+            message: f"http_status_{status}: {preview}"
+        )
+    }
+    if status >= 500 {
+        return ProviderError(
+            kind: "retryable_server",
+            http_status: status,
+            retry_after_ms: ra_ms,
+            confirmed_pre_gen: false,
             request_bytes: req_bytes,
             start_ms: t0,
             end_ms: t1,
