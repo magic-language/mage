@@ -547,82 +547,114 @@ fn openai_stream_acc_new() -> OpenAiStreamAcc {
         cache_read_tokens: 0,
         reasoning_chunks: 0,
         reasoning_chars: 0,
-        reported_cost_micro_usd: 0
+        reported_cost_micro_usd: -1
     )
 }
 
 fn parse_reported_cost_micro_usd(usage_json: str) -> i64 {
-    if usage_json.trim() == "" or not json_valid(usage_json) {
-        return 0
+    if not json_valid(usage_json) {
+        return -1
     }
     let raw = match json_get_raw(usage_json, "cost") {
         Ok(r) => r.trim()
-        Err(_) => ""
+        Err(_) => return -1
     }
-    if raw == "" or raw == "null" {
-        return 0
-    }
-    let s = if raw.len() >= 2 and raw.starts_with("\"") and raw.ends_with("\"") {
-        raw[1..raw.len() - 1].trim()
+    let s = if raw.starts_with("\"") {
+        match json_get_str(usage_json, "cost") {
+            Ok(v) => v.trim()
+            Err(_) => return -1
+        }
     } else {
         raw
     }
-    if s == "" or s.starts_with("-") {
-        return 0
-    }
-    let mut whole: i64 = 0
-    let mut frac: i64 = 0
-    let mut frac_digits: i64 = 0
+    let mut digits: i64 = 0
+    let mut whole_digits: i64 = 0
     let mut saw_dot = false
-    let mut saw_digit = false
-    let mut round_up = false
     let mut i: i64 = 0
     while i < s.len() {
         let b = s.byte_at(i)
-        if b == 46 {
-            if saw_dot {
-                return 0
-            }
-            saw_dot = true
-            i += 1
-            continue
-        }
         if b == 101 or b == 69 {
-            return 0
+            break
         }
-        if b < 48 or b > 57 {
-            return 0
-        }
-        let d = i64(b - 48)
-        saw_digit = true
-        if not saw_dot {
-            if whole > 1000000000 {
-                return 0
+        if b == 46 and not saw_dot {
+            saw_dot = true
+        } else if b >= 48 and b <= 57 {
+            digits += 1
+            if not saw_dot {
+                whole_digits += 1
             }
-            whole = whole * 10 + d
         } else {
-            if frac_digits < 6 {
-                frac = frac * 10 + d
-                frac_digits += 1
-            } else if d > 0 {
-                round_up = true
-            }
+            return -1
         }
         i += 1
     }
-    if not saw_digit {
-        return 0
+    if digits == 0 {
+        return -1
     }
-    while frac_digits < 6 {
-        frac = frac * 10
-        frac_digits += 1
+    let mantissa_end = i
+    let mut exponent: i64 = 0
+    if i < s.len() {
+        i += 1
+        let mut negative_exponent = false
+        if i < s.len() {
+            let sign = s.byte_at(i)
+            if sign == 43 or sign == 45 {
+                negative_exponent = sign == 45
+                i += 1
+            }
+        }
+        if i == s.len() {
+            return -1
+        }
+        let exponent_limit = s.len() + 32
+        while i < s.len() {
+            let b = s.byte_at(i)
+            if b < 48 or b > 57 {
+                return -1
+            }
+            if exponent < exponent_limit {
+                exponent = min(exponent * 10 + i64(b - 48), exponent_limit)
+            }
+            i += 1
+        }
+        if negative_exponent {
+            exponent = -exponent
+        }
     }
-    let mut total = whole * 1000000 + frac
+    let micro_digits = whole_digits + exponent + 6
+    let max_cost = 9223372036854775807
+    let mut total: i64 = 0
+    let mut digit_index: i64 = 0
+    let mut round_up = false
+    i = 0
+    while i < mantissa_end {
+        let b = s.byte_at(i)
+        if b != 46 {
+            let d = i64(b - 48)
+            if digit_index < micro_digits {
+                if total > (max_cost - d) / 10 {
+                    return -1
+                }
+                total = total * 10 + d
+            } else if d != 0 {
+                round_up = true
+            }
+            digit_index += 1
+        }
+        i += 1
+    }
+    while total != 0 and digit_index < micro_digits {
+        if total > max_cost / 10 {
+            return -1
+        }
+        total *= 10
+        digit_index += 1
+    }
     if round_up {
+        if total == max_cost {
+            return -1
+        }
         total += 1
-    }
-    if total < 0 {
-        return 0
     }
     return total
 }
@@ -680,7 +712,7 @@ fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bo
                     Err(_) {}
                 }
                 let rc_micro = parse_reported_cost_micro_usd(u)
-                if rc_micro > 0 {
+                if rc_micro >= 0 {
                     acc.reported_cost_micro_usd = rc_micro
                 }
             }
@@ -1314,7 +1346,7 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
         was_streamed: true,
         reasoning_chunks: acc.reasoning_chunks,
         reasoning_chars: acc.reasoning_chars,
-        reported_cost_micro_usd: 0
+        reported_cost_micro_usd: -1
     ))
 }
 
@@ -1429,7 +1461,7 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
         was_streamed: false,
         reasoning_chunks: reasoning_chunks,
         reasoning_chars: reasoning_chars,
-        reported_cost_micro_usd: 0
+        reported_cost_micro_usd: -1
     ))
 }
 
@@ -1499,7 +1531,7 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
     let mut inp: i64 = 0
     let mut outp: i64 = 0
     let mut cr: i64 = 0
-    let mut reported_cost: i64 = 0
+    let mut reported_cost: i64 = -1
     match json_get_raw(body, "usage") {
         Ok(u) {
             inp = match json_get_i64(u, "prompt_tokens") { Ok(v) => v, Err(_) => 0 }
