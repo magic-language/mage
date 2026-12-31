@@ -697,10 +697,12 @@ test "Codex JSONL requires an uncontradicted terminal turn.completed" {
         failures.push(prefix + field + "}")
         failures.push(prefix + r#""turn":{"# + field + "}}")
         failures.push(prefix + r#""response":{"# + field + "}}")
-        failures.push(r#"{"type":"thread.started", "# + field + "}\n" + ready)
+        if status != "in_progress" and status != "queued" {
+            failures.push(r#"{"type":"thread.started", "# + field + "}\n" + ready)
+        }
         failures.push(r#"{"type":"agent_message","text":"CANARY", "# + field + "}\n" + complete)
         for kind in ["item.completed", "item.updated", "item.started"] {
-            failures.push("{\"type\":\"" + kind + r#"","item":{"type":"agent_message","text":"CANARY", "# + field + "}}\n" + ready)
+            failures.push("{\"type\":\"" + kind + r#"","item":{"id":"pending","type":"agent_message","text":"CANARY", "# + field + "}}\n" + ready)
         }
     }
     for token in [r#""""#, r#""   ""#, "{}", "[]", "false", "true", "0"] {
@@ -770,6 +772,137 @@ test "CLI envelopes reject failure markers before reading any output field" {
             let parsed = parse_adapter_response_body("cli_bridge", provider, "agent", body, 100)?
             assert parsed.assistant_text == "OK"
         }
+    }
+}
+
+test "generic and agy subprocess output rejects nested failure and progress event types" with exec, fs, fake_clock(1000), env, rand {
+    let dir = f"/tmp/mage_cli_nested_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    defer {
+        let _ = exec_run("/bin/rm", ["-rf", dir], "", 2000)
+    }
+    let payload = dir + "/payload.json"
+    let mut req = sample_request([])
+    req.workdir = dir
+    for provider in ["generic", "agy"] {
+        let bin = dir + "/" + provider
+        fs_write_text(bin, "#!/bin/sh\nexec /bin/cat payload.json\n")?
+        let (rc, _, _) = exec_run("/bin/chmod", ["+x", bin], "", 2000)?
+        assert rc == 0
+        let route = ModelRoute(name: provider, protocol: "cli_bridge", provider: provider, model: "agent", base_url: "", api_key_env: "", billing_mode: "subscription", cli_bin: bin, max_tokens: 1024, timeout_ms: 5000)
+        fs_write_text(payload, r#"{"text":"ok","response":{"type":"response.completed"}}"#)?
+        let good = run_cli_bridge(route, req)?
+        assert good.assistant_text == "ok"
+        for kind in ["response.failed", "turn.error", "response.in_progress", " ITEM.QUEUED ", "output.rejected", "error"] {
+            let event = r#"{"type":""# + kind + "\"}"
+            for body in [r#"{"text":"CANARY","response":"# + event + "}", r#"{"text":"CANARY","output":["# + event + "]}", r#"{"text":"CANARY","data":{"events":[["# + event + "]]}}"] {
+                fs_write_text(payload, body)?
+                match run_cli_bridge(route, req) {
+                    Ok(_) => assert false
+                    Err(e) => assert e.message == "cli_bridge_parse_error: adapters: cli_bridge nested error or non-completion event type"
+                }
+            }
+        }
+    }
+}
+
+test "Responses validate every terminal item and message block before returning tools or text" {
+    let write_call = r#"{"type":"function_call","call_id":"write_1","name":"write","arguments":"{}"}"#
+    let good_text = r#"{"type":"message","status":" COMPLETED ","content":[{"type":"output_text","status":"Completed","error":null,"text":"ok"}]}"#
+    let mut bad_items = []
+    let statuses = ["failed", "incomplete", "in_progress", "queued", "cancelled", "canceled", "error", "unknown", "rejected", "aborted", "success", "", "  FAILED  "]
+    for status in statuses {
+        for kind in ["function_call", "message", "reasoning", "new_item"] {
+            bad_items.push("{\"type\":\"" + kind + "\",\"status\":\"" + status + r#"","call_id":"write_2","name":"write","arguments":"{}"}"#)
+        }
+        bad_items.push(r#"{"type":"message","content":[{"type":"output_text","text":"partial","status":""# + status + "\"}]}")
+    }
+    for marker in [r#""error":"""#, r#""error":"   ""#, r#""error":{}"#, r#""error":[]"#, r#""error":false"#, r#""is_error":true"#, r#""status":null"#, r#""status":7"#, r#""status":"completed","status":"failed""#] {
+        bad_items.push(r#"{"type":"reasoning","# + marker + "}")
+        bad_items.push(r#"{"type":"message","content":[{"type":"output_text","text":"partial","# + marker + "}]}")
+    }
+    for kind in ["error", "response.failed", "turn.error", "output.incomplete", "item.cancelled", "tool.failed"] {
+        bad_items.push("{\"type\":\"" + kind + "\"}")
+    }
+    let prefix = r#"{"status":"completed","output":["# + write_call + "," + good_text
+    for proto in ["openai_responses", "openai_codex", "cli_bridge"] {
+        let good = parse_adapter_response_body(proto, "test", "gpt-5", prefix + "]}", 100)?
+        assert good.tool_calls.len() == 1
+        assert good.assistant_text == "ok"
+        for bad_item in bad_items {
+            let body = prefix + "," + bad_item + "]}"
+            assert json_valid(body)
+            assert parse_adapter_response_body(proto, "test", "gpt-5", body, 100).is_err()
+            if proto != "cli_bridge" {
+                let sse = "event: response.completed\ndata: " + r#"{"type":"response.completed","response":"# + body + "}\n\n"
+                assert parse_adapter_response_body(proto, "test", "gpt-5", sse, 100).is_err()
+            }
+        }
+    }
+}
+
+test "Codex JSONL checks all raw turn identifiers and rejects error item types" {
+    let message = r#"{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","status":"completed","text":"ok"}}"# + "\n"
+    let done = r#"{"type":"turn.completed"}"#
+    let ready = message + done
+    for prefix in [
+        r#"{"type":"turn.started","turn_id":"A","turn":{"id":"B"}}"#,
+        r#"{"type":"item.completed","turn_id":"A","item":{"type":"agent_message","turn_id":"B"}}"#,
+        r#"{"type":"turn.started","turn":{"id":"A"},"item":{"turn_id":"B"}}"#,
+        r#"{"type":"turn.started","turn_id":1}"# + "\n" + r#"{"type":"item.completed","item":{"type":"agent_message","turn_id":2}}"#,
+        r#"{"type":"turn.started","turn_id":9007199254740992,"turn":{"id":9007199254740993}}"#,
+        r#"{"type":"turn.started","turn_id":1,"turn":{"id":"1"}}"#,
+        r#"{"type":"turn.started","turn_id":"A","turn_\u0069d":"B"}"#
+    ] {
+        let result = parse_codex_jsonl_result("codex", "gpt-5", prefix + "\n" + ready, 100)
+        assert result == Err("adapters: codex jsonl turn_id mismatch")
+    }
+    for token in [r#""""#, r#""  ""#, "null", "{}", "[]", "false", "true"] {
+        for fields in [r#""turn_id":"# + token, r#""turn":{"id":"# + token + "}", r#""item":{"turn_id":"# + token + "}"] {
+            let body = r#"{"type":"turn.started","# + fields + "}\n" + ready
+            assert parse_codex_jsonl_result("codex", "gpt-5", body, 100).is_err()
+        }
+    }
+    for kind in ["error", "tool.error", "command.failed", " ERROR "] {
+        let prefix = r#"{"type":"item.completed","item":{"type":""# + kind + r#"","message":"failure"}}"#
+        let result = parse_codex_jsonl_result("codex", "gpt-5", prefix + "\n" + ready, 100)
+        assert result == Err("adapters: codex jsonl error item")
+    }
+    for token in [r#""A""#, "1", "-1.25e3"] {
+        let start = r#"{"type":"turn.started","turn_id":"# + token + r#", "turn":{"id":"# + token + "}}\n"
+        let finish = r#"{"type":"turn.completed","item":{"turn_id":"# + token + "}}"
+        let accepted = parse_codex_jsonl_result("codex", "gpt-5", start + message + finish, 100)?
+        assert accepted.assistant_text == "ok"
+    }
+}
+
+test "Codex JSONL permits progress but requires clean completion of every started item" {
+    let start = r#"{"type":"item.started","item":{"id":"cmd_1","type":"command_execution","status":"in_progress"}}"# + "\n"
+    let update = r#"{"type":"item.updated","item":{"id":"cmd_1","type":"command_execution","status":"queued"}}"# + "\n"
+    let finish = r#"{"type":"item.completed","item":{"id":"cmd_1","type":"command_execution","status":"completed","exit_code":0}}"# + "\n"
+    let ready = r#"{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","status":"completed","text":"ok"}}"# + "\n" + r#"{"type":"turn.completed"}"#
+    let anonymous = r#"{"type":"item.started","item":{"type":"command_execution","status":"in_progress"}}"# + "\n"
+    let anonymous_done = r#"{"type":"item.completed","item":{"type":"command_execution","status":"completed","exit_code":0}}"# + "\n"
+    let progress = [
+        r#"{"type":"thread.started","status":"queued"}"#,
+        r#"{"type":"turn.started","turn":{"status":"in_progress"}}"#,
+        r#"{"type":"response.created","response":{"status":"queued"}}"#,
+        r#"{"type":"response.queued","status":"queued"}"#,
+        r#"{"type":"response.in_progress","response":{"status":"in_progress"}}"#,
+        ""
+    ].join("\n")
+    for prefix in [start + finish, progress + start + update + finish, update + finish, anonymous + anonymous_done] {
+        let accepted = parse_adapter_response_body("cli_bridge", "codex", "gpt-5", prefix + ready, 100)?
+        assert accepted.assistant_text == "ok"
+        assert accepted.tool_calls.len() == 0
+    }
+    for prefix in [start, update, anonymous, anonymous + finish, anonymous + anonymous + anonymous_done, start + anonymous_done,
+        r#"{"type":"item.updated","item":{"id":"cmd_1","type":"command_execution","status":"completed"}}"# + "\n"] {
+        assert parse_codex_jsonl_result("codex", "gpt-5", prefix + ready, 100) == Err("adapters: codex jsonl turn.completed with unfinished items")
+    }
+    for marker in [r#""exit_code":1"#, r#""exit_code":-1"#, r#""error":[]"#, r#""is_error":true"#, r#""success":false"#] {
+        let failed = r#"{"type":"item.completed","item":{"id":"cmd_1","type":"command_execution","status":"completed","# + marker + "}}\n"
+        assert parse_codex_jsonl_result("codex", "gpt-5", start + failed + ready, 100).is_err()
     }
 }
 
