@@ -1,3 +1,5 @@
+import oracle
+
 struct IntegrationWorktree {
     repo_dir: str
     worktree_path: str
@@ -235,6 +237,171 @@ fn unquote_git_path(raw: str) -> str {
     }
 }
 
+priv fn rf_str_in_list(items: [str], needle: str) -> bool {
+    for it in items {
+        if it == needle {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn rf_resolve_link(link_path: str, target: str) -> str {
+    let mut t = target
+    while t.len() > 0 {
+        let b = t.byte_at(t.len() - 1)
+        if b == 10 or b == 13 {
+            t = t[..t.len() - 1]
+            continue
+        }
+        break
+    }
+    let mut parts: [str] = []
+    for seg in link_path.split("/") {
+        if seg == "" or seg == "." {
+            continue
+        }
+        parts.push(seg)
+    }
+    if parts.len() > 0 {
+        let _ = parts.pop()
+    }
+    for seg in t.split("/") {
+        if seg == "" or seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if parts.len() > 0 {
+                let _ = parts.pop()
+            }
+            continue
+        }
+        parts.push(seg)
+    }
+    if parts.len() == 0 {
+        return ""
+    }
+    return str_join(parts, "/")
+}
+
+priv fn rf_scope_check(
+    wp: str,
+    base_sha: str,
+    owned_files: [str],
+    allow_unrestricted: bool
+) -> Result<void, str> needs { exec } {
+    let base = base_sha.trim()
+    if base == "" {
+        return Err("scope_check_failed: base sha is empty")
+    }
+    let (ns_rc, ns_out, ns_err) = rf_git(
+        wp,
+        ["-c", "core.quotePath=false", "diff", "--name-status", "-M", f"{base}..HEAD"],
+        15000
+    )?
+    if ns_rc != 0 {
+        return Err(f"scope_check_failed: git diff --name-status failed (rc={ns_rc}): {rf_clip(ns_err.trim(), 300)}")
+    }
+    verify_diff_name_status_ownership(ns_out, owned_files, allow_unrestricted)?
+    verify_rename_contract_scope(ns_out)?
+    let changed = parse_git_name_status_paths(ns_out)
+    if changed.len() == 0 {
+        return Ok()
+    }
+    let (ls_rc, ls_out, ls_err) = rf_git(wp, ["-c", "core.quotePath=false", "ls-tree", "-r", "HEAD"], 15000)?
+    if ls_rc != 0 {
+        return Err(f"scope_check_failed: git ls-tree failed (rc={ls_rc}): {rf_clip(ls_err.trim(), 300)}")
+    }
+    let mut all_paths: [str] = []
+    let mut sym_links: [str] = []
+    let mut sym_shas: [str] = []
+    for line in ls_out.lines() {
+        let tab = line.find("\t")
+        if tab < 0 {
+            continue
+        }
+        let left = line[..tab]
+        let path = line[tab + 1..]
+        all_paths.push(path)
+        if not rf_str_in_list(changed, path) {
+            continue
+        }
+        let toks = left.trim().split(" ")
+        if toks.len() < 3 {
+            continue
+        }
+        if toks[0] == "120000" {
+            sym_links.push(path)
+            sym_shas.push(toks[2])
+        }
+    }
+    let mut i: i64 = 0
+    while i < sym_links.len() {
+        let link_path = sym_links[i]
+        let sha = sym_shas[i]
+        let (cat_rc, cat_out, cat_err) = rf_git(wp, ["cat-file", "blob", sha], 10000)?
+        if cat_rc != 0 {
+            return Err(f"symlink_escape: cannot read tracked symlink `{link_path}` target (rc={cat_rc}): {rf_clip(cat_err.trim(), 200)}")
+        }
+        if symlink_target_escapes_repo(link_path, cat_out) {
+            return Err(f"symlink_escape: tracked symlink `{link_path}` points outside repository root: {rf_clip(cat_out.trim(), 200)}")
+        }
+        let resolved = rf_resolve_link(link_path, cat_out)
+        if resolved == "" {
+            return Err(f"symlink_escape: tracked symlink `{link_path}` resolves to the repository root")
+        }
+        for p in all_paths {
+            if p.len() > resolved.len() and p.starts_with(resolved) and p.byte_at(resolved.len()) == 47 {
+                return Err(f"symlink_escape: tracked directory symlink `{link_path}` -> `{rf_clip(resolved, 200)}` is not allowed")
+            }
+        }
+        i += 1
+    }
+    return Ok()
+}
+
+priv fn rf_abort_merge(wp: str) -> str needs { exec } {
+    match rf_git(wp, ["merge", "--abort"], 15000) {
+        Ok(t) {
+            let (a_rc, _, a_err) = t
+            if a_rc == 0 {
+                return ""
+            }
+            let abort_detail = rf_clip(a_err.trim(), 200)
+            let mut rec_notes: [str] = []
+            match rf_git(wp, ["reset", "--hard", "HEAD"], 15000) {
+                Ok(rt) {
+                    let (r_rc, _, r_err) = rt
+                    if r_rc != 0 {
+                        rec_notes.push(f"reset_failed(rc={r_rc}): {rf_clip(r_err.trim(), 150)}")
+                    }
+                }
+                Err(e) {
+                    rec_notes.push(f"reset_exec_failed: {rf_clip(e, 150)}")
+                }
+            }
+            match rf_git(wp, ["clean", "-fdx"], 15000) {
+                Ok(ct) {
+                    let (c_rc, _, c_err) = ct
+                    if c_rc != 0 {
+                        rec_notes.push(f"clean_failed(rc={c_rc}): {rf_clip(c_err.trim(), 150)}")
+                    }
+                }
+                Err(e) {
+                    rec_notes.push(f"clean_exec_failed: {rf_clip(e, 150)}")
+                }
+            }
+            if rec_notes.len() == 0 {
+                return f"; merge_abort_failed(rc={a_rc}: {abort_detail}); recovered=reset_clean"
+            }
+            return f"; merge_abort_failed(rc={a_rc}: {abort_detail}); recovery_failed={rf_clip(str_join(rec_notes, ", "), 250)}"
+        }
+        Err(e) {
+            return f"; merge_abort_exec_failed: {rf_clip(e, 200)}"
+        }
+    }
+}
+
 fn is_allowed_mage_untracked_path(path: str) -> bool {
     if path == ".mage/trajectory.jsonl" or path == ".mage/checkpoint.json" or path == ".mage/best_checkpoint.json" {
         return true
@@ -391,6 +558,12 @@ fn promote_integration_commit(
     if cur_tree != want_tree {
         return Err(f"promote_tree_mismatch: expected={want_tree} actual={cur_tree}")
     }
+    match rf_scope_check(iw.worktree_path, iw.base_sha, [], true) {
+        Ok(_) {}
+        Err(se) {
+            return Err(se)
+        }
+    }
     return rf_advance_base_branch(iw, want_sha)
 }
 
@@ -448,26 +621,100 @@ fn create_integration_worktree(
 }
 
 fn cleanup_integration_worktree(iw: IntegrationWorktree) -> Result<void, str> needs { fs, exec } {
+    let mut failures: [str] = []
     let wp = iw.worktree_path.trim()
     if wp != "" {
-        let _ = rf_git(iw.repo_dir, ["worktree", "remove", "--force", wp], 30000)
+        let mut wt_gone = false
         match fs_exists(wp) {
             Ok(still) {
-                if still {
-                    let env_map: Map<str, str> = {}
-                    let _ = exec_run_ex("rm", ["-rf", wp], "/tmp", env_map, "", 15000)
+                if not still {
+                    wt_gone = true
                 }
             }
-            Err(_) {
-                let env_map: Map<str, str> = {}
-                let _ = exec_run_ex("rm", ["-rf", wp], "/tmp", env_map, "", 15000)
+            Err(_) {}
+        }
+        if wt_gone {
+            match rf_git(iw.repo_dir, ["worktree", "prune"], 15000) {
+                Ok(_) {}
+                Err(_) {}
+            }
+        }
+        match rf_git(iw.repo_dir, ["worktree", "remove", "--force", wp], 30000) {
+            Ok(t) {
+                let (rm_rc, _, rm_err) = t
+                if wt_gone and rm_rc != 0 and rm_err.contains("is not a working tree") {
+                    rm_rc = 0
+                }
+                if rm_rc != 0 {
+                    failures.push(f"worktree_remove_failed(rc={rm_rc}): {rf_clip(rm_err.trim(), 200)}")
+                    let env_map: Map<str, str> = {}
+                    match exec_run_ex("rm", ["-rf", wp], "/tmp", env_map, "", 15000) {
+                        Ok(ft) {
+                            let (fr_rc, _, fr_err) = ft
+                            if fr_rc != 0 {
+                                failures.push(f"rm_rf_failed(rc={fr_rc}): {rf_clip(fr_err.trim(), 150)}")
+                            }
+                        }
+                        Err(e) {
+                            failures.push(f"rm_rf_exec_failed: {rf_clip(e, 150)}")
+                        }
+                    }
+                }
+            }
+            Err(e) {
+                failures.push(f"worktree_remove_exec_failed: {rf_clip(e, 200)}")
             }
         }
     }
-    let _ = rf_git(iw.repo_dir, ["worktree", "prune"], 15000)
+    match rf_git(iw.repo_dir, ["worktree", "prune"], 15000) {
+        Ok(t) {
+            let (pr_rc, _, pr_err) = t
+            if pr_rc != 0 {
+                failures.push(f"worktree_prune_failed(rc={pr_rc}): {rf_clip(pr_err.trim(), 200)}")
+            }
+        }
+        Err(e) {
+            failures.push(f"worktree_prune_exec_failed: {rf_clip(e, 200)}")
+        }
+    }
     let tb = iw.temp_branch.trim()
     if tb != "" {
-        let _ = rf_git(iw.repo_dir, ["branch", "-D", tb], 15000)
+        match rf_git(iw.repo_dir, ["branch", "-D", tb], 15000) {
+            Ok(bt) {
+                let (b_rc, _, b_err) = bt
+                if b_rc != 0 {
+                    match rf_git(iw.repo_dir, ["rev-parse", "--verify", f"refs/heads/{tb}"], 10000) {
+                        Ok(vt) {
+                            let (v_rc, _, _) = vt
+                            if v_rc == 0 {
+                                failures.push(f"branch_delete_failed(rc={b_rc}): {rf_clip(b_err.trim(), 200)}")
+                            }
+                        }
+                        Err(_) {
+                            failures.push(f"branch_delete_failed(rc={b_rc}): {rf_clip(b_err.trim(), 200)}")
+                        }
+                    }
+                }
+            }
+            Err(e) {
+                failures.push(f"branch_delete_exec_failed: {rf_clip(e, 200)}")
+            }
+        }
+    }
+    if wp != "" {
+        match fs_exists(wp) {
+            Ok(still) {
+                if still {
+                    failures.push(f"worktree_path_not_removed: {rf_clip(wp, 200)}")
+                }
+            }
+            Err(e) {
+                failures.push(f"worktree_path_check_failed: {rf_clip(e, 150)}")
+            }
+        }
+    }
+    if failures.len() > 0 {
+        return Err(f"cleanup_failed: {rf_clip(str_join(failures, ", "), 600)}")
     }
     return Ok()
 }
@@ -477,7 +724,9 @@ priv fn rf_integrate_in_worktree(
     worker_branch: str,
     task_id: str,
     verify_cmd: str,
-    timeout_ms: i64
+    timeout_ms: i64,
+    owned_files: [str],
+    allow_unrestricted: bool
 ) -> Result<IsolatedMergeResult, str> needs { clock, exec } {
     let start_ev = RevisionEvidence(
         task_id: task_id,
@@ -524,7 +773,7 @@ priv fn rf_integrate_in_worktree(
         if conflicts <= 0 {
             conflicts = 1
         }
-        let _ = rf_git(wp, ["merge", "--abort"], 15000)
+        let abort_note = rf_abort_merge(wp)
         let detail = if m_err.trim() != "" {
             m_err.trim()
         } else {
@@ -539,7 +788,7 @@ priv fn rf_integrate_in_worktree(
             verify_status: "unverified",
             verify_exit_code: 0,
             verify_output: "",
-            error_msg: f"merge_conflict: {rf_clip(detail, 500)}",
+            error_msg: f"merge_conflict: {rf_clip(detail, 500)}{abort_note}",
             evidence: start_ev
         ))
     }
@@ -717,6 +966,30 @@ priv fn rf_integrate_in_worktree(
         ))
     }
 
+    match rf_scope_check(wp, iw.base_sha, owned_files, allow_unrestricted) {
+        Ok(_) {}
+        Err(se) {
+            let mut scope_phase = "scope_violation"
+            if se.starts_with("symlink_escape") {
+                scope_phase = "symlink_escape"
+            } else if se.starts_with("rename_ownership_violation") {
+                scope_phase = "rename_ownership_violation"
+            }
+            return Ok(IsolatedMergeResult(
+                ok: false,
+                merged_sha: merged_sha,
+                tree_sha: tree_sha,
+                failure_phase: scope_phase,
+                conflicts: 0,
+                verify_status: verify_status,
+                verify_exit_code: verify_rc,
+                verify_output: verify_output,
+                error_msg: se,
+                evidence: ev
+            ))
+        }
+    }
+
     match promote_integration_commit(iw, merged_sha, tree_sha) {
         Ok(_) {
             return Ok(IsolatedMergeResult(
@@ -765,13 +1038,97 @@ fn integrate_branch_isolated(
     verify_cmd: str,
     verify_timeout_ms: i64
 ) -> Result<IsolatedMergeResult, str> needs { fs, exec, clock, rand } {
+    return integrate_branch_isolated_owned(repo_dir, base_branch, worker_branch, task_id, verify_cmd, verify_timeout_ms, [], true)
+}
+
+fn integrate_branch_isolated_owned(
+    repo_dir: str,
+    base_branch: str,
+    worker_branch: str,
+    task_id: str,
+    verify_cmd: str,
+    verify_timeout_ms: i64,
+    owned_files: [str],
+    allow_unrestricted: bool
+) -> Result<IsolatedMergeResult, str> needs { fs, exec, clock, rand } {
     let iw = create_integration_worktree(repo_dir, base_branch, task_id)?
     let eff_timeout = if verify_timeout_ms > 0 {
         verify_timeout_ms
     } else {
         120000
     }
-    let inner = rf_integrate_in_worktree(iw, worker_branch, task_id, verify_cmd, eff_timeout)
-    let _ = cleanup_integration_worktree(iw)
-    return inner
+    let inner = rf_integrate_in_worktree(iw, worker_branch, task_id, verify_cmd, eff_timeout, owned_files, allow_unrestricted)
+    let cleanup = cleanup_integration_worktree(iw)
+    match inner {
+        Err(e) {
+            return Err(e)
+        }
+        Ok(res) {
+            match cleanup {
+                Ok(_) {
+                    return Ok(res)
+                }
+                Err(ce) {
+                    if not res.ok {
+                        let mut out = IsolatedMergeResult(
+                            ok: false,
+                            merged_sha: res.merged_sha,
+                            tree_sha: res.tree_sha,
+                            failure_phase: "cleanup_failed",
+                            conflicts: res.conflicts,
+                            verify_status: res.verify_status,
+                            verify_exit_code: res.verify_exit_code,
+                            verify_output: res.verify_output,
+                            error_msg: f"{res.error_msg}; {ce}",
+                            evidence: res.evidence
+                        )
+                        return Ok(out)
+                    }
+                    if base_branch.trim() != "" {
+                        let mut wf: [str] = []
+                        let wt = iw.worktree_path.trim()
+                        if wt != "" {
+                            match fs_exists(wt) {
+                                Ok(still) {
+                                    if still {
+                                        wf.push(f"worktree_path_not_removed: {rf_clip(wt, 200)}")
+                                    }
+                                }
+                                Err(e) {
+                                    wf.push(f"worktree_path_check_failed: {rf_clip(e, 150)}")
+                                }
+                            }
+                        }
+                        let tb = iw.temp_branch.trim()
+                        if tb != "" {
+                            match rf_git(iw.repo_dir, ["rev-parse", "--verify", f"refs/heads/{tb}"], 10000) {
+                                Ok(vt) {
+                                    let (v_rc, _, _) = vt
+                                    if v_rc == 0 {
+                                        wf.push(f"temp_branch_still_present: {rf_clip(tb, 120)}")
+                                    }
+                                }
+                                Err(e) {
+                                    wf.push(f"temp_branch_check_failed: {rf_clip(e, 150)}")
+                                }
+                            }
+                        }
+                        if wf.len() == 0 {
+                            match rf_advance_base_branch(iw, res.merged_sha.trim()) {
+                                Ok(_) {}
+                                Err(be) {
+                                    wf.push(f"rollback_failed: {rf_clip(be, 200)}")
+                                }
+                            }
+                        }
+                        if wf.len() > 0 {
+                            return Err(f"{ce}; rollback_failed={rf_clip(str_join(wf, ", "), 300)}")
+                        }
+                        return Err(f"{ce}; promoted_commit_rolled_back")
+                    }
+                    return Err(ce)
+                }
+            }
+        }
+    }
 }
