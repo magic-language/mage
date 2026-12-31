@@ -25,6 +25,9 @@ struct HookOutcome {
     stdout: str
     stderr: str
     hook_name: str
+    ran: bool
+    timed_out: bool
+    err_msg: str
 }
 
 struct PluginRegistry {
@@ -68,6 +71,9 @@ fn plugins_valid_ident(name: str) -> bool {
 }
 
 fn plugins_is_reserved(name: str) -> bool {
+    if name.starts_with("mcp__") {
+        return true
+    }
     if name == "read" {
         return true
     }
@@ -83,10 +89,52 @@ fn plugins_is_reserved(name: str) -> bool {
     if name == "run" {
         return true
     }
+    if name == "find_files" {
+        return true
+    }
+    if name == "outline" {
+        return true
+    }
+    if name == "list_dir" {
+        return true
+    }
+    if name == "lsp_info" {
+        return true
+    }
+    if name == "artifact" {
+        return true
+    }
     if name == "submit" {
         return true
     }
     if name == "delegate" {
+        return true
+    }
+    if name == "job_start" {
+        return true
+    }
+    if name == "job_status" {
+        return true
+    }
+    if name == "job_logs" {
+        return true
+    }
+    if name == "job_kill" {
+        return true
+    }
+    if name == "job_list" {
+        return true
+    }
+    if name == "magic_check" {
+        return true
+    }
+    if name == "shell_open" {
+        return true
+    }
+    if name == "shell_exec" {
+        return true
+    }
+    if name == "shell_close" {
         return true
     }
     if name == "bg_run" {
@@ -98,14 +146,24 @@ fn plugins_is_reserved(name: str) -> bool {
     if name == "bg_kill" {
         return true
     }
-    if name == "shell_open" {
+    return false
+}
+
+fn plugins_builtin_tool_names() -> [str] {
+    return ["read", "search", "find_files", "outline", "lsp_info", "edit", "write", "run", "list_dir", "artifact", "job_start", "job_status", "job_logs", "job_kill", "job_list", "submit", "delegate", "magic_check", "shell_open", "shell_exec", "shell_close"]
+}
+
+fn plugins_name_collides_with_builtin(name: str) -> bool {
+    if plugins_is_reserved(name) {
         return true
     }
-    if name == "shell_exec" {
-        return true
-    }
-    if name == "shell_close" {
-        return true
+    let names = plugins_builtin_tool_names()
+    let mut i = 0
+    while i < names.len() {
+        if names[i] == name {
+            return true
+        }
+        i = i + 1
     }
     return false
 }
@@ -211,12 +269,25 @@ fn plugins_json_args(j: str) -> Result<[str], str> {
 
 fn plugins_json_timeout(j: str) -> Result<i64, str> {
     let mut out = 15000
-    match json_get_i64(j, "timeout_ms") {
+    let mut present = false
+    let mut raw = ""
+    match json_get_raw(j, "timeout_ms") {
         Ok(v) => {
-            out = plugins_clamp_timeout(v)
+            present = true
+            raw = v
         }
         Err(e) => {
             let _ = e
+        }
+    }
+    if present {
+        match json_get_i64(j, "timeout_ms") {
+            Ok(v) => {
+                out = plugins_clamp_timeout(v)
+            }
+            Err(e) => {
+                return Err("plugins: invalid timeout_ms `" + raw + "`: " + e)
+            }
         }
     }
     return Ok(out)
@@ -451,66 +522,64 @@ fn plugins_load_dir(repo_dir: str) -> Result<PluginRegistry, str> needs { fs } {
     let mut hooks: [HookDef] = []
     let mut errors: [str] = []
     if fs_is_dir(tools_dir) {
-        let names = match plugins_sorted_json_names(tools_dir) {
-            Ok(v) => {
-                v
-            }
-            Err(e) => {
-                return Err(e)
-            }
-        }
-        let mut i = 0
-        while i < names.len() {
-            let p = tools_dir + "/" + names[i]
-            match fs_read_text(p) {
-                Ok(text) => {
-                    match plugins_parse_tool(text, p) {
-                        Ok(def) => {
-                            if plugins_has_tool(tools, def.name) {
-                                return Err("plugins: duplicate tool name `" + def.name + "` in " + p)
+        match plugins_sorted_json_names(tools_dir) {
+            Ok(names) => {
+                let mut i = 0
+                while i < names.len() {
+                    let p = tools_dir + "/" + names[i]
+                    match fs_read_text(p) {
+                        Ok(text) => {
+                            match plugins_parse_tool(text, p) {
+                                Ok(def) => {
+                                    if plugins_has_tool(tools, def.name) {
+                                        return Err("plugins: duplicate tool name `" + def.name + "` in " + p)
+                                    }
+                                    tools.push(def)
+                                }
+                                Err(e) => {
+                                    errors.push(e)
+                                }
                             }
-                            tools.push(def)
                         }
                         Err(e) => {
-                            errors.push(e)
+                            errors.push("plugins: cannot read " + p + ": " + e)
                         }
                     }
-                }
-                Err(e) => {
-                    errors.push("plugins: cannot read " + p + ": " + e)
+                    i = i + 1
                 }
             }
-            i = i + 1
+            Err(e) => {
+                errors.push(e)
+            }
         }
     }
     if fs_is_dir(hooks_dir) {
-        let names = match plugins_sorted_json_names(hooks_dir) {
-            Ok(v) => {
-                v
-            }
-            Err(e) => {
-                return Err(e)
-            }
-        }
-        let mut i = 0
-        while i < names.len() {
-            let p = hooks_dir + "/" + names[i]
-            match fs_read_text(p) {
-                Ok(text) => {
-                    match plugins_parse_hook(text, p) {
-                        Ok(def) => {
-                            hooks.push(def)
+        match plugins_sorted_json_names(hooks_dir) {
+            Ok(names) => {
+                let mut i = 0
+                while i < names.len() {
+                    let p = hooks_dir + "/" + names[i]
+                    match fs_read_text(p) {
+                        Ok(text) => {
+                            match plugins_parse_hook(text, p) {
+                                Ok(def) => {
+                                    hooks.push(def)
+                                }
+                                Err(e) => {
+                                    errors.push(e)
+                                }
+                            }
                         }
                         Err(e) => {
-                            errors.push(e)
+                            errors.push("plugins: cannot read " + p + ": " + e)
                         }
                     }
-                }
-                Err(e) => {
-                    errors.push("plugins: cannot read " + p + ": " + e)
+                    i = i + 1
                 }
             }
-            i = i + 1
+            Err(e) => {
+                errors.push(e)
+            }
         }
     }
     if errors.len() > 0 and tools.len() == 0 and hooks.len() == 0 {
@@ -586,6 +655,61 @@ fn plugins_exec_tool(t: PluginToolDef, args_json: str, cwd: str) -> Result<(bool
     return Ok((code == 0, bounded))
 }
 
+fn plugins_err_is_timeout(msg: str) -> bool {
+    if msg.len() == 0 {
+        return false
+    }
+    let lowered = msg.to_lower()
+    if lowered.contains("timeout") {
+        return true
+    }
+    if lowered.contains("timed out") {
+        return true
+    }
+    return false
+}
+
+fn plugins_hooks_have_fail_closed(reg: PluginRegistry, event: str) -> bool {
+    let mut i = 0
+    while i < reg.hooks.len() {
+        let h = reg.hooks[i]
+        if h.event == event and h.fail_closed {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn plugins_hook_block_reason(ho: HookOutcome) -> str {
+    if ho.timed_out {
+        if ho.err_msg != "" {
+            return ho.err_msg
+        }
+        return f"timeout: hook `{ho.hook_name}` exceeded its timeout_ms"
+    }
+    if not ho.ran {
+        if ho.err_msg != "" {
+            return ho.err_msg
+        }
+        return f"exec failed: hook `{ho.hook_name}` did not run"
+    }
+    if ho.stderr.trim() != "" {
+        return ho.stderr.trim()
+    }
+    if ho.stdout.trim() != "" {
+        return ho.stdout.trim()
+    }
+    return f"exit_code={ho.exit_code}"
+}
+
+fn plugins_gate_error_reason(reg: PluginRegistry, event: str, err: str) -> str {
+    if plugins_hooks_have_fail_closed(reg, event) {
+        return f"hook_gate_error: {err}"
+    }
+    return ""
+}
+
 fn plugins_run_hooks(reg: PluginRegistry, event: str, payload_json: str, cwd: str) -> Result<[HookOutcome], str> needs { exec } {
     let ev_ok = event == "pre_tool" or event == "post_edit" or event == "on_done"
     if not ev_ok {
@@ -603,20 +727,52 @@ fn plugins_run_hooks(reg: PluginRegistry, event: str, payload_json: str, cwd: st
             let mut code = -1
             let mut out_raw = ""
             let mut err_raw = ""
+            let mut ran = false
+            let mut exec_err = ""
             match exec_run_ex(h.command, h.args, cwd, envm, payload_json, timeout_ms) {
                 Ok(v) => {
                     code = v.0
                     out_raw = v.1
                     err_raw = v.2
+                    ran = true
                 }
                 Err(e) => {
-                    let _ = e
+                    exec_err = e
+                    ran = false
                 }
             }
             let out_b = plugins_bound(out_raw, 8192)
-            let err_b = plugins_bound(err_raw, 8192)
-            let passed = code == 0
-            let blocked = (not passed) and h.fail_closed
+            let mut err_b = plugins_bound(err_raw, 8192)
+            let mut timed_out = plugins_err_is_timeout(exec_err)
+            if ran and not timed_out {
+                if code == 124 {
+                    timed_out = true
+                } else if code != 0 and plugins_err_is_timeout(err_raw) {
+                    timed_out = true
+                }
+            }
+            let mut err_msg = ""
+            if exec_err != "" {
+                if timed_out {
+                    err_msg = f"hook timed out after {timeout_ms}ms: {exec_err}"
+                } else {
+                    err_msg = f"hook exec failed: {exec_err}"
+                }
+                if err_b.len() > 0 {
+                    err_b = plugins_bound(err_msg + "\n" + err_b, 8192)
+                } else {
+                    err_b = plugins_bound(err_msg, 8192)
+                }
+            } else if timed_out {
+                err_msg = f"hook timed out after {timeout_ms}ms"
+                if err_b.len() > 0 {
+                    err_b = plugins_bound(err_msg + "\n" + err_b, 8192)
+                } else {
+                    err_b = plugins_bound(err_msg, 8192)
+                }
+            }
+            let passed = ran and code == 0 and not timed_out
+            let blocked = h.fail_closed and ((not passed) or (not ran) or timed_out)
             outcomes.push(HookOutcome(
                 ok: passed,
                 blocked: blocked,
@@ -624,6 +780,9 @@ fn plugins_run_hooks(reg: PluginRegistry, event: str, payload_json: str, cwd: st
                 stdout: out_b,
                 stderr: err_b,
                 hook_name: h.name,
+                ran: ran,
+                timed_out: timed_out,
+                err_msg: err_msg,
             ))
             if blocked {
                 return Ok(outcomes)
