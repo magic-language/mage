@@ -300,3 +300,95 @@ test "compact flags exceeds_limit and strict wrapper rejects irreducible over-li
     let ok_res = compact_messages_strict([ct_msg("user", "short")], ok_cfg)?
     assert not ok_res.exceeds_limit
 }
+
+test "truncation preserves anthropic tool_result protocol metadata" {
+    let cfg = ct_cfg(80, 50, 3, 256)
+    let big = ct_pad("toolres", 60)
+    let tr_msg = f"{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"tu_9\",\"is_error\":true,\"content\":{json_escape(big)}}}]}}"
+    let assistant = f"{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":{json_escape(ct_pad(\"thought\", 40))},\"cache_control\":{{\"type\":\"ephemeral\"}}}},{{\"type\":\"tool_use\",\"id\":\"tu_9\",\"name\":\"read_file\",\"input\":{{\"path\":\"src/a.mg\"}}}}]}}"
+    let msgs = [ct_msg("user", "task"), assistant, tr_msg]
+    let res = compact_messages(msgs, cfg)
+    assert res.compacted
+    assert res.messages_json.len() == 3
+    let last = res.messages_json[2]
+    assert json_valid(last)
+    assert last.contains("\"tool_use_id\":\"tu_9\"")
+    assert last.contains("\"is_error\":true")
+    assert last.contains("\"type\":\"tool_result\"")
+    assert last.contains("[truncated_for_context_limit]")
+    assert last.contains("\"role\":\"user\"")
+    let prev = res.messages_json[1]
+    assert json_valid(prev)
+    assert prev.contains("\"type\":\"tool_use\"")
+    assert prev.contains("\"id\":\"tu_9\"")
+    assert prev.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
+    assert prev.contains("[truncated_for_context_limit]")
+    assert not prev.contains("\"tool_use_id\"")
+}
+
+test "truncation preserves openai tool message and assistant block metadata" {
+    let cfg = ct_cfg(80, 50, 3, 256)
+    let big_tool = ct_pad("toolout", 60)
+    let tool_msg = f"{{\"role\":\"tool\",\"tool_call_id\":\"call_7\",\"name\":\"read_file\",\"content\":{json_escape(big_tool)}}}"
+    let asst = f"{{\"role\":\"assistant\",\"content\":{json_escape(ct_pad(\"longanswer\", 60))},\"reasoning\":{{\"summary\":\"kept\"}},\"refusal\":null}}"
+    let msgs = [ct_msg("user", "task"), tool_msg, asst]
+    let res = compact_messages(msgs, cfg)
+    assert res.compacted
+    assert res.messages_json.len() == 3
+    let out_tool = res.messages_json[1]
+    assert json_valid(out_tool)
+    assert out_tool.contains("\"tool_call_id\":\"call_7\"")
+    assert out_tool.contains("\"name\":\"read_file\"")
+    assert out_tool.contains("\"role\":\"tool\"")
+    assert out_tool.contains("[truncated_for_context_limit]")
+    assert json_get_str(out_tool, "tool_call_id")? == "call_7"
+    let out_asst = res.messages_json[2]
+    assert json_valid(out_asst)
+    assert out_asst.contains("\"reasoning\":{\"summary\":\"kept\"}")
+    assert out_asst.contains("\"refusal\":null")
+    assert out_asst.contains("[truncated_for_context_limit]")
+}
+
+test "overhead aware compaction accounts for system prompt tools and reserved output" {
+    assert estimate_request_overhead_tokens("", [], 0) == 0
+    let sys = ct_pad("system prompt", 20)
+    let tools = [f"{{\"name\":\"read_file\",\"schema\":{json_escape(ct_pad(\"params\", 25))}}}"]
+    let ov = estimate_request_overhead_tokens(sys, tools, 400)
+    assert ov == estimate_tokens(sys) + estimate_messages_tokens(tools) + 400
+    assert estimate_request_overhead_tokens(sys, tools, -5) == estimate_tokens(sys) + estimate_messages_tokens(tools)
+    let cfg = ct_cfg(1000, 75, 3, 512)
+    assert effective_message_budget(cfg, ov) == 1000 - ov
+    assert effective_message_budget(cfg, 5000) == 1
+    let mut msgs: [str] = []
+    msgs.push(ct_msg("user", "TASK: keep"))
+    let mut i = 1
+    while i < 12 {
+        msgs.push(ct_msg("assistant", ct_pad(f"turn-{i}", 8)))
+        i += 1
+    }
+    msgs.push(ct_msg("user", "final question"))
+    let plain = compact_messages(msgs, cfg)
+    let aware = compact_messages_with_overhead(msgs, cfg, sys, tools, 400)
+    assert plain.tokens_before == aware.tokens_before
+    assert aware.compacted or aware.tokens_after + ov <= 1000
+    let strict_plain = compact_messages_strict(msgs, cfg)
+    assert strict_plain.is_ok()
+    let strict_aware = compact_messages_strict_with_overhead(msgs, cfg, sys, tools, 400)
+    assert strict_aware.is_ok()
+    let tight = ct_cfg(ov + 20, 75, 2, 256)
+    let over = compact_messages_with_overhead(msgs, tight, sys, tools, 400)
+    assert over.exceeds_limit
+    match compact_messages_strict_with_overhead(msgs, tight, sys, tools, 400) {
+        Ok(_) => assert false
+        Err(e) => assert e.starts_with("context_limit_exceeded:")
+    }
+    let no_ov_tight = compact_messages(msgs, tight)
+    assert no_ov_tight.tokens_after >= over.tokens_after
+    assert compact_threshold_min_pct() == 20
+    assert compact_threshold_max_pct() == 95
+    assert clamp_compact_trigger_pct_runtime(0) == 20
+    assert clamp_compact_trigger_pct_runtime(19) == 20
+    assert clamp_compact_trigger_pct_runtime(20) == 20
+    assert clamp_compact_trigger_pct_runtime(95) == 95
+    assert clamp_compact_trigger_pct_runtime(100) == 95
+}

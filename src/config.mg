@@ -108,6 +108,47 @@ priv fn cfg_key_env_for_protocol(proto: str) -> str {
     return "OPENAI_API_KEY"
 }
 
+fn compact_trigger_pct_min() -> i64 {
+    return 20
+}
+
+fn compact_trigger_pct_max() -> i64 {
+    return 95
+}
+
+fn clamp_compact_trigger_pct(pct: i64) -> i64 {
+    let lo = compact_trigger_pct_min()
+    let hi = compact_trigger_pct_max()
+    if pct < lo {
+        return lo
+    }
+    if pct > hi {
+        return hi
+    }
+    return pct
+}
+
+fn compact_trigger_pct_in_range(pct: i64) -> bool {
+    return pct >= compact_trigger_pct_min() and pct <= compact_trigger_pct_max()
+}
+
+priv fn cfg_explicit_key(route: str, field: str) -> str {
+    return route + "|" + field
+}
+
+priv fn cfg_is_explicit(explicit: Map<str, str>, route: str, field: str) -> bool {
+    match explicit.get(cfg_explicit_key(route, field)) {
+        Some(_) => return true
+        None => return false
+    }
+}
+
+priv fn cfg_mark_explicit(explicit: Map<str, str>, route: str, field: str) -> Map<str, str> {
+    let mut m = explicit
+    m.set(cfg_explicit_key(route, field), "1")
+    return m
+}
+
 fn empty_mage_config() -> MageConfig {
     let empty_routes: Map<str, ModelRoute> = {}
     let empty_ov: Map<str, str> = {}
@@ -387,6 +428,7 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
     let lines = cfg_split_lines(raw_toml)
     let mut routes = base.routes
     let mut touched: [str] = []
+    let mut explicit: Map<str, str> = {}
     let mut overrides = base.roles.overrides
     let mut default_route = base.roles.default_route
     let mut planner = base.roles.planner
@@ -488,16 +530,21 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
             }
             if key == "protocol" {
                 cur.protocol = cfg_strip_quotes(raw_val)?
+                explicit = cfg_mark_explicit(explicit, cur_route, "protocol")
             } else if key == "provider" {
                 cur.provider = cfg_strip_quotes(raw_val)?
+                explicit = cfg_mark_explicit(explicit, cur_route, "provider")
             } else if key == "model" {
                 cur.model = cfg_strip_quotes(raw_val)?
             } else if key == "base_url" {
                 cur.base_url = cfg_strip_quotes(raw_val)?
+                explicit = cfg_mark_explicit(explicit, cur_route, "base_url")
             } else if key == "api_key_env" {
                 cur.api_key_env = cfg_strip_quotes(raw_val)?
+                explicit = cfg_mark_explicit(explicit, cur_route, "api_key_env")
             } else if key == "billing_mode" {
                 cur.billing_mode = cfg_strip_quotes(raw_val)?
+                explicit = cfg_mark_explicit(explicit, cur_route, "billing_mode")
             } else if key == "cli_bin" {
                 cur.cli_bin = cfg_strip_quotes(raw_val)?
             } else if key == "max_tokens" {
@@ -550,10 +597,10 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
                 budget = n
             } else if key == "compact_trigger_pct" {
                 let n = cfg_parse_i64(raw_val)?
-                if n <= 0 or n > 100 {
-                    return Err("config: compact_trigger_pct must be within 1..100")
+                if not compact_trigger_pct_in_range(n) {
+                    return Err(f"config: compact_trigger_pct must be within {compact_trigger_pct_min()}..{compact_trigger_pct_max()}")
                 }
-                compact = n
+                compact = clamp_compact_trigger_pct(n)
             }
             continue
         }
@@ -564,6 +611,7 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
             Some(r) => r
             None => continue
         }
+        let proto_explicit = cfg_is_explicit(explicit, nm, "protocol")
         let mut proto = cur.protocol
         if proto == "" {
             if cur.cli_bin != "" {
@@ -573,19 +621,19 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
             }
         }
         let mut prov = cur.provider
-        if prov == "" {
+        if not cfg_is_explicit(explicit, nm, "provider") and (prov == "" or proto_explicit) {
             prov = cfg_provider_for_protocol(proto)
         }
         let mut bmode = cur.billing_mode
-        if bmode == "" {
+        if not cfg_is_explicit(explicit, nm, "billing_mode") and (bmode == "" or proto_explicit) {
             bmode = cfg_billing_for_protocol(proto)
         }
         let mut burl = cur.base_url
-        if burl == "" {
+        if not cfg_is_explicit(explicit, nm, "base_url") and (burl == "" or proto_explicit) {
             burl = cfg_base_url_for_protocol(proto)
         }
         let mut kenv = cur.api_key_env
-        if kenv == "" {
+        if not cfg_is_explicit(explicit, nm, "api_key_env") and (kenv == "" or proto_explicit) {
             kenv = cfg_key_env_for_protocol(proto)
         }
         let mut mtok = cur.max_tokens

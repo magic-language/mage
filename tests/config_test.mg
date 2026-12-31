@@ -376,3 +376,80 @@ model = "sonnet"
     assert worker.model == "sonnet"
     assert worker.protocol == "cli_bridge"
 }
+
+test "protocol override rederives base url provider headers and billing" with fs, env, rand {
+    let user_raw = r#"
+[roles]
+default = "shared"
+
+[routes.shared]
+protocol = "openai_responses"
+model = "gpt-5"
+"#
+    let proj_raw = r#"
+[routes.shared]
+protocol = "anthropic_messages"
+model = "claude-sonnet-4"
+"#
+    let root = f"/tmp/mage_cfg_proto_switch_{rand_u64()}"
+    let user_path = f"{root}/home/.config/mage/config.toml"
+    let proj_dir = f"{root}/proj"
+    fs_mkdir_all(f"{root}/home/.config/mage")?
+    fs_mkdir_all(f"{proj_dir}/.mage")?
+    fs_write_text(user_path, user_raw)?
+    fs_write_text(f"{proj_dir}/.mage/config.toml", proj_raw)?
+    let cfg = load_mage_config_with_user(proj_dir, user_path)?
+    let shared = cfg.routes.get("shared")?
+    assert shared.protocol == "anthropic_messages"
+    assert shared.provider == "anthropic"
+    assert shared.base_url == "https://api.anthropic.com/v1/messages"
+    assert shared.api_key_env == "ANTHROPIC_API_KEY"
+    assert shared.billing_mode == "api_metered"
+    assert shared.model == "claude-sonnet-4"
+
+    let raw = r#"
+[routes.switched]
+protocol = "openai_responses"
+model = "gpt-5"
+
+[routes.switched_explicit]
+protocol = "anthropic_messages"
+model = "claude-sonnet-4"
+base_url = "https://proxy.internal/v1/messages"
+api_key_env = "CUSTOM_ANTHROPIC_KEY"
+provider = "custom_anthropic"
+billing_mode = "subscription"
+"#
+    let cfg2 = parse_config_toml(raw)?
+    let sw = cfg2.routes.get("switched")?
+    assert sw.protocol == "openai_responses"
+    assert sw.provider == "openai"
+    assert sw.base_url == "https://api.openai.com/v1/responses"
+    assert sw.api_key_env == "OPENAI_API_KEY"
+    let ex = cfg2.routes.get("switched_explicit")?
+    assert ex.protocol == "anthropic_messages"
+    assert ex.provider == "custom_anthropic"
+    assert ex.base_url == "https://proxy.internal/v1/messages"
+    assert ex.api_key_env == "CUSTOM_ANTHROPIC_KEY"
+    assert ex.billing_mode == "subscription"
+}
+
+test "compact trigger pct range is unified at 20 to 95" {
+    assert compact_trigger_pct_min() == 20
+    assert compact_trigger_pct_max() == 95
+    assert compact_trigger_pct_in_range(20)
+    assert compact_trigger_pct_in_range(95)
+    assert not compact_trigger_pct_in_range(19)
+    assert not compact_trigger_pct_in_range(96)
+    assert clamp_compact_trigger_pct(19) == 20
+    assert clamp_compact_trigger_pct(96) == 95
+    assert clamp_compact_trigger_pct(60) == 60
+    assert parse_config_toml("compact_trigger_pct = 20\n")?.compact_trigger_pct == 20
+    assert parse_config_toml("compact_trigger_pct = 95\n")?.compact_trigger_pct == 95
+    assert parse_config_toml("compact_trigger_pct = 19\n").is_err()
+    assert parse_config_toml("compact_trigger_pct = 96\n").is_err()
+    assert parse_config_toml("compact_trigger_pct = 0\n").is_err()
+    assert parse_config_toml("compact_trigger_pct = 100\n").is_err()
+    let dflt = empty_mage_config()
+    assert compact_trigger_pct_in_range(dflt.compact_trigger_pct)
+}
