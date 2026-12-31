@@ -238,6 +238,7 @@ struct TraceWriter {
     pending_lines: [str]
     flush_threshold: i64
     write_errors: i64
+    last_flush_failed: bool
     flush_count: i64
     last_flush_ms: i64
 }
@@ -283,23 +284,32 @@ priv fn trace_flush_limit(threshold: i64) -> i64 {
     return threshold
 }
 
+priv fn trace_flush_pending(mut w: TraceWriter, now: i64) -> i64 needs { fs } {
+    w.last_flush_ms = now
+    let count = w.pending_lines.len()
+    if w.path == "" or count == 0 {
+        return if w.last_flush_failed { -1 } else { 0 }
+    }
+    let batch = str_join(w.pending_lines, "")
+    w.flush_count = w.flush_count + 1
+    if not trace_append_batch(w.path, batch) {
+        w.last_flush_failed = true
+        w.write_errors = w.write_errors + 1
+        return -1
+    }
+    w.pending_lines = []
+    w.last_flush_failed = false
+    return count
+}
+
 priv fn trace_write_line(handle: TraceHandle, line: str) needs { fs, clock } {
     lock handle.write_mu as mut w {
         if w.path != "" {
             w.pending_lines.push(line)
             let now = now_ms()
-            let pending = w.pending_lines.len()
             let limit = trace_flush_limit(w.flush_threshold)
-            let age = now - w.last_flush_ms
-            if pending >= limit or (pending > 0 and age >= 1000) {
-                let batch = str_join(w.pending_lines, "")
-                w.flush_count = w.flush_count + 1
-                w.last_flush_ms = now
-                if trace_append_batch(w.path, batch) {
-                    w.pending_lines = []
-                } else {
-                    w.write_errors = w.write_errors + 1
-                }
+            if w.pending_lines.len() >= limit or now - w.last_flush_ms >= 1000 {
+                let _ = trace_flush_pending(mut w, now)
             }
         }
     }
@@ -307,27 +317,9 @@ priv fn trace_write_line(handle: TraceHandle, line: str) needs { fs, clock } {
 
 fn trace_flush(handle: TraceHandle) -> i64 needs { fs, clock } {
     let mut wrote: i64 = 0
-    let mut failed = false
     let now = now_ms()
     lock handle.write_mu as mut w {
-        w.last_flush_ms = now
-        if w.path != "" and w.pending_lines.len() > 0 {
-            let batch = str_join(w.pending_lines, "")
-            let count = w.pending_lines.len()
-            w.flush_count = w.flush_count + 1
-            if trace_append_batch(w.path, batch) {
-                wrote = count
-                w.pending_lines = []
-            } else {
-                w.write_errors = w.write_errors + 1
-                failed = true
-            }
-        } else if w.path != "" and w.write_errors > 0 {
-            failed = true
-        }
-    }
-    if failed {
-        return -1
+        wrote = trace_flush_pending(mut w, now)
     }
     return wrote
 }
@@ -406,6 +398,7 @@ fn trace_new_with_run_id(path: str, run_id: str, start_ms: i64) -> Result<TraceH
         pending_lines: [],
         flush_threshold: 16,
         write_errors: 0,
+        last_flush_failed: false,
         flush_count: 0,
         last_flush_ms: now_ms()
     ))

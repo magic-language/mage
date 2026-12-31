@@ -115,6 +115,45 @@ test "v038 progress_guard never blocks polyglot verification or verify scripts" 
     assert not is_verification_run_cmd("cat", ["src/main.mg"])
 }
 
+priv fn provider_deadline_waiter(coord: Mutex<Coordinator>, mode: BillingMode, done: chan<(str, i64)>) needs { clock, async } {
+    let t0 = now_ms()
+    match coord_acquire_provider_turn_for_mode(coord, mode, 100, 10) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            let _ = coord_refund_provider_turn(coord, move lease)
+            send(done, ("acquired", now_ms() - t0))
+        }
+        Err(e) => send(done, (e, now_ms() - t0))
+    }
+}
+
+test "provider permit waits honor a 10 ms deadline in both billing modes" with fake_clock(1000), async {
+    let coord = coordinator_new(1000, 10, 4, 1, 1)?
+    for mode in [BillingMode.ApiMetered, BillingMode.Subscription] {
+        let (holder, _, _) = coord_acquire_provider_turn_ex(coord, 100, 100)?
+        let done: chan<(str, i64)> = chan(1)
+        let mut result: Option<(str, i64)> = None
+        let mut queued: i64 = -1
+        scope {
+            spawn provider_deadline_waiter(coord, mode, done)
+            result = recv_timeout(done, 200)
+            queued = coord_provider_waiters_count(coord)
+            let _ = coord_refund_provider_turn(coord, move holder)
+        }
+        match result {
+            Some(reply) {
+                let (status, elapsed) = reply
+                assert status == "provider_permit_timeout"
+                assert elapsed >= 10 and elapsed < 40
+            }
+            None { assert false }
+        }
+        assert queued == 0
+    }
+    let (next, _, _) = coord_acquire_provider_turn_ex(coord, 100, 100)?
+    let _ = coord_refund_provider_turn(coord, move next)
+}
+
 priv fn timed_out_budget_waiter(coord: Mutex<Coordinator>, done: chan<str>) needs { clock, async } {
     match coord_acquire_provider_turn_ex(coord, 600, 10) {
         Ok(tup) {
