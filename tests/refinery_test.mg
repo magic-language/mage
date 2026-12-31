@@ -189,8 +189,12 @@ test "integration worktree create and cleanup are isolated and idempotent" with 
     assert tgit_ok(dir, ["rev-parse", iw.temp_branch], 10000)? == wt_head
 
     assert fs_remove(scratch) == 0
+    let checkpoint = f"{iw.worktree_path}/.mage/checkpoint.json"
     fs_mkdir_all(f"{iw.worktree_path}/.mage")?
-    fs_write_text(f"{iw.worktree_path}/.mage/checkpoint.json", "{}")?
+    fs_write_text(checkpoint, "{}")?
+    assert cleanup_integration_worktree(iw)?.contains(f"[preserved integration_worktree={iw.worktree_path}]")
+    assert fs_read_text(checkpoint)? == "{}"
+    assert fs_remove(checkpoint) == 0
     assert cleanup_integration_worktree(iw)? == ""
     assert not fs_exists(iw.worktree_path)?
     let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
@@ -688,19 +692,35 @@ priv fn assert_preserved_refinery_note(dir: str, res: IsolatedMergeResult, name:
     return Ok()
 }
 
-test "successful promotion preserves an ignored note created during verification" with fs, exec, rand, fake_clock(2000) {
-    let dir = f"/tmp/mage_test_rf_ignored_note_{rand_u64()}"
+priv fn assert_ignored_spill_preserved(verify_ok: bool) -> Result<void, str> needs { fs, exec, rand, clock } {
+    let dir = f"/tmp/mage_test_rf_spill_{rand_u64()}"
     init_test_repo(dir)?
-    fs_write_text(f"{dir}/.gitignore", "local-note.txt\n")?
-    let _ = tgit_ok(dir, ["add", ".gitignore"], 10000)?
-    let _ = tgit_ok(dir, ["commit", "-m", "ignore local notes"], 10000)?
+    fs_write_text(f"{dir}/.git/info/exclude", "/.mage/spill/\n")?
+    let before = tgit_ok(dir, ["rev-parse", "master"], 10000)?
+    let mut cmd = "mkdir -p .mage/spill && echo ignored-note > .mage/spill/user.txt && git check-ignore -q .mage/spill/user.txt"
+    if not verify_ok {
+        cmd = cmd + " && exit 3"
+    }
+    let res = integrate_branch_isolated(dir, "master", "worker", "ignored_spill", cmd, 10000)?
+    assert not res.ok
+    assert res.evidence.verify_passed == verify_ok
+    if verify_ok {
+        assert res.failure_phase == "dirty_after_verify"
+    } else {
+        assert res.failure_phase == "verify_failed"
+        assert res.verify_exit_code == 3
+    }
+    assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == before
+    assert_preserved_refinery_note(dir, res, ".mage/spill/user.txt", "ignored-note\n")?
+    return Ok()
+}
 
-    let res = integrate_branch_isolated(dir, "master", "worker", "ignored_note", "echo ignored-note > local-note.txt && git check-ignore -q local-note.txt", 10000)?
-    assert res.ok
-    assert res.failure_phase == ""
-    assert res.evidence.verify_passed
-    assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == res.merged_sha
-    assert_preserved_refinery_note(dir, res, "local-note.txt", "ignored-note\n")?
+test "successful verifier cannot promote or discard an ignored user spill file" with fs, exec, rand, fake_clock(2000) {
+    assert_ignored_spill_preserved(true)?
+}
+
+test "failed verifier preserves and reports an ignored user spill file" with fs, exec, rand, fake_clock(2000) {
+    assert_ignored_spill_preserved(false)?
 }
 
 test "rejected promotion preserves an untracked note created during verification" with fs, exec, rand, fake_clock(2000) {
@@ -763,4 +783,118 @@ test "slow integration merge hook hits the hard deadline without promoting" with
     assert not fs_exists(f"{dir}/.git/merge-finished")?
     assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == before
     assert not fs_exists(f"{dir}/worker.txt")?
+}
+
+priv fn assert_interrupted_promotion_recovers(linked: bool) -> Result<void, str> needs { fs, exec, rand, clock } {
+    let dir = f"/tmp/mage_test_rf_transaction_{rand_u64()}"
+    init_test_repo(dir)?
+    fs_write_text(f"{dir}/removed.txt", "original deleted file\n")?
+    let _ = tgit_ok(dir, ["add", "removed.txt"], 10000)?
+    let _ = tgit_ok(dir, ["commit", "-m", "track a file to remove"], 10000)?
+    let _ = tgit_ok(dir, ["checkout", "worker"], 10000)?
+    let _ = tgit_ok(dir, ["merge", "--no-edit", "master"], 10000)?
+    let _ = tgit_ok(dir, ["rm", "removed.txt"], 10000)?
+    fs_write_text(f"{dir}/base.txt", "updated\n")?
+    fs_mkdir_all(f"{dir}/existing")?
+    fs_mkdir_all(f"{dir}/new-dir/nested")?
+    fs_write_text(f"{dir}/existing/new.txt", "new\n")?
+    fs_write_text(f"{dir}/new-dir/nested/[new].txt", "new\n")?
+    let _ = tgit_ok(dir, ["add", "-A"], 10000)?
+    let _ = tgit_ok(dir, ["commit", "-m", "add, modify, and remove files"], 10000)?
+    let mut base = dir
+    if linked {
+        base = f"{dir}_owner"
+        let _ = tgit_ok(dir, ["worktree", "add", base, "master"], 10000)?
+    } else {
+        let _ = tgit_ok(dir, ["checkout", "master"], 10000)?
+    }
+    let before = tgit_ok(base, ["rev-parse", "HEAD"], 10000)?
+    fs_mkdir_all(f"{base}/existing")?
+    fs_write_text(f"{dir}/.git/info/exclude", "/ignored.txt\n")?
+    fs_write_text(f"{base}/ignored.txt", "ignored content\n")?
+    fs_write_text(f"{base}/untracked.txt", "untracked content\n")?
+    let hook = f"{dir}/.git/hooks/reference-transaction"
+    fs_write_text(hook, f"#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read -r old new ref; do\n    if [ \"$ref\" = refs/heads/master ]; then\n        touch '{dir}/.git/transaction-started'\n        sleep 4\n        touch '{dir}/.git/transaction-finished'\n    fi\ndone\n")?
+    let env_map: Map<str, str> = {}
+    let (rc, _, _) = exec_run_ex("chmod", ["+x", hook], dir, env_map, "", 10000)?
+    assert rc == 0
+
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "interrupted_promotion", "true", 10000, [], true, now_ms() + 2000)?
+    if res.failure_phase != "hard_timeout" {
+        return Err(res.error_msg)
+    }
+    assert not res.ok
+    assert fs_exists(f"{dir}/.git/transaction-started")?
+    assert not fs_exists(f"{dir}/.git/transaction-finished")?
+    assert tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)? == before
+    assert tgit_ok(base, ["rev-parse", "HEAD"], 10000)? == before
+    assert tgit_ok(base, ["diff", "--cached", "--name-only"], 10000)? == ""
+    assert tgit_ok(base, ["status", "--porcelain", "--untracked-files=no"], 10000)? == ""
+    assert fs_read_text(f"{base}/base.txt")? == "base\n"
+    assert fs_read_text(f"{base}/removed.txt")? == "original deleted file\n"
+    assert not fs_exists(f"{base}/worker.txt")?
+    assert fs_exists(f"{base}/existing")?
+    assert not fs_exists(f"{base}/existing/new.txt")?
+    assert not fs_exists(f"{base}/new-dir")?
+    assert fs_read_text(f"{base}/ignored.txt")? == "ignored content\n"
+    assert fs_read_text(f"{base}/untracked.txt")? == "untracked content\n"
+    let git_dir = tgit_ok(base, ["rev-parse", "--absolute-git-dir"], 10000)?
+    assert not fs_exists(f"{git_dir}/HEAD.lock")?
+    assert not fs_exists(f"{git_dir}/index.lock")?
+    assert not fs_exists(f"{dir}/.git/refs/heads/master.lock")?
+    assert not fs_exists(f"{dir}/.git/packed-refs.lock")?
+    assert not fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+    return Ok()
+}
+
+test "prepared transaction timeout rolls back the primary base checkout" with fs, exec, rand, fake_clock(2000) {
+    assert_interrupted_promotion_recovers(false)?
+}
+
+test "prepared transaction timeout rolls back the linked base checkout" with fs, exec, rand, fake_clock(2000) {
+    assert_interrupted_promotion_recovers(true)?
+}
+
+test "promotion preserves preexisting locks and honors the uncertain marker" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_existing_lock_{rand_u64()}"
+    init_test_repo(dir)?
+    let head = tgit_ok(dir, ["rev-parse", "HEAD"], 10000)?
+    for name in ["HEAD.lock", "index.lock", "refs/heads/master.lock", "packed-refs.lock", "mage-promotion-uncertain"] {
+        let lock = f"{dir}/.git/{name}"
+        fs_write_text(lock, "leave me intact\n")?
+        let res = integrate_branch_isolated(dir, "master", "worker", "existing_lock", "true", 10000)?
+        assert not res.ok
+        if name == "mage-promotion-uncertain" {
+            assert res.error_msg.starts_with("promotion_uncertain:")
+        } else {
+            assert res.error_msg.starts_with("promotion_blocked_lock_exists:")
+        }
+        assert res.error_msg.contains(lock)
+        assert fs_read_text(lock)? == "leave me intact\n"
+        assert tgit_ok(dir, ["rev-parse", "HEAD"], 10000)? == head
+        assert fs_remove(lock) == 0
+    }
+}
+
+test "cleanup preserves an ignored write made after quarantine rename" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_quarantined_write_{rand_u64()}"
+    init_test_repo(dir)?
+    fs_write_text(f"{dir}/.git/info/exclude", "/.mage/spill/\n")?
+    let iw = create_integration_worktree_deadline(dir, "master", "late_write", now_ms() + 10000)?
+    check_integration_worktree_clean_deadline(iw.worktree_path, now_ms() + 10000)?
+    verify_branch_owned_files_deadline(iw.worktree_path, iw.base_sha, "worker", ["worker.txt"], now_ms() + 10000)?
+    let hook = f"{dir}/.git/fsmonitor-write"
+    fs_write_text(hook, "#!/bin/sh\ncase \"$PWD\" in\n    *.cleanup_*) mkdir -p .mage/spill && echo late > .mage/spill/user.txt ;;\nesac\nexit 1\n")?
+    let env_map: Map<str, str> = {}
+    let (rc, _, _) = exec_run_ex("chmod", ["+x", hook], dir, env_map, "", 10000)?
+    assert rc == 0
+    let _ = tgit_ok(dir, ["config", "core.fsmonitor", hook], 10000)?
+    let note = cleanup_integration_worktree(iw)?
+    assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
+    assert fs_read_text(f"{iw.worktree_path}/.mage/spill/user.txt")? == "late\n"
+    assert tgit_ok(dir, ["rev-parse", iw.temp_branch], 10000)? == iw.base_sha
+    assert fs_remove(f"{iw.worktree_path}/.mage/spill/user.txt") == 0
+    let _ = tgit_ok(dir, ["config", "--unset", "core.fsmonitor"], 10000)?
+    assert cleanup_integration_worktree(iw)? == ""
+    assert not fs_exists(iw.worktree_path)?
 }
