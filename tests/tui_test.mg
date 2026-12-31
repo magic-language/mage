@@ -190,6 +190,80 @@ test "diff truncates with footer" {
     assert full.find("... (truncated)") == -1
 }
 
+test "diff marks missing trailing newline when old lacks one" {
+    let d = tui_render_diff("n.mg", "x\ny", "x\ny\n", 0, false)
+    assert d.contains("@@ -")
+    assert d.contains("\\ No newline at end of file")
+    let lines = d.split("\n")
+    let mut hits = 0
+    let mut after_minus = false
+    let mut after_plus = false
+    let mut i = 0
+    while i < lines.len() {
+        if lines[i] == "\\ No newline at end of file" {
+            hits = hits + 1
+            if i > 0 and lines[i - 1] == "-y" {
+                after_minus = true
+            }
+            if i > 0 and lines[i - 1] == "+y" {
+                after_plus = true
+            }
+        }
+        i = i + 1
+    }
+    assert hits == 1
+    assert after_minus
+    assert not after_plus
+    assert d.ends_with("+y")
+}
+
+test "diff marks missing trailing newline when new lacks one" {
+    let d = tui_render_diff("n.mg", "x\ny\n", "x\ny", 0, false)
+    assert d.contains("@@ -")
+    assert d.ends_with("\\ No newline at end of file")
+    let lines = d.split("\n")
+    let mut hits = 0
+    let mut after_minus = false
+    let mut after_plus = false
+    let mut i = 0
+    while i < lines.len() {
+        if lines[i] == "\\ No newline at end of file" {
+            hits = hits + 1
+            if i > 0 and lines[i - 1] == "-y" {
+                after_minus = true
+            }
+            if i > 0 and lines[i - 1] == "+y" {
+                after_plus = true
+            }
+        }
+        i = i + 1
+    }
+    assert hits == 1
+    assert after_plus
+    assert not after_minus
+    assert d.contains("\n-y")
+    assert d.contains("\n+y")
+}
+
+test "diff identical content with matching newline state stays empty" {
+    let same = tui_render_diff("e.mg", "x\n", "x\n", 0, false)
+    assert same.find("@@") == -1
+    assert same.find("\\ No newline at end of file") == -1
+    let same2 = tui_render_diff("e.mg", "x", "x", 0, false)
+    assert same2.find("@@") == -1
+    assert same2.find("\\ No newline at end of file") == -1
+    let newline_only = tui_render_diff("e.mg", "a\nb\n", "a\nb", 0, false)
+    assert newline_only.contains("@@ -")
+    assert newline_only.contains("\\ No newline at end of file")
+    assert newline_only.find("\n-b") != -1
+    assert newline_only.find("\n+b") != -1
+    let reversed = tui_render_diff("e.mg", "a\nb", "a\nb\n", 0, false)
+    assert reversed.contains("@@ -")
+    assert reversed.contains("\\ No newline at end of file")
+    assert reversed.find("\n-b") != -1
+    assert reversed.find("\n+b") != -1
+}
+
 test "complete_slash filters, sorts, dedups case-insensitively" {
     let cmds: [str] = ["/model", "/help", "/Model", "/clear", "/compact", "/help"]
     let all = tui_complete_slash("", cmds)

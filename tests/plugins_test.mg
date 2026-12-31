@@ -373,3 +373,84 @@ test "non fail_closed hook does not block" with fs, exec {
     assert out[1].ok
     assert out[1].hook_name == "second"
 }
+
+test "malformed tool does not drop valid tools or hooks" with fs, exec {
+    let repo = mk_repo("t18")
+    write_file(repo + "/.mage/tools/a_good.json", "{\"name\":\"good_tool\",\"command\":\"/bin/true\"}")
+    write_file(repo + "/.mage/tools/b_broken.json", "{ not json at all")
+    write_file(repo + "/.mage/tools/c_badname.json", "{\"name\":\"bad name!\",\"command\":\"/bin/true\"}")
+    write_file(repo + "/.mage/tools/d_good.json", "{\"name\":\"second_tool\",\"command\":\"/bin/true\"}")
+    write_file(repo + "/.mage/hooks/a_guard.json", "{\"event\":\"pre_tool\",\"name\":\"guard\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"echo no >&2; exit 5\"],\"fail_closed\":true}")
+    write_file(repo + "/.mage/hooks/b_broken.json", "{\"event\":\"nope\",\"name\":\"x\",\"command\":\"/bin/true\"}")
+    let reg = match plugins_load_dir(repo) {
+        Ok(r) => {
+            r
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            plugin_registry_empty()
+        }
+    }
+    assert reg.tools.len() == 2
+    assert reg.tools[0].name == "good_tool"
+    assert reg.tools[1].name == "second_tool"
+    assert reg.hooks.len() == 1
+    assert reg.hooks[0].name == "guard"
+    assert reg.hooks[0].fail_closed
+    let errs = plugins_registry_errors(reg)
+    assert errs.len() == 3
+    let joined = plugins_join_errors(errs)
+    assert joined.contains("tools/b_broken.json")
+    assert joined.contains("tools/c_badname.json")
+    assert joined.contains("hooks/b_broken.json")
+    let out = match plugins_run_hooks(reg, "pre_tool", "{}", repo) {
+        Ok(v) => {
+            v
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            []
+        }
+    }
+    assert out.len() == 1
+    assert out[0].blocked
+    assert out[0].exit_code == 5
+    assert plugins_load_dir_strict(repo).is_err()
+}
+
+test "strict loader accepts clean repo and rejects dirty repo" with fs {
+    let repo = mk_repo("t19")
+    write_file(repo + "/.mage/tools/a.json", "{\"name\":\"clean_tool\",\"command\":\"/bin/true\"}")
+    let reg = match plugins_load_dir_strict(repo) {
+        Ok(r) => {
+            r
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            plugin_registry_empty()
+        }
+    }
+    assert reg.tools.len() == 1
+    assert reg.errors.len() == 0
+    let repo2 = mk_repo("t20")
+    write_file(repo2 + "/.mage/tools/a.json", "{\"name\":\"clean_tool\",\"command\":\"/bin/true\"}")
+    write_file(repo2 + "/.mage/tools/b.json", "{\"name\":\"clean_tool\",\"command\":\"/bin/true\"}")
+    assert plugins_load_dir(repo2).is_err()
+    write_file(repo2 + "/.mage/tools/b.json", "{\"name\":\"broken\",")
+    assert plugins_load_dir_strict(repo2).is_err()
+    let loose = match plugins_load_dir(repo2) {
+        Ok(r) => {
+            r
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            plugin_registry_empty()
+        }
+    }
+    assert loose.tools.len() == 1
+    assert loose.errors.len() == 1
+}

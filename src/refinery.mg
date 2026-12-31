@@ -6,6 +6,11 @@ struct IntegrationWorktree {
     base_sha: str
 }
 
+struct WorktreeEntry {
+    path: str
+    branch: str
+}
+
 struct RevisionEvidence {
     task_id: str
     tree_sha: str
@@ -78,17 +83,94 @@ priv fn rf_count_lines(raw: str) -> i64 {
     return n
 }
 
-priv fn rf_symbolic_head_ref(repo_dir: str) -> str needs { exec } {
-    match rf_git(repo_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"], 10000) {
+priv fn rf_symbolic_head_ref(repo_dir: str) -> Result<str, str> needs { exec } {
+    let (rc, out, err) = rf_git(repo_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"], 10000)?
+    if rc == 0 {
+        return Ok(out.trim())
+    }
+    let det_rc = rf_git(repo_dir, ["rev-parse", "--verify", "HEAD"], 10000)
+    match det_rc {
         Ok(t) {
-            let (rc, out, _) = t
-            if rc == 0 {
-                return out.trim()
+            let (drc, _, _) = t
+            if drc == 0 {
+                return Ok("")
             }
         }
         Err(_) {}
     }
-    return ""
+    return Err(f"symbolic_ref_failed: git symbolic-ref failed (rc={rc}): {rf_clip(err.trim(), 300)}")
+}
+
+priv fn rf_list_worktrees(repo_dir: str) -> Result<[WorktreeEntry], str> needs { exec } {
+    let (rc, out, err) = rf_git(repo_dir, ["worktree", "list", "--porcelain"], 15000)?
+    if rc != 0 {
+        return Err(f"worktree_list_failed: git worktree list failed (rc={rc}): {rf_clip(err.trim(), 300)}")
+    }
+    let mut entries: [WorktreeEntry] = []
+    let mut cur_path = ""
+    let mut cur_branch = ""
+    let mut open = false
+    for line in out.lines() {
+        let mut t = line
+        if t.ends_with("\r") {
+            t = t[..t.len() - 1]
+        }
+        if t.trim() == "" {
+            if open {
+                entries.push(WorktreeEntry(path: cur_path, branch: cur_branch))
+            }
+            cur_path = ""
+            cur_branch = ""
+            open = false
+            continue
+        }
+        if t.starts_with("worktree ") {
+            if open {
+                entries.push(WorktreeEntry(path: cur_path, branch: cur_branch))
+            }
+            cur_path = unquote_git_path(t[9..])
+            cur_branch = ""
+            open = true
+            continue
+        }
+        if t.starts_with("branch ") {
+            cur_branch = t[7..].trim()
+        }
+    }
+    if open {
+        entries.push(WorktreeEntry(path: cur_path, branch: cur_branch))
+    }
+    return Ok(entries)
+}
+
+priv fn rf_find_worktree_owner(repo_dir: str, branch_ref: str) -> Result<str, str> needs { exec } {
+    let entries = rf_list_worktrees(repo_dir)?
+    for e in entries {
+        if e.branch == branch_ref and e.path != "" {
+            return Ok(e.path)
+        }
+    }
+    return Ok("")
+}
+
+priv fn rf_strip_slashes(p: str) -> str {
+    let mut s = p.trim()
+    while s.len() > 1 and s.ends_with("/") {
+        s = s[..s.len() - 1]
+    }
+    if s.len() > 1 and s.starts_with("/") {
+        s = s[1..]
+    }
+    return s
+}
+
+priv fn rf_same_path(a: str, b: str) -> bool {
+    let sa = rf_strip_slashes(a)
+    let sb = rf_strip_slashes(b)
+    if sa == "" or sb == "" {
+        return false
+    }
+    return sa == sb
 }
 
 priv fn rf_is_octal_byte(b: i64) -> bool {
@@ -211,7 +293,7 @@ priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str) -> Resu
     if cur_sha != iw.base_sha {
         return Err(f"base_moved: {bb} moved from {iw.base_sha} to {cur_sha}")
     }
-    let head_ref = rf_symbolic_head_ref(iw.repo_dir)
+    let head_ref = rf_symbolic_head_ref(iw.repo_dir)?
     if head_ref == bb {
         let dirty = rf_worktree_dirty(iw.repo_dir)?
         if dirty {
@@ -227,6 +309,40 @@ priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str) -> Resu
         }
         if v_out.trim() != merged_sha {
             return Err(f"base_verify_mismatch: expected={merged_sha} actual={v_out.trim()}")
+        }
+        return Ok()
+    }
+    let owner = rf_find_worktree_owner(iw.repo_dir, f"refs/heads/{bb}")?
+    if owner != "" {
+        if rf_same_path(owner, iw.repo_dir) {
+            return Err(f"base_checked_out: {bb} is checked out in {owner} while HEAD ref is {head_ref}")
+        }
+        let owner_dirty = rf_worktree_dirty(owner)?
+        if owner_dirty {
+            return Err(f"base_dirty: {bb} has uncommitted changes in linked worktree {owner}")
+        }
+        let (lm_rc, lm_out, lm_err) = rf_git(owner, ["merge", "--ff-only", merged_sha], 30000)?
+        if lm_rc != 0 {
+            let detail = if lm_err.trim() != "" {
+                lm_err.trim()
+            } else {
+                lm_out.trim()
+            }
+            return Err(f"base_ff_failed: {bb} is checked out in linked worktree {owner}: {detail}")
+        }
+        let (lv_rc, lv_out, lv_err) = rf_git(owner, ["rev-parse", "HEAD"], 10000)?
+        if lv_rc != 0 {
+            return Err(f"base_verify_failed: {lv_err.trim()}")
+        }
+        if lv_out.trim() != merged_sha {
+            return Err(f"base_verify_mismatch: expected={merged_sha} actual={lv_out.trim()}")
+        }
+        let (rr_rc, rr_out, rr_err) = rf_git(iw.repo_dir, ["rev-parse", "--verify", f"refs/heads/{bb}"], 10000)?
+        if rr_rc != 0 {
+            return Err(f"base_verify_failed: {rr_err.trim()}")
+        }
+        if rr_out.trim() != merged_sha {
+            return Err(f"base_verify_mismatch: expected={merged_sha} actual={rr_out.trim()}")
         }
         return Ok()
     }

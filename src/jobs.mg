@@ -23,6 +23,7 @@ struct JobRegistry {
     jobs: [BgJob]
     next_id: i64
     log_dir: str
+    session: str
 }
 
 fn job_status_str(st: JobStatus) -> str {
@@ -52,7 +53,7 @@ fn job_clamp_tail_lines(tail_lines: i64) -> i64 {
 }
 
 fn job_registry_new(log_dir: str) -> JobRegistry {
-    return JobRegistry(jobs: [], next_id: 1, log_dir: log_dir)
+    return JobRegistry(jobs: [], next_id: 1, log_dir: log_dir, session: "")
 }
 
 priv fn job_is_running(st: JobStatus) -> bool {
@@ -82,6 +83,79 @@ priv fn job_find_index(reg: JobRegistry, job_id: str) -> i64 {
         i = i + 1
     }
     return found
+}
+
+priv fn job_last_slash(s: str) -> i64 {
+    let mut last: i64 = -1
+    let mut i: i64 = 0
+    while i < s.len() {
+        if s.byte_at(i) == 47 {
+            last = i
+        }
+        i = i + 1
+    }
+    return last
+}
+
+priv fn job_norm_abs(base: str, path: str) -> str {
+    let p = path.trim()
+    let b = base.trim()
+    let mut full = p
+    if not p.starts_with("/") {
+        if b.starts_with("/") {
+            full = f"{b}/{p}"
+        }
+    }
+    if not full.starts_with("/") {
+        return full
+    }
+    let mut out = ""
+    for seg in full.split("/") {
+        if seg == "" or seg == "." {
+            continue
+        }
+        if seg == ".." {
+            let k = job_last_slash(out)
+            if k >= 0 {
+                out = out[..k]
+            }
+        } else {
+            out = f"{out}/{seg}"
+        }
+    }
+    if out == "" {
+        return "/"
+    }
+    return out
+}
+
+priv fn job_registry_session(mut reg: JobRegistry, base_dir: str) -> str needs { fs, clock } {
+    if reg.session.len() > 0 {
+        return reg.session
+    }
+    let seed = now_ms()
+    let mut token = ""
+    let mut attempt: i64 = 0
+    let mut claimed = false
+    while attempt < 100000 and not claimed {
+        let cand = f"s{seed}_{attempt}"
+        let marker = f"{base_dir}/.mage_session_{cand}"
+        let exists = match fs_exists(marker) {
+            Ok(b) => b
+            Err(_) => false
+        }
+        if not exists {
+            let _ = fs_write_text(marker, cand)
+            token = cand
+            claimed = true
+        }
+        attempt = attempt + 1
+    }
+    if token.len() == 0 {
+        token = f"s{seed}_n{reg.next_id}"
+    }
+    reg.session = token
+    return token
 }
 
 priv fn job_byte_limit(max_bytes: i64) -> i64 {
@@ -124,32 +198,48 @@ priv fn job_tail_lines_text(text: str, keep: i64) -> str {
     return out
 }
 
-priv fn job_parse_rc(raw: str) -> i64 {
+priv fn job_parse_rc_strict(raw: str) -> Result<i64, str> {
     let s = raw.trim()
-    if s.len() == 0 {
-        return 0
+    let n = s.len()
+    if n == 0 {
+        return Err("jobs: empty exit marker")
     }
-    let mut neg = false
     let mut i: i64 = 0
+    let mut neg = false
     if s[0..1] == "-" {
         neg = true
         i = 1
     }
+    if i >= n {
+        return Err(f"jobs: malformed exit marker `{s}`")
+    }
     let digits = "0123456789"
     let mut acc: i64 = 0
-    while i < s.len() {
+    while i < n {
         let ch = s[i..i + 1]
         let pos = digits.find(ch)
         if pos < 0 {
-            break
+            return Err(f"jobs: malformed exit marker `{s}`")
         }
         acc = acc * 10 + pos
         i = i + 1
     }
     if neg {
-        return 0 - acc
+        return Ok(0 - acc)
     }
-    return acc
+    return Ok(acc)
+}
+
+priv fn job_read_marker(path: str) -> Result<i64, str> needs { fs } {
+    let exists = fs_exists(path)?
+    if not exists {
+        return Err(f"jobs: marker missing `{path}`")
+    }
+    let txt = match fs_read_text(path) {
+        Ok(t) => t
+        Err(e) => return Err(f"jobs: unreadable marker `{path}`: {e}")
+    }
+    return job_parse_rc_strict(txt)
 }
 
 priv fn job_bytes_to_tail_str(raw: [u8]) -> str {
@@ -219,21 +309,32 @@ priv fn job_refresh(mut reg: JobRegistry, idx: i64) -> void needs { fs, exec, cl
         return
     }
     let rc_path = f"{cur.log_path}.rc"
+    let to_path = f"{cur.log_path}.to"
     let done = match fs_exists(rc_path) {
         Ok(b) => b
         Err(_) => false
     }
     if done {
-        let rc = match fs_read_text(rc_path) {
-            Ok(txt) => job_parse_rc(txt)
-            Err(_) => 0
+        let _ = exec_wait(cur.handle, 1000, 1024)
+        let timed_out_marker = match fs_exists(to_path) {
+            Ok(b) => b
+            Err(_) => false
         }
-        match exec_wait(cur.handle, 1000, 1024) {
-            Ok(_) {}
-            Err(_) {}
+        if timed_out_marker {
+            reg.jobs[idx].status = JobStatus.TimedOut
+            reg.jobs[idx].exit_code = -9
+        } else {
+            match job_read_marker(rc_path) {
+                Ok(rc) => {
+                    reg.jobs[idx].status = JobStatus.Exited
+                    reg.jobs[idx].exit_code = rc
+                }
+                Err(_) => {
+                    reg.jobs[idx].status = JobStatus.Failed
+                    reg.jobs[idx].exit_code = -1
+                }
+            }
         }
-        reg.jobs[idx].status = JobStatus.Exited
-        reg.jobs[idx].exit_code = rc
         reg.jobs[idx].finished_at_ms = now_ms()
         return
     }
@@ -246,12 +347,25 @@ priv fn job_refresh(mut reg: JobRegistry, idx: i64) -> void needs { fs, exec, cl
             Err(_) => false
         }
         if not kill_ok and late_done {
-            let rc = match fs_read_text(rc_path) {
-                Ok(txt) => job_parse_rc(txt)
-                Err(_) => 0
+            let timed_out_marker = match fs_exists(to_path) {
+                Ok(b) => b
+                Err(_) => false
             }
-            reg.jobs[idx].status = JobStatus.Exited
-            reg.jobs[idx].exit_code = rc
+            if not timed_out_marker {
+                match job_read_marker(rc_path) {
+                    Ok(rc) => {
+                        reg.jobs[idx].status = JobStatus.Exited
+                        reg.jobs[idx].exit_code = rc
+                    }
+                    Err(_) => {
+                        reg.jobs[idx].status = JobStatus.Failed
+                        reg.jobs[idx].exit_code = -1
+                    }
+                }
+            } else {
+                reg.jobs[idx].status = JobStatus.TimedOut
+                reg.jobs[idx].exit_code = -9
+            }
             reg.jobs[idx].finished_at_ms = t
             return
         }
@@ -273,21 +387,41 @@ fn job_start(mut reg: JobRegistry, cmd: str, cwd: str, timeout_ms: i64) -> Resul
     if not cwd_ok {
         return Err(f"jobs: cwd does not exist `{cwd}`")
     }
-    fs_mkdir_all(reg.log_dir)?
+    let base_dir = job_norm_abs(cwd, reg.log_dir)
+    reg.log_dir = base_dir
+    fs_mkdir_all(base_dir)?
+    let session = job_registry_session(mut reg, base_dir)
     let eff_timeout = job_effective_timeout_ms(timeout_ms)
     let ts = now_ms()
-    let jid = f"job_{reg.next_id}"
+    let jid = f"job_{session}_{reg.next_id}"
     reg.next_id = reg.next_id + 1
-    let log_path = f"{reg.log_dir}/{jid}.log"
+    let log_path = f"{base_dir}/{jid}.log"
     let rc_path = f"{log_path}.rc"
     let rc_tmp = f"{log_path}.rc.tmp"
+    let to_path = f"{log_path}.to"
+    let to_tmp = f"{log_path}.to.tmp"
     let _ = fs_remove(rc_path)
     let _ = fs_remove(rc_tmp)
+    let _ = fs_remove(to_path)
+    let _ = fs_remove(to_tmp)
     fs_write_text(log_path, "")?
     let quoted_log = job_shell_quote(log_path)
     let quoted_rc = job_shell_quote(rc_path)
     let quoted_tmp = job_shell_quote(rc_tmp)
-    let shell_cmd = f"({cmd}) > {quoted_log} 2>&1; __rc=$?; printf '%s' \"$__rc\" > {quoted_tmp} && mv -f {quoted_tmp} {quoted_rc}"
+    let quoted_to = job_shell_quote(to_path)
+    let quoted_to_tmp = job_shell_quote(to_tmp)
+    let t_sec = eff_timeout / 1000
+    let t_rem = eff_timeout - t_sec * 1000
+    let t_pad = if t_rem < 10 {
+        f"00{t_rem}"
+    } else if t_rem < 100 {
+        f"0{t_rem}"
+    } else {
+        f"{t_rem}"
+    }
+    let t_arg = f"{t_sec}.{t_pad}s"
+    let quoted_cmd = job_shell_quote(cmd)
+    let shell_cmd = f"timeout -k 0.2s {t_arg} /bin/sh -c {quoted_cmd} > {quoted_log} 2>&1; __rc=$?; if [ \"$__rc\" -eq 124 ] || [ \"$__rc\" -eq 137 ]; then printf '1' > {quoted_to_tmp} && mv -f {quoted_to_tmp} {quoted_to}; fi; printf '%s' \"$__rc\" > {quoted_tmp} && mv -f {quoted_tmp} {quoted_rc}"
     let env_map: Map<str, str> = {}
     let handle = exec_spawn("/bin/sh", ["-c", shell_cmd], cwd, env_map, false, "")?
     let job = BgJob(
@@ -349,19 +483,23 @@ fn job_kill(mut reg: JobRegistry, job_id: str) -> Result<BgJob, str> needs { fs,
             Err(_) => false
         }
         if not kill_ok and late_done {
-            let rc = match fs_read_text(rc_path) {
-                Ok(txt) => job_parse_rc(txt)
-                Err(_) => 0
+            match job_read_marker(rc_path) {
+                Ok(rc) => {
+                    reg.jobs[idx].status = JobStatus.Exited
+                    reg.jobs[idx].exit_code = rc
+                }
+                Err(_) => {
+                    reg.jobs[idx].status = JobStatus.Failed
+                    reg.jobs[idx].exit_code = -1
+                }
             }
-            reg.jobs[idx].status = JobStatus.Exited
-            reg.jobs[idx].exit_code = rc
             reg.jobs[idx].finished_at_ms = now_ms()
             return Ok(reg.jobs[idx])
         }
         if not kill_ok {
             match wait_res {
                 Err(we) => return Err(f"jobs: kill/wait failed for `{job_id}`: {we}")
-                Ok(_) {}
+                Ok(_) => {}
             }
         }
         reg.jobs[idx].status = JobStatus.Killed
@@ -406,7 +544,7 @@ fn run_command_soft(mut reg: JobRegistry, workdir: str, cmd: str, soft_timeout_m
     let max_polls: i64 = 200000
     while not done and polls < max_polls {
         match job_status(mut reg, job_id) {
-            Ok(s) {
+            Ok(s) => {
                 if not job_is_running(s.status) {
                     done = true
                     exit_code = s.exit_code
@@ -424,6 +562,17 @@ fn run_command_soft(mut reg: JobRegistry, workdir: str, cmd: str, soft_timeout_m
         sleep_ms(50)
         polls = polls + 1
     }
+    if not done {
+        match job_status(mut reg, job_id) {
+            Ok(s) => {
+                if not job_is_running(s.status) {
+                    done = true
+                    exit_code = s.exit_code
+                }
+            }
+            Err(_) => {}
+        }
+    }
     if done {
         let tail = match job_logs(reg, job_id, 30, 4096) {
             Ok(t) => t
@@ -437,7 +586,7 @@ fn run_command_soft(mut reg: JobRegistry, workdir: str, cmd: str, soft_timeout_m
         Err(_) => ""
     }
     let sb = StrBuf.new(tail.len() + 512)
-    sb.push("status=still_running job_id=")
+    sb.push("status=still_running still_running=true job_id=")
     sb.push(job_id)
     sb.push(" elapsed_ms=")
     sb.push_i64(still_elapsed)

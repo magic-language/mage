@@ -66,6 +66,7 @@ struct AnthropicStreamAcc {
     block_types: [str]
     block_ids: [str]
     block_names: [str]
+    block_inputs: [str]
     chunk_blocks: [i64]
     chunk_texts: [str]
     stop_reason: str
@@ -810,6 +811,7 @@ fn anthropic_stream_acc_new() -> AnthropicStreamAcc {
         block_types: [],
         block_ids: [],
         block_names: [],
+        block_inputs: [],
         chunk_blocks: [],
         chunk_texts: [],
         stop_reason: "",
@@ -881,6 +883,7 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
             acc.block_types.push("")
             acc.block_ids.push("")
             acc.block_names.push("")
+            acc.block_inputs.push("")
         }
         match json_get_raw(trimmed, "content_block") {
             Ok(cb) {
@@ -889,6 +892,15 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
                 if btype == "tool_use" {
                     acc.block_ids[idx] = match json_get_str(cb, "id") { Ok(s) => s, Err(_) => f"tu_{idx}" }
                     acc.block_names[idx] = match json_get_str(cb, "name") { Ok(s) => s, Err(_) => "" }
+                    match json_get_raw(cb, "input") {
+                        Ok(ini) {
+                            let it = ini.trim()
+                            if it != "" and it != "null" and it != "{}" and json_valid(it) {
+                                acc.block_inputs[idx] = it
+                            }
+                        }
+                        Err(_) {}
+                    }
                     return Ok(true)
                 }
                 if btype == "text" {
@@ -910,6 +922,7 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
             acc.block_types.push("text")
             acc.block_ids.push("")
             acc.block_names.push("")
+            acc.block_inputs.push("")
         }
         match json_get_raw(trimmed, "delta") {
             Ok(d) {
@@ -1024,7 +1037,7 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
         } else if bt == "tool_use" {
             let cid = acc.block_ids[i]
             let cname = acc.block_names[i]
-            let raw_in = if assembled[i] != "" { assembled[i] } else { "{}" }
+            let raw_in = if assembled[i] != "" { assembled[i] } else if acc.block_inputs[i] != "" { acc.block_inputs[i] } else { "{}" }
             if not json_valid(raw_in) {
                 if acc.stop_reason == "max_tokens" or acc.stop_reason == "length" {
                     i += 1
