@@ -835,8 +835,81 @@ priv fn dispatch_mutating_tool(
             )
         }
         let timeout_ms = parse_json_i64_or(tc.input_json, "timeout_ms", 30000)
+        let soft_arg = parse_json_i64_or(tc.input_json, "soft_timeout_ms", 0)
+        let mut soft_ms = soft_arg
+        if soft_ms <= 0 and cmd_args.len() == 0 {
+            match env_get("MAGE_SOFT_CMD_TIMEOUT_MS") {
+                Some(sv) => {
+                    match sv.trim().parse_i64() {
+                        Some(n) => {
+                            if n > 0 {
+                                soft_ms = n
+                            }
+                        }
+                        None {}
+                    }
+                }
+                None {}
+            }
+        }
         let wait_ms = coord_acquire_build(coord)
         let t_exec0 = now_ms()
+        if soft_ms > 0 and cmd_args.len() == 0 {
+            let hard_ms = max(timeout_ms, soft_ms * 4)
+            let sres = run_command_soft(mut job_reg, workdir, cmd, soft_ms, hard_ms)
+            let t_exec1 = now_ms()
+            coord_release_build(coord)
+            let exec_dur = max(t_exec1 - t_exec0, 0)
+            return match sres {
+                Ok(stup) => {
+                    let (still_running, sout, src, _sjid) = stup
+                    ToolExecOutcome(
+                        ok: still_running or src == 0,
+                        output: sout,
+                        is_submit: false,
+                        submission: "",
+                        category: "exec",
+                        start_ms: t_exec0,
+                        end_ms: t_exec1,
+                        duration_ms: exec_dur,
+                        queue_wait_ms: wait_ms,
+                        exit_code: if still_running { 0 } else { src },
+                        files_scanned: 0,
+                        bytes_scanned: 0,
+                        matches: 0,
+                        ran_check: false,
+                        check_ok: true,
+                        check_exit_code: 0,
+                        check_start_ms: 0,
+                        check_end_ms: 0,
+                        check_ms: 0,
+                        check_queue_wait_ms: 0
+                    )
+                }
+                Err(e) => ToolExecOutcome(
+                    ok: false,
+                    output: e,
+                    is_submit: false,
+                    submission: "",
+                    category: "exec",
+                    start_ms: t_exec0,
+                    end_ms: t_exec1,
+                    duration_ms: exec_dur,
+                    queue_wait_ms: wait_ms,
+                    exit_code: -1,
+                    files_scanned: 0,
+                    bytes_scanned: 0,
+                    matches: 0,
+                    ran_check: false,
+                    check_ok: true,
+                    check_exit_code: 0,
+                    check_start_ms: 0,
+                    check_end_ms: 0,
+                    check_ms: 0,
+                    check_queue_wait_ms: 0
+                )
+            }
+        }
         let res = tool_run_ex(workdir, spill_dir, step_id, call_idx, cmd, cmd_args, timeout_ms)
         let t_exec1 = now_ms()
         coord_release_build(coord)
@@ -6081,9 +6154,81 @@ fn run_agent_worker_route_with_jobs(
     )
 
     let worker_t0 = now_ms()
+    let mut soft_timeout_ms: i64 = 0
+    match env_get("MAGE_SOFT_TIMEOUT_S") {
+        Some(sv) => {
+            match sv.trim().parse_i64() {
+                Some(n) => {
+                    if n > 0 {
+                        soft_timeout_ms = n * 1000
+                    }
+                }
+                None {}
+            }
+        }
+        None {}
+    }
+    let mut hard_timeout_ms: i64 = 0
+    match env_get("MAGE_HARD_TIMEOUT_S") {
+        Some(hv) => {
+            match hv.trim().parse_i64() {
+                Some(n) => {
+                    if n > 0 {
+                        hard_timeout_ms = n * 1000
+                    }
+                }
+                None {}
+            }
+        }
+        None {}
+    }
+    let mut next_soft_check_ms = soft_timeout_ms
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
 
     while turns_done < max_turns {
+        let elapsed_worker_ms = max(now_ms() - worker_t0, 0)
+        if hard_timeout_ms > 0 and elapsed_worker_ms >= hard_timeout_ms {
+            let _ = trace_flush(trace_handle)
+            status = "hard_timeout"
+            break
+        }
+        if next_soft_check_ms > 0 and elapsed_worker_ms >= next_soft_check_ms {
+            let active_jobs = job_list(mut job_reg).len()
+            let check_prompt = f"Soft-timeout health check at elapsed_s={elapsed_worker_ms / 1000}, turns={turns_done}/{max_turns}, mutations={accepted_mutations}, cost_micro_usd={total_cost_micro}, active_jobs={active_jobs}. Decide whether the worker is making productive progress or stuck. Reply ONLY with JSON: {{\"decision\":\"CONTINUE\"|\"WRAP_UP\"|\"ABORT_STUCK\",\"reason\":\"short reason\",\"extend_s\":120}}."
+            let chk_req = TurnRequest(
+                system_prompt: "You are a concise supervisor deciding whether a running coding session should CONTINUE, WRAP_UP, or ABORT_STUCK. Output strict JSON only.",
+                messages: [CanonicalMessage(role: "user", content: check_prompt, tool_call_id: "", tool_calls: [], continuation: [])],
+                tools: [],
+                max_tokens: 256,
+                timeout_ms: 30000,
+                stream: false,
+                provider_ignore: [],
+                workdir: workdir
+            )
+            let mut dec = SoftCheckDecision(decision: "CONTINUE", reason: "default_continue", extend_s: 120)
+            match complete_route_with_key(route, api_key_override, chk_req) {
+                Ok(cr) => {
+                    dec = parse_soft_check_decision(cr.assistant_text)
+                }
+                Err(_) {}
+            }
+            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "soft_timeout_check", f"decision={dec.decision} extend_s={dec.extend_s} reason={dec.reason}")
+            let _ = trace_flush(trace_handle)
+            if dec.decision == "ABORT_STUCK" {
+                status = f"soft_timeout_abort: {dec.reason}"
+                break
+            }
+            if dec.decision == "WRAP_UP" {
+                history.push(CanonicalMessage(
+                    role: "user",
+                    content: f"[supervisor soft-timeout check]: {dec.reason}. Stop further exploration, run final verification now, and call `submit`.",
+                    tool_call_id: "",
+                    tool_calls: [],
+                    continuation: []
+                ))
+            }
+            next_soft_check_ms = elapsed_worker_ms + dec.extend_s * 1000
+        }
         turns_done += 1
         watchdog_update_worker(wd, worker_id, task_id, "llm", turns_done, accepted_mutations, total_cost_micro, now_ms())
 
@@ -6137,13 +6282,14 @@ fn run_agent_worker_route_with_jobs(
             } else {
                 []
             }
+            let use_stream = proto == "openrouter" or proto == "openai_chat" or proto == "anthropic_messages"
             let req = TurnRequest(
                 system_prompt: sys_prompt,
                 messages: history,
                 tools: tools_list,
                 max_tokens: eff_max_tokens,
                 timeout_ms: eff_timeout,
-                stream: false,
+                stream: use_stream,
                 provider_ignore: ignored,
                 workdir: workdir
             )
@@ -6216,7 +6362,7 @@ fn run_agent_worker_route_with_jobs(
                         t0,
                         t1,
                         r.ttft_ms,
-                        r.total_ms,
+                        if r.was_streamed { max(r.total_ms - r.ttft_ms, 1) } else { r.total_ms },
                         r.total_ms,
                         r.decode_tps,
                         turn_micro,
@@ -7231,6 +7377,7 @@ fn execute_session_prompt_ex(
     }
 
     let _ = trace_emit_summary(trace_handle, eff_workers)
+    let _ = trace_flush(trace_handle)
     let outcome = map_run_status_to_outcome(rr.status, verify_blocked or review_rejected)
     let base_summary = if rr.submission.trim() != "" { rr.submission.trim() } else { rr.status }
     let summary_text = f"{base_summary}{review_note}"
@@ -7456,14 +7603,24 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
     return Ok(0)
 }
 
+priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
+    if argv.len() < 2 {
+        return Err("usage: mage trace <path.jsonl>")
+    }
+    let report = analyze_trace_file(argv[1])?
+    print(report)
+    return Ok(0)
+}
+
 fn usage() needs { io } {
-    print("mage v0.3.8 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.3.9 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
     print("  mage                                              Start interactive prompt-driven REPL session")
     print("")
     print("Subcommands:")
+    print("  mage trace <path.jsonl>                           Analyze a trace file and print bottleneck waterfall")
     print("  mage run --api-url <url> --api-key-file <path> --model <m> --workdir <dir> --task <prompt> [--resume-worktree <path>] [--extra-turns N] [--budget-cents 100] [--max-turns 20] [--provider-ignore A,B] [--trace <path.jsonl>]")
     print("  mage team --recipe <path.json> [--api-url <url>] [--api-key-file <path>] [--model <m>] [--workers N] [--max-provider N] [--max-builds N] [--max-tokens N] [--budget-micro-usd N | --budget-usd 0.05] [--budget-wait-ms 30000] [--watchdog-ms 15000] [--provider-ignore A,B] [--peer-review] [--resume-worktree <path>] [--extra-turns N] [--trace <path.jsonl>]")
     print("  mage repair --repo <dir> --oracle-cmd \"<cmd>\" --api-url <url> --api-key-file <path> --model <m> [--max-waves 3] [--workers 4] [--max-turns 15] [--max-tokens 16384] [--budget-micro-usd N | --budget-usd 0.50] [--peer-review] [--watchdog-ms 15000] [--provider-ignore A,B] [--verify-cmd \"<cmd>\"] [--trace <path.jsonl>]")
@@ -7500,6 +7657,8 @@ fn main() needs { io, fs, net, exec, env, clock, async, rand } {
     if sub == "-h" or sub == "--help" or sub == "help" {
         usage()
         return
+    } else if sub == "trace" {
+        res = cmd_trace(argv)
     } else if sub == "bench-mem" {
         res = cmd_bench_mem()
     } else if sub == "demo-mock" {
