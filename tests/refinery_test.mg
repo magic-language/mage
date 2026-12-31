@@ -913,6 +913,36 @@ test "cleanup preserves an ignored write made after quarantine rename" with fs, 
     }
 }
 
+test "cleanup rechecks status after a writer closes in quarantine" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "cleanup rechecks status after a writer closes in quarantine"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "git", r#"
+case $PWD in
+  *.cleanup_*) case " $* " in *' status '*)
+    status=$("$MAGE_REFINERY_REAL_COMMAND" "$@") || exit $?
+    if [ ! -e late.txt ]; then
+      sh -c 'exec 9>late.txt; printf "late write\n" >&9; exec 9>&-' || exit 1
+    fi
+    [ -z "$status" ] || printf '%s\n' "$status"
+    exit 0;;
+  esac;;
+esac
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_status_writer_{rand_u64()}"
+        init_test_repo(dir)?
+        let iw = create_integration_worktree(dir, "master", "status_writer")?
+        let parts = iw.temp_branch.split("/")
+        let q = f"{iw.worktree_path}.cleanup_{parts[parts.len() - 1]}"
+        let note = cleanup_integration_worktree(iw)?
+        assert note == f"[preserved integration_worktree={iw.worktree_path}] integration_worktree_dirty"
+        assert not fs_exists(q)?
+        assert fs_read_text(f"{iw.worktree_path}/late.txt")? == "late write\n"
+        assert tgit_ok(iw.worktree_path, ["rev-parse", "HEAD"], 10000)? == iw.base_sha
+        let _ = t_shell(dir, "rm -rf -- \"$1\"", [iw.worktree_path])?
+        let _ = t_shell("/tmp", "rm -rf -- \"$1\"", [dir])?
+    }
+}
 priv fn t_run_refinery_shim(test_name: str, command: str, script: str) -> Result<void, str> needs { fs, exec, rand, env } {
     let dir = f"/tmp/mage_refinery_shim_{rand_u64()}"
     fs_mkdir_all(dir)?
@@ -1103,13 +1133,43 @@ test "timeout recovery preserves an externally held parked file" with fs, exec, 
     let parked = t_shell(dir, "while [ ! -e .git/holder-done ]; do sleep 0.01; done; for p in .mage-promotion-recovery_*/parked/base.txt; do [ -f \"$p\" ] || exit 1; printf '%s' \"$p\"; done", [])?
     assert not res.ok
     assert res.error_msg.contains("open_fd_or_cwd")
-    assert res.error_msg.contains(f"{dir}/{parked}") or res.error_msg.contains(f"{dir}/.mage-promotion-recovery_")
+    assert res.error_msg.contains(f"[preserved recovery_files={dir}/{parked[..parked.find("/parked/")]}]")
     assert fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
     assert tgit_ok(dir, ["rev-parse", "HEAD"], 10000)? == before
     assert fs_read_text(f"{dir}/base.txt")? == "base\n"
     assert fs_read_text(f"{dir}/{parked}")? == "promoted\nheld edit\n"
 }
 
+test "timeout recovery rehashes a parked file after a writer closes" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "timeout recovery rehashes a parked file after a writer closes"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "git", r#"
+case "$3:$5:$6" in hash-object:--:*.mage-promotion-recovery_*/parked/base.txt)
+    if [ -e "$2/.git/seen-parked" ] && [ ! -e "$2/.git/wrote-parked" ]; then
+        "$MAGE_REFINERY_REAL_COMMAND" "$@" || exit $?
+        sh -c 'exec 9>>"$1"; printf "late write\n" >&9; exec 9>&-' sh "$6" || exit 1
+        touch "$2/.git/wrote-parked"
+        exit $?
+    fi
+    touch "$2/.git/seen-parked";;
+esac
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_parked_writer_{rand_u64()}"
+        t_make_promotion_fixture(dir)?
+        let hook = f"{dir}/.git/hooks/reference-transaction"
+        fs_write_text(hook, "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read -r old new ref; do\n [ \"$ref\" != refs/heads/master ] || sleep 4\ndone\n")?
+        let _ = t_shell(dir, "chmod +x \"$1\"", [hook])?
+        let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "parked_writer", "true", 10000, [], true, now_ms() + 2000)?
+        assert not res.ok
+        assert fs_exists(f"{dir}/.git/wrote-parked")?
+        let parked = t_shell(dir, "for p in .mage-promotion-recovery_*/parked/base.txt; do [ -f \"$p\" ] || exit 1; printf '%s' \"$p\"; done", [])?
+        assert res.error_msg.contains(f"{dir}/{parked}")
+        assert fs_read_text(f"{dir}/{parked}")? == "promoted\nlate write\n"
+        assert fs_read_text(f"{dir}/base.txt")? == "base\n"
+        let _ = t_shell("/tmp", "rm -rf -- \"$1\"", [dir])?
+    }
+}
 priv fn t_post_merge_timeout(revert: bool) -> Result<void, str> needs { fs, exec, rand, clock } {
     let dir = f"/tmp/mage_rf_after_promotion_{rand_u64()}"
     t_make_promotion_fixture(dir)?

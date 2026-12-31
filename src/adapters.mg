@@ -698,13 +698,6 @@ priv fn has_response_error(body: str) -> bool {
     return error != "null"
 }
 
-priv fn responses_failure(body: str) -> str {
-    let status = j_str_or(body, "status", "").trim().to_lower()
-    if status != "in_progress" and status != "queued" and blocked_adapter_status(status) {
-        return "adapters: responses status indicates failure or non-completion"
-    }
-    return ""
-}
 
 priv fn responses_error_event(kind: str) -> bool {
     let event_type = kind.trim().to_lower()
@@ -723,39 +716,33 @@ priv fn validate_responses_status(body: str, required: bool) -> Result<void, str
 }
 
 priv fn completed_responses_payload(envelope: str, event_name: str) -> Result<str, str> {
+    validate_adapter_envelope(envelope, "responses_event")?
     let kind = j_str_or(envelope, "type", "")
     let response = j_raw_or(envelope, "response", "").trim()
     if responses_error_event(kind) or responses_error_event(event_name) or responses_error_event(j_str_or(response, "type", "")) {
         return Err("adapters: responses error event")
     }
-    validate_adapter_envelope(envelope, "responses_event")?
-    let failure = responses_failure(envelope)
-    let nested_failure = responses_failure(response)
-    if failure != "" or nested_failure != "" {
-        return Err(if failure != "" { failure } else { nested_failure })
+    if event_name != "" and event_name != "message" and kind != "" and event_name != kind {
+        return Err("adapters: conflicting responses event types")
     }
-    if kind == "response.output_item.done" or event_name == "response.output_item.done" {
-        validate_responses_status(envelope, false)?
+    let event_kind = if kind != "" { kind } else { event_name }
+    if event_kind == "response.output_item.done" or event_kind == "response.output_item.added" {
         let item = j_raw_or(envelope, "item", "").trim()
         if not item.starts_with("{") {
-            return Err("adapters: response.output_item.done missing item payload")
+            return Err("adapters: responses item event missing item payload")
         }
-        validate_adapter_envelope(item, "responses_output")?
-    } else if kind == "response.output_item.added" or event_name == "response.output_item.added" {
-        let item = j_raw_or(envelope, "item", "")
-        let item_failure = responses_failure(item)
-        if item_failure != "" {
-            return Err(item_failure)
-        }
-        if error_item_type(j_str_or(item, "type", "").trim().to_lower()) {
+        if responses_error_event(j_str_or(item, "type", "")) {
             return Err("adapters: responses error output item")
         }
+        if event_kind == "response.output_item.done" {
+            validate_responses_status(envelope, false)?
+            validate_adapter_envelope(item, "responses_output")?
+        }
+    } else if event_kind == "response.function_call_arguments.done" or event_kind == "response.output_text.done" {
+        validate_responses_status(envelope, false)?
     }
-    if kind != "response.completed" and event_name != "response.completed" {
+    if event_kind != "response.completed" {
         return Ok("")
-    }
-    if (kind != "" and kind != "response.completed") or (event_name != "" and event_name != "response.completed" and event_name != "message") {
-        return Err("adapters: conflicting response.completed event types")
     }
     validate_responses_status(envelope, false)?
     if not response.starts_with("{") {
@@ -765,15 +752,229 @@ priv fn completed_responses_payload(envelope: str, event_name: str) -> Result<st
     return Ok(response)
 }
 
-priv fn responses_sse_payload(payload: str, event_name: str, completed: bool) -> Result<str, str> {
+struct ResponsesText {
+    index: i64,
+    value: str
+}
+
+struct ResponsesItem {
+    id: str,
+    index: i64,
+    kind: str,
+    call_id: str,
+    name: str,
+    arguments: str,
+    text: [ResponsesText],
+    text_complete: bool,
+    done_seen: bool,
+    finalized: bool
+}
+
+struct ResponsesItems {
+    items: [ResponsesItem],
+    ids: Map<str, i64>,
+    indices: Map<i64, i64>,
+    response_id: str,
+    saw_done_marker: bool
+}
+
+priv fn responses_items_new() -> ResponsesItems {
+    return ResponsesItems(items: [], ids: {}, indices: {}, response_id: "", saw_done_marker: false)
+}
+
+priv fn responses_index(obj: str, key: str, fallback: i64) -> Result<i64, str> {
+    let raw = j_raw_or(obj, key, "")
+    if raw == "" {
+        return Ok(fallback)
+    }
+    let index = raw.parse_i64().unwrap_or(-1)
+    if index < 0 {
+        return Err("adapters: invalid responses item index")
+    }
+    return Ok(index)
+}
+
+priv fn responses_value(obj: str, key: str) -> str {
+    let raw = j_raw_or(obj, key, "")
+    match json_parse_str(raw) {
+        Ok(value) => return "s:" + value
+        Err(_) => return raw
+    }
+}
+
+priv fn responses_item_record(item: str, id: str, index: i64, done: bool, final_output: bool) -> Result<ResponsesItem, str> {
+    if not item.starts_with("{") {
+        return Err("adapters: responses output item is not an object")
+    }
+    let kind = j_str_or(item, "type", "")
+    let mut text: [ResponsesText] = []
+    if done and kind == "message" {
+        let contents = json_array_items(j_raw_or(item, "content", "[]"))?
+        let mut part_index = 0
+        for part in contents {
+            let part_kind = j_str_or(part, "type", "")
+            if part_kind == "output_text" or part_kind == "text" {
+                text.push(ResponsesText(index: part_index, value: responses_value(part, "text")))
+            }
+            part_index += 1
+        }
+    } else if done and kind == "output_text" {
+        text.push(ResponsesText(index: 0, value: responses_value(item, "text")))
+    }
+    return Ok(ResponsesItem(id: id, index: index, kind: kind, call_id: responses_value(item, "call_id"), name: responses_value(item, "name"), arguments: if done { responses_value(item, "arguments") } else { "" }, text: text, text_complete: done and (kind == "message" or kind == "output_text"), done_seen: done and not final_output, finalized: final_output))
+}
+
+priv fn responses_merge_value(a: str, b: str, require_b: bool) -> Result<str, str> {
+    if a != "" and (b != "" or require_b) and a != b {
+        return Err("adapters: conflicting responses output item records")
+    }
+    return Ok(if b == "" { a } else { b })
+}
+
+priv fn responses_merge_item(a: ResponsesItem, b: ResponsesItem) -> Result<ResponsesItem, str> {
+    if a.index >= 0 and b.index >= 0 and a.index != b.index {
+        return Err("adapters: conflicting responses output item indices")
+    }
+    if a.done_seen and b.done_seen and not b.finalized {
+        return Err("adapters: duplicate responses output_item.done")
+    }
+    let id = responses_merge_value(a.id, b.id, false)?
+    let kind = responses_merge_value(a.kind, b.kind, b.finalized)?
+    let call_id = responses_merge_value(a.call_id, b.call_id, b.finalized)?
+    let name = responses_merge_value(a.name, b.name, b.finalized)?
+    let arguments = responses_merge_value(a.arguments, b.arguments, b.finalized)?
+    let mut text: [ResponsesText] = []
+    for part in b.text { text.push(part) }
+    let mut matched = 0
+    for part in a.text {
+        let mut found = false
+        for other in b.text {
+            if part.index == other.index {
+                if part.value != other.value {
+                    return Err("adapters: conflicting responses output text")
+                }
+                matched += 1
+                found = true
+                break
+            }
+        }
+        if not found {
+            if b.text_complete {
+                return Err("adapters: conflicting responses output text")
+            }
+            text.push(part)
+        }
+    }
+    if a.text_complete and matched != b.text.len() {
+        return Err("adapters: conflicting responses output text")
+    }
+    return Ok(ResponsesItem(id: id, index: if b.index < 0 { a.index } else { b.index }, kind: kind, call_id: call_id, name: name, arguments: arguments, text: text, text_complete: a.text_complete or b.text_complete, done_seen: a.done_seen or b.done_seen, finalized: a.finalized or b.finalized))
+}
+
+priv fn responses_track_item(mut state: ResponsesItems, record: ResponsesItem) -> Result<void, str> {
+    if record.id == "" and record.index < 0 {
+        return Ok()
+    }
+    let by_id = state.ids.get(record.id).unwrap_or(-1)
+    let by_index = state.indices.get(record.index).unwrap_or(-1)
+    let slot = if by_id >= 0 { by_id } else { by_index }
+    let mut merged = record
+    if slot >= 0 {
+        let mut prior = state.items[slot]
+        if by_id >= 0 and by_index >= 0 and by_id != by_index {
+            let mut alias = state.items[by_index]
+            prior = responses_merge_item(prior, alias)?
+            alias.finalized = true
+            state.items[by_index] = alias
+        }
+        merged = responses_merge_item(prior, record)?
+        state.items[slot] = merged
+    } else {
+        state.items.push(merged)
+    }
+    let target = if slot >= 0 { slot } else { state.items.len() - 1 }
+    if merged.id != "" { state.ids.set(merged.id, target) }
+    if merged.index >= 0 { state.indices.set(merged.index, target) }
+    return Ok()
+}
+
+priv fn responses_track_final_item(mut state: ResponsesItems, item: str, index: i64) -> Result<void, str> {
+    if responses_index(item, "output_index", index)? != index {
+        return Err("adapters: conflicting responses output item indices")
+    }
+    let record = responses_item_record(item, j_str_or(item, "id", ""), index, true, true)?
+    return responses_track_item(mut state, record)
+}
+
+priv fn responses_reconcile_event(mut state: ResponsesItems, envelope: str, event_name: str, response: str) -> Result<void, str> {
+    let resp_obj = if response != "" { response } else { j_raw_or(envelope, "response", "") }
+    let rid = j_str_or(resp_obj, "id", "")
+    if rid != "" {
+        if state.response_id != "" and rid != state.response_id {
+            return Err("adapters: conflicting responses response id")
+        }
+        state.response_id = rid
+    }
+    if response != "" {
+        let output = json_array_items(j_raw_or(response, "output", "[]"))?
+        let mut index = 0
+        for item in output {
+            responses_track_final_item(mut state, item, index)?
+            index += 1
+        }
+        for tracked in state.items {
+            if not tracked.finalized {
+                return Err("adapters: responses output item missing from completion")
+            }
+        }
+        return Ok()
+    }
+    let kind = j_str_or(envelope, "type", event_name)
+    if kind == "response.output_item.added" or kind == "response.output_item.done" {
+        let item = j_raw_or(envelope, "item", "")
+        let id = responses_merge_value(j_str_or(envelope, "item_id", ""), j_str_or(item, "id", ""), false)?
+        let index = responses_index(envelope, "output_index", -1)?
+        let item_index = responses_index(item, "output_index", index)?
+        if index >= 0 and index != item_index {
+            return Err("adapters: conflicting responses output item indices")
+        }
+        let record = responses_item_record(item, id, item_index, kind == "response.output_item.done", false)?
+        return responses_track_item(mut state, record)
+    }
+    if kind == "response.function_call_arguments.done" or kind == "response.output_text.done" {
+        let is_text = kind == "response.output_text.done"
+        let mut text: [ResponsesText] = []
+        if is_text {
+            text.push(ResponsesText(index: responses_index(envelope, "content_index", 0)?, value: responses_value(envelope, "text")))
+        }
+        let record = ResponsesItem(id: j_str_or(envelope, "item_id", ""), index: responses_index(envelope, "output_index", -1)?, kind: if is_text { "message" } else { "function_call" }, call_id: responses_value(envelope, "call_id"), name: responses_value(envelope, "name"), arguments: if is_text { "" } else { responses_value(envelope, "arguments") }, text: text, text_complete: false, done_seen: false, finalized: false)
+        return responses_track_item(mut state, record)
+    }
+    return Ok()
+}
+
+priv fn responses_sse_payload(payload: str, event_name: str, completed: bool, mut state: ResponsesItems) -> Result<str, str> {
     if responses_error_event(event_name) {
         return Err("adapters: responses error event")
     }
-    if payload == "" or payload == "[DONE]" {
+    if payload == "" {
         if event_name == "response.completed" {
             return Err("adapters: response.completed missing response payload")
         }
         return Ok("")
+    }
+    if payload == "[DONE]" {
+        if event_name == "response.completed" {
+            return Err("adapters: response.completed missing response payload")
+        }
+        if state.saw_done_marker or not completed {
+            return Err("adapters: unexpected responses sse [DONE] marker")
+        }
+        state.saw_done_marker = true
+        return Ok("")
+    }
+    if state.saw_done_marker {
+        return Err("adapters: responses sse activity after [DONE]")
     }
     if not json_valid(payload) or not payload.starts_with("{") {
         return Err("adapters: responses sse malformed json event")
@@ -781,10 +982,13 @@ priv fn responses_sse_payload(payload: str, event_name: str, completed: bool) ->
     if completed {
         return Err("adapters: responses sse activity after response.completed")
     }
-    return completed_responses_payload(payload, event_name)
+    let response = completed_responses_payload(payload, event_name)?
+    responses_reconcile_event(mut state, payload, event_name, response)?
+    return Ok(response)
 }
 
 priv fn parse_responses_sse_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    let mut items = responses_items_new()
     let mut completed_resp = ""
     let mut event_name = ""
     let mut data = ""
@@ -793,7 +997,7 @@ priv fn parse_responses_sse_result(provider_name: str, model: str, body: str, el
         if line.starts_with("event:") {
             event_name = line[6..].trim()
         } else if line == "" {
-            let response = responses_sse_payload(data.trim(), event_name, completed_resp != "")?
+            let response = responses_sse_payload(data.trim(), event_name, completed_resp != "", mut items)?
             if response != "" {
                 completed_resp = response
             }
@@ -836,10 +1040,19 @@ priv fn parse_responses_output(provider_name: str, model: str, body: str, elapse
         Ok(v) => v
         Err(_) => return Err("adapters: responses output is not an array")
     }
+    let mut item_ids: Map<str, bool> = {}
+    let mut call_ids: Map<str, bool> = {}
     for it in items {
         if not it.starts_with("{") {
             return Err("adapters: responses output item is not an object")
         }
+        let id = j_str_or(it, "id", "")
+        let call_id = j_str_or(it, "call_id", "")
+        if (id != "" and item_ids.get(id).unwrap_or(false)) or (call_id != "" and call_ids.get(call_id).unwrap_or(false)) {
+            return Err("adapters: duplicate responses output item id or call_id")
+        }
+        if id != "" { item_ids.set(id, true) }
+        if call_id != "" { call_ids.set(call_id, true) }
     }
     let text_buf = StrBuf.new(256)
     let mut calls: [ToolCall] = []
@@ -915,6 +1128,7 @@ priv fn parse_responses_output(provider_name: str, model: str, body: str, elapse
 }
 
 priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    validate_adapter_envelope(body, "provider")?
     let choices = match json_array_items(j_raw_or(body, "choices", "[]")) {
         Ok(v) => v
         Err(_) => return Err("adapters: chat choices is not an array")
@@ -1002,6 +1216,7 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
 }
 
 priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    validate_adapter_envelope(body, "provider")?
     let blocks = match json_array_items(j_raw_or(body, "content", "[]")) {
         Ok(v) => v
         Err(_) => return Err("adapters: anthropic content is not an array")
@@ -1152,11 +1367,11 @@ fn parse_adapter_response_body(
         r.protocol = proto
         return Ok(r)
     }
-    validate_adapter_envelope(trimmed, "error_only")?
     if proto == "anthropic_messages" {
         return parse_anthropic_result(provider_name, model, trimmed, elapsed_ms)
     }
     if proto == "gemini" {
+        validate_adapter_envelope(trimmed, "error_only")?
         return parse_gemini_result(provider_name, model, trimmed, elapsed_ms)
     }
     if proto == "openai_chat" or proto == "openrouter" or proto == "local" or proto == "github_copilot" {
@@ -1219,9 +1434,11 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
         return Err("adapters: codex cli jsonl output is empty")
     }
     let mut final_text = ""
+    let mut saw_turn_started = false
     let mut saw_turn_completed = false
     let mut active_turn_id = ""
     let mut open_items: Map<str, str> = {}
+    let mut completed_items: Map<str, bool> = {}
     let mut open_anonymous: Map<str, i64> = {}
     let mut anonymous_count: i64 = 0
     let mut line_no: i64 = 0
@@ -1247,7 +1464,13 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
             return Err("adapters: codex jsonl error item")
         }
         let progress = codex_progress_event(ev_type)
-        if not progress and (blocked_adapter_event(ev_type.trim().to_lower()) or error_item_type(ev_type.trim().to_lower())) {
+        if ev_type == "turn.started" {
+            if saw_turn_started {
+                return Err("adapters: codex jsonl duplicate turn.started")
+            }
+            saw_turn_started = true
+        }
+        if not progress and (blocked_cli_event(ev_type.trim().to_lower()) or error_item_type(ev_type.trim().to_lower())) {
             return Err("adapters: codex jsonl error or non-completion event")
         }
         let policy = if progress { "codex_progress" } else { "codex" }
@@ -1265,6 +1488,9 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
             let item_status = j_str_or(item, "status", "").trim().to_lower()
             let pending = open_anonymous.get(item_type).unwrap_or(0)
             if tracked_id != "" {
+                if completed_items.get(tracked_id).unwrap_or(false) {
+                    return Err("adapters: codex jsonl reuse of completed item id")
+                }
                 match open_items.get(tracked_id) {
                     Some(open_type) {
                         if item_type != open_type {
@@ -1278,6 +1504,7 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
                 }
                 if ev_type == "item.completed" {
                     let _ = open_items.remove(tracked_id)
+                    completed_items.set(tracked_id, true)
                 } else {
                     open_items.set(tracked_id, item_type)
                 }
@@ -1401,11 +1628,14 @@ priv fn blocked_adapter_event(kind: str) -> bool {
 }
 
 priv fn blocked_cli_event(kind: str) -> bool {
-    if blocked_adapter_event(kind) or kind == "failed" or kind == "cancelled" or kind == "canceled" or kind == "incomplete" {
+    if kind.starts_with("response.") {
+        return kind != "response.completed"
+    }
+    if blocked_adapter_status(kind) {
         return true
     }
-    for suffix in [".failed", ".error", ".cancelled", ".canceled", ".incomplete", ".started", ".created", ".in_progress", ".queued", ".delta", ".aborted", ".timed_out"] {
-        if kind.ends_with(suffix) {
+    for suffix in ["failed", "failure", "error", "cancelled", "canceled", "incomplete", "started", "created", "in_progress", "queued", "delta", "aborted", "timed_out", "timeout", "expired", "denied", "refused", "rejected", "pending", "streaming", "running", "processing", "updated", "interrupted", "stopped"] {
+        if kind.ends_with("." + suffix) {
             return true
         }
     }
@@ -1424,6 +1654,29 @@ priv fn codex_progress_event(kind: str) -> bool {
     return kind == "item.started" or kind == "item.updated" or kind == "turn.started" or kind == "thread.started" or kind == "response.created" or kind == "response.in_progress" or kind == "response.queued"
 }
 
+priv fn adapter_opaque_end(body: str, start: i64) -> i64 {
+    if body.byte_at(start) != 123 and body.byte_at(start) != 91 {
+        return adapter_json_scalar_end(body, start)
+    }
+    let mut nesting = 1
+    let mut pos = start + 1
+    while nesting > 0 and pos < body.len() {
+        let b = body.byte_at(pos)
+        if b == 34 {
+            pos = adapter_json_scalar_end(body, pos)
+        } else {
+            if b == 123 or b == 91 { nesting += 1 }
+            if b == 125 or b == 93 { nesting -= 1 }
+            pos += 1
+        }
+    }
+    return pos
+}
+
+priv fn adapter_failure_key(key: str) -> bool {
+    return key == "type" or key == "status" or key == "error" or key == "ok" or key == "success" or key == "is_error"
+}
+
 priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, wrapper: bool, turn_object: bool, mut active_turn_id: str) -> Result<i64, str> {
     let first = body.byte_at(start)
     if first != 123 and first != 91 {
@@ -1437,11 +1690,14 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
     let mut strict_status = wrapper
     let mut nonterminal_status = false
     let mut noncompleted_status = false
-    let mut saw_type = false
+    let mut response_completion = false
+    let mut response_payload = ""
     let codex = policy == "codex" or policy == "codex_progress"
     let responses_output = policy == "responses_output"
-    let allow_progress = policy == "codex_progress" and wrapper and depth <= 1
-    let mut codex_fields: [str] = []
+    let responses_event = policy == "responses_event"
+    let provider = policy == "provider"
+    let allow_progress = (policy == "codex_progress" and wrapper and depth <= 1) or responses_event
+    let mut seen: [str] = []
     while body.byte_at(pos) != close {
         let mut key = ""
         if first == 123 {
@@ -1451,21 +1707,29 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         }
         let child_wrapper = if first == 91 { wrapper } else if codex { key == "item" or key == "turn" or key == "response" } else if responses_output { wrapper and (key == "content" or (depth == 0 and key == "output")) } else { cli_wrapper(key) }
         let child_turn = key == "turn" or (first == 91 and turn_object)
-        let end = validate_adapter_value(body, pos, depth + 1, policy, child_wrapper, child_turn, mut active_turn_id)?
+        let opaque = not codex and (key == "arguments" or key == "input" or key == "partial_json")
+        let end = if opaque { adapter_opaque_end(body, pos) } else { validate_adapter_value(body, pos, depth + 1, policy, child_wrapper, child_turn, mut active_turn_id)? }
         let token = body[pos..end]
-        if codex and (key == "turn_id" or (turn_object and key == "id")) {
+        let codex_id = codex and (key == "turn_id" or (turn_object and key == "id"))
+        let codex_payload = codex and depth == 0 and (key == "item" or key == "turn" or key == "response" or key == "item_id")
+        let response_field = key == "response" and (policy == "cli" or responses_event)
+        let responses_item_key = responses_output and (key == "arguments" or key == "name" or key == "id" or key == "call_id" or key == "content" or key == "text")
+        if codex_id or codex_payload or response_field or responses_item_key or adapter_failure_key(key) {
+            if seen.contains(key) {
+                if codex_id { return Err("adapters: codex jsonl turn_id mismatch") }
+                return Err("adapters: duplicate json envelope field")
+            }
+            seen.push(key)
+        }
+        if codex_id {
             let id = codex_id_token(token)?
-            if codex_fields.contains(key) or (active_turn_id != "" and id != active_turn_id) {
+            if active_turn_id != "" and id != active_turn_id {
                 return Err("adapters: codex jsonl turn_id mismatch")
             }
             active_turn_id = id
-            codex_fields.push(key)
         }
-        if codex and depth == 0 and (key == "item" or key == "turn" or key == "response") {
-            if codex_fields.contains(key) {
-                return Err("adapters: codex jsonl duplicate event payload")
-            }
-            codex_fields.push(key)
+        if response_field {
+            response_payload = token
         }
         if key == "error" and token != "null" {
             return Err("adapters: json envelope contains an error")
@@ -1474,46 +1738,41 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
             if (key == "is_error" and token == "true") or ((key == "ok" or key == "success") and token == "false") {
                 return Err("adapters: json envelope contains a failure flag")
             }
-            if codex and wrapper and key == "exit_code" and token != "null" and token.parse_i64().unwrap_or(-1) != 0 {
-                return Err("adapters: codex jsonl non-zero or invalid exit code")
+            if (codex or policy == "cli") and wrapper and key == "exit_code" and token != "null" and token.parse_i64().unwrap_or(-1) != 0 {
+                return Err("adapters: non-zero or invalid exit code")
             }
-            if key == "status" and policy != "responses_event" {
+            if key == "status" {
                 let status = json_parse_str(token).unwrap_or("").trim().to_lower()
                 let progress = allow_progress and adapter_progress_status(status)
                 if blocked_adapter_status(status) and not progress {
                     return Err("adapters: json envelope status indicates failure or non-completion")
                 }
-                if not terminal_cli_status(status) {
-                    nonterminal_status = true
-                }
-                if status != "completed" and not progress {
-                    noncompleted_status = true
-                }
+                if not terminal_cli_status(status) { nonterminal_status = true }
+                if status != "completed" and not progress { noncompleted_status = true }
             }
             if key == "type" or (policy == "cli" and key == "object") {
-                let kind = json_parse_str(token).unwrap_or("").trim().to_lower()
+                let raw_kind = json_parse_str(token).unwrap_or("")
+                let kind = raw_kind.trim().to_lower()
                 if policy == "cli" {
-                    if key == "type" and blocked_cli_event(kind) {
+                    if blocked_cli_event(kind) or (key == "type" and ((kind.starts_with("response.") and raw_kind != "response.completed") or kind == "item.completed")) {
                         return Err("adapters: cli_bridge nested error or non-completion event type")
                     }
-                    if cli_wrapper(kind) {
-                        strict_status = true
-                    }
+                    if key == "type" and raw_kind == "response.completed" { response_completion = true }
+                    if cli_wrapper(kind) { strict_status = true }
+                }
+                if provider and kind == "error" {
+                    return Err("adapters: json envelope contains an error")
                 }
                 if responses_output and (blocked_adapter_event(kind) or error_item_type(kind)) {
                     return Err("adapters: responses error output item")
                 }
-                if codex and wrapper and depth <= 1 {
-                    if depth == 1 and error_item_type(kind) {
+                if codex and wrapper and depth > 0 {
+                    if error_item_type(kind) {
                         return Err("adapters: codex jsonl error item")
                     }
-                    if depth == 1 and blocked_cli_event(kind) and not (allow_progress and codex_progress_event(kind)) {
+                    if blocked_cli_event(kind) and not (allow_progress and codex_progress_event(kind)) {
                         return Err("adapters: codex jsonl nested error or non-completion event type")
                     }
-                    if saw_type {
-                        return Err("adapters: codex jsonl duplicate event type")
-                    }
-                    saw_type = true
                 }
             }
         }
@@ -1521,6 +1780,12 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         if body.byte_at(pos) == 44 {
             pos = adapter_json_ws(body, pos + 1)
         }
+    }
+    if response_completion and (response_payload != "" or depth > 0) {
+        if not response_payload.starts_with("{") {
+            return Err("adapters: response.completed missing response payload")
+        }
+        validate_responses_status(response_payload, true)?
     }
     if policy == "cli" and strict_status and nonterminal_status {
         return Err("adapters: cli_bridge wrapper status must be terminal")
@@ -1552,8 +1817,14 @@ priv fn is_codex_jsonl_event(kind: str) -> bool {
 }
 
 priv fn is_responses_json(body: str) -> bool {
-    if j_str_or(body, "object", "") == "response" or (j_str_or(body, "type", "") == "response.completed" and j_raw_or(body, "response", "") != "") {
+    let kind = j_str_or(body, "type", "")
+    if j_str_or(body, "object", "") == "response" {
         return true
+    }
+    if kind.starts_with("response.") {
+        if kind != "response.completed" or j_raw_or(body, "response", "") != "" or j_raw_or(body, "output", "") != "" {
+            return true
+        }
     }
     match json_array_items(j_raw_or(body, "output", "")) {
         Ok(items) {
@@ -1921,16 +2192,19 @@ priv fn validate_provider_sse_event(event_name: str, data: str, allow_done: bool
     if event_name == "error" {
         return Err("sse_provider_error")
     }
-    if data == "" or (allow_done and data == "[DONE]") {
+    if data == "" {
+        return Ok()
+    }
+    if allow_done and data == "[DONE]" {
+        if completed {
+            return Err("sse_duplicate_done")
+        }
         return Ok()
     }
     if not data.starts_with("{") or not json_valid(data) {
         return Err("sse_malformed_json")
     }
-    if j_str_or(data, "type", "") == "error" {
-        return Err("sse_provider_error")
-    }
-    validate_adapter_envelope(data, "error_only")?
+    validate_adapter_envelope(data, "provider")?
     if completed {
         return Err("sse_activity_after_completion")
     }
@@ -2023,6 +2297,7 @@ fn call_http_adapter_with_account(
     let ctype = stream.header("content-type").to_lower()
     if want_sse and ctype.contains("text/event-stream") {
         if proto == "openai_responses" or proto == "openai_codex" {
+            let mut response_items = responses_items_new()
             let mut completed_response = ""
             let mut r_first_ms: i64 = -1
             while true {
@@ -2058,7 +2333,7 @@ fn call_http_adapter_with_account(
                     None => break
                     Some(ev) {
                         let d = ev.data.trim()
-                        match responses_sse_payload(d, ev.event.trim(), completed_response != "") {
+                        match responses_sse_payload(d, ev.event.trim(), completed_response != "", mut response_items) {
                             Ok(response) {
                                 if response != "" {
                                     completed_response = response

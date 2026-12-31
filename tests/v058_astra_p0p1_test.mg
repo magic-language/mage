@@ -408,17 +408,40 @@ priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec
     let worker = f"{scratch}/worker"
     let preserve = scenario == "preserve"
     let cleanup_timeout = scenario == "cleanup_timeout"
-    let cleanup_failure = scenario == "cleanup_failure"
-    let mut vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": if preserve or cleanup_failure { "10" } else if cleanup_timeout { "3" } else { "2" }}
+    let cleanup_failure = scenario == "cleanup_failure" or scenario == "cleanup_stranded"
+    let status_writer = scenario == "status_writer"
+    let timeout = if cleanup_timeout { "6" } else if preserve or cleanup_failure or status_writer { "10" } else { "2" }
+    let mut vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": timeout}
     if preserve {
         install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_repair_*|/tmp/mage_wt_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user; echo checkout-owned > .mage/worktree_owner.json;; esac")?
-    } else if cleanup_timeout or cleanup_failure {
-        let cmd = if cleanup_timeout { "git" } else { "rm" }
+    } else if cleanup_timeout or cleanup_failure or status_writer {
+        let cmd = if cleanup_failure { "rm" } else { "git" }
         let shim = f"{scratch}/{cmd}"
         let script = if cleanup_timeout {
-            f"case \"$PWD:$*\" in /tmp/mage_wt_*.cleanup_*:'ls-files -v -z') pwd > {marker}; sleep 8; touch {finished};; esac\nexec /usr/bin/git \"$@\"\n"
+            f"case \"$PWD:$*\" in /tmp/mage_wt_*.cleanup_*:'ls-files -v -z') pwd > {marker}; sleep 20; touch {finished};; esac\nexec /usr/bin/git \"$@\"\n"
+        } else if status_writer {
+            f"export marker={marker} stale={scratch}/status" + r#"
+case "$PWD:$*" in /tmp/mage_wt_*.cleanup_*:*' status '*)
+    if [ ! -e "$marker" ]; then
+        /usr/bin/git "$@" > "$stale" || exit $?
+        pwd > "$marker"
+        sh -c 'exec 9>>val.txt; printf "late write\n" >&9; exec 9>&-' || exit 1
+        cat "$stale"
+        exit $?
+    fi;;
+esac
+exec /usr/bin/git "$@"
+"#
         } else {
-            f"case \"$4\" in /tmp/mage_wt_*.cleanup_*) printf '%s\\n' \"$4\" > {marker}; /usr/bin/rm -f -- \"$4/.mage/worktree_owner.json\"; exit 1;; esac\nexec /usr/bin/rm \"$@\"\n"
+            f"export marker={marker} scenario={scenario}" + r#"
+case "$4" in /tmp/mage_wt_*.cleanup_*)
+    printf '%s\n' "$4" > "$marker"
+    /usr/bin/rm -f -- "$4/.mage/worktree_owner.json"
+    if [ "$scenario" = cleanup_stranded ]; then mkdir -- "${4%.cleanup_*}"; fi
+    exit 1;;
+esac
+exec /usr/bin/rm "$@"
+"#
         }
         fs_write_text(shim, "#!/bin/sh\n" + script)?
         let (rc, _, err) = exec_run("chmod", ["+x", shim], scratch, 2000)?
@@ -440,7 +463,7 @@ priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec
     let mut result: Result<(i64, str, str), str> = Err("not run")
     scope {
         spawn deadline_test_server(srv, "")
-        result = exec_run_ex(magic, ["run", "src/main.mg", "--", "team", "--recipe", recipe, "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--workers", "1", "--watchdog-ms", "10"], root, vars, "", 18000)
+        result = exec_run_ex(magic, ["run", "src/main.mg", "--", "team", "--recipe", recipe, "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--workers", "1", "--watchdog-ms", "10"], root, vars, "", 30000)
         let _ = http_get(f"{host}:{port}/shutdown")
     }
     let (rc, out, err) = result?
@@ -450,25 +473,35 @@ priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec
         assert_preservation_note(dir, marker, out)?
         assert_worker_spill(worker, out)?
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
-    } else if cleanup_timeout or cleanup_failure {
+    } else if cleanup_timeout or cleanup_failure or status_writer {
         if not fs_exists(marker)? { return Err(f"worker cleanup shim did not run: {out} {err}") }
         let quarantine = fs_read_text(marker)?.trim()
         let suffix = quarantine.find(".cleanup_")
         assert suffix > 0
-        let path = if cleanup_timeout { quarantine } else { quarantine[..suffix] }
+        let original = quarantine[..suffix]
+        let stranded = cleanup_timeout or scenario == "cleanup_stranded"
+        let path = if stranded { quarantine } else { original }
+        let other = if stranded { original } else { quarantine }
         assert out.contains(f"worktree={path}]")
-        assert fs_read_text(f"{path}/val.txt")? == "fixed\n"
+        assert out.contains(f"\"preserved_worktree\":{json_escape(path)}")
+        assert not out.contains(f"worktree={other}]")
+        assert not fs_exists(f"{other}/val.txt")?
+        let expected = if status_writer { "fixed\nlate write\n" } else { "fixed\n" }
+        assert fs_read_text(f"{path}/val.txt")? == expected
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
         assert out.contains("\"merge_ok\":true")
+        if status_writer { assert out.contains("worktree status changed during cleanup") }
         if cleanup_timeout {
             assert rc != 0
             assert out.contains("hard_timeout after promotion")
             assert not fs_exists(finished)?
         } else {
             assert rc == 0
-            assert not fs_exists(quarantine)?
         }
         let _ = exec_run("rm", ["-rf", "--", path], "/tmp", 5000)?
+        if scenario == "cleanup_stranded" {
+            let _ = exec_run("rmdir", ["--", original], "/tmp", 5000)?
+        }
     } else {
         if not out.contains("hard_timeout") { return Err(f"team did not report hard_timeout: {out} {err}") }
         assert rc != 0
@@ -500,6 +533,13 @@ test "v0514 team restores and reports the surviving worktree after partial remov
     check_team_checkout("cleanup_failure")?
 }
 
+test "v0515 team preserves the worker when a writer closes after status starts" with fs, exec, net, env, async, rand {
+    check_team_checkout("status_writer")?
+}
+
+test "v0515 team reports the quarantine when partial removal cannot be restored" with fs, exec, net, env, async, rand {
+    check_team_checkout("cleanup_stranded")?
+}
 priv fn astra_parent_server(srv: i64) -> Result<void, str> needs { net } {
     let mut requests: i64 = 0
     while true {

@@ -374,13 +374,18 @@ priv fn responses_wire_event(kind: str, body: str) -> str {
 }
 
 priv fn call_responses_wire(wire: str) -> Result<TurnResult, ProviderError> needs { net, async, clock } {
+    return call_provider_wire("openai_responses", wire)
+}
+
+priv fn call_provider_wire(protocol: str, wire: str) -> Result<TurnResult, ProviderError> needs { net, async, clock } {
     let srv = match http_listen("127.0.0.1:0") {
         Ok(s) => s
         Err(_) => return uninit_result()
     }
     defer http_close(srv)
     let port = http_local_port(srv).unwrap_or(0)
-    let route = stream_route("openai_responses", "test", f"http://127.0.0.1:{port}")
+    let url = ["http:", "", f"127.0.0.1:{port}"].join("/")
+    let route = stream_route(protocol, "test", url)
     let req = stream_request(true)
     let payload = build_adapter_request_body(route, req).unwrap_or("")
     let ch: chan<str> = chan(1)
@@ -429,6 +434,121 @@ test "Responses SSE rejects outer and inner failure flags" with net, fake_clock(
                     assert e.http_status == 200
                     assert e.message.contains("failure flag")
                 }
+            }
+        }
+    }
+}
+
+priv fn response_data(body: str) -> str {
+    return "data: " + body + "\n\n"
+}
+
+priv fn response_item_data(kind: str, index: i64, item: str) -> str {
+    return response_data(f"{{\"type\":\"response.output_item.{kind}\",\"output_index\":{index},\"item\":{item}}}")
+}
+
+priv fn response_completion_data(output: str) -> str {
+    return response_data(r#"{"type":"response.completed","response":{"status":"completed","output":["# + output + "]}}")
+}
+
+test "buffered and live Responses streams reconcile item identity metadata and final content" with net, fake_clock(3900), async {
+    let item = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{}"}"#
+    let msg = r#"{"type":"message","id":"m","content":[{"type":"output_text","text":"ok"}]}"#
+    let added = response_item_data("added", 0, r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{"}"#)
+    let delta = response_data(r#"{"type":"response.function_call_arguments.delta","item_id":"i","output_index":0,"delta":"}"}"#)
+    let args = response_data(r#"{"type":"response.function_call_arguments.done","item_id":"i","output_index":0,"arguments":"{}"}"#)
+    let text = response_data(r#"{"type":"response.output_text.done","item_id":"m","output_index":1,"content_index":0,"text":"ok"}"#)
+    let done = response_item_data("done", 0, item)
+    let done_msg = response_item_data("done", 1, msg)
+    let completed = response_completion_data(item + "," + msg)
+    let id_only = response_data(r#"{"type":"response.function_call_arguments.done","item_id":"i","arguments":"{}"}"#)
+    let index_only = response_item_data("added", 0, r#"{"type":"function_call","call_id":"c"}"#)
+    for wire in [completed, added + delta + args + done + text + done_msg + completed, done_msg + text + done + completed, id_only + index_only + done + completed] {
+        let buffered = parse_adapter_response_body("openai_responses", "test", "model", wire, 100)?
+        let streamed = call_responses_wire(wire)?
+        assert buffered.assistant_text == "ok" and streamed.assistant_text == "ok"
+        assert buffered.tool_calls.len() == 1 and streamed.tool_calls.len() == 1
+        assert buffered.tool_calls[0].id == "c" and streamed.tool_calls[0].input_json == "{}"
+    }
+    let wrong_args = item.replace(r#""{}""#, r#""{\"x\":1}""#)
+    let wrong_text = msg.replace(r#""ok""#, r#""CANARY""#)
+    for wire in [
+        response_item_data("added", 0, r#"{"type":"message","id":"i"}"#) + done + completed,
+        response_item_data("added", 0, r#"{"type":"message"}"#) + completed,
+        response_item_data("added", 1, r#"{"type":"function_call","id":"i"}"#) + completed,
+        response_item_data("done", 0, item.replace(r#""i""#, r#""other""#)) + completed,
+        response_item_data("done", 0, item.replace(r#""c""#, r#""other""#)) + completed,
+        response_item_data("done", 0, item.replace(r#""write""#, r#""other""#)) + completed,
+        response_item_data("done", 0, wrong_args) + completed,
+        done + done + completed,
+        done + response_item_data("done", 0, wrong_args) + completed,
+        args.replace(r#""{}""#, r#""{\"x\":1}""#) + done + completed,
+        text.replace(r#""ok""#, r#""CANARY""#) + completed,
+        response_item_data("done", 1, wrong_text) + text + completed,
+        done + response_completion_data(msg + "," + item),
+        done + response_completion_data(msg),
+        response_completion_data(item + "," + item),
+        response_completion_data(item + "," + item.replace(r#""i""#, r#""other""#))
+    ] {
+        assert parse_adapter_response_body("openai_responses", "test", "model", wire, 100).is_err()
+        match call_responses_wire(wire) {
+            Ok(_) => assert false
+            Err(e) {
+                assert e.http_status == 200
+                assert not e.message.contains("CANARY")
+            }
+        }
+    }
+}
+
+test "Responses streams reject duplicate failure fields on frames and final response wrappers" with net, fake_clock(3930), async {
+    let final_body = r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#
+    for duplicate in [r#""status":"completed","status":"completed""#, r#""type":"response.completed","type":"response.completed""#, r#""error":null,"error":null"#, r#""ok":true,"ok":true"#, r#""success":true,"success":true"#, r#""is_error":false,"is_error":false"#, r#""status":"failed","status":"completed""#] {
+        let outer = if duplicate.starts_with(r#""type""#) { r#"{"response":{"status":"completed","output":[]},"# + duplicate + "}" } else { final_body[..final_body.len() - 1] + "," + duplicate + "}" }
+        let nested = if duplicate.starts_with(r#""status""#) { r#"{"type":"response.completed","response":{"output":[],"# + duplicate + "}}" } else { final_body[..final_body.len() - 2] + "," + duplicate + "}}" }
+        for body in [outer, nested] {
+            assert parse_adapter_response_body("openai_responses", "test", "model", body, 100).is_err()
+            let wire = response_data(body)
+            assert parse_adapter_response_body("openai_responses", "test", "model", wire, 100).is_err()
+            assert call_responses_wire(wire).is_err()
+        }
+    }
+}
+
+test "Chat and Anthropic SSE reject failure markers without inspecting tool payloads" with net, fake_clock(3950), async {
+    let chat = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"write","arguments":"{\"type\":\"error\",\"status\":\"failed\",\"error\":1}"}}]},"finish_reason":"tool_calls"}]}"#
+    let anth = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c","name":"write","input":{"type":"error","status":"failed","error":1}}}"#
+    let anth_start = response_data(r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#)
+    let anth_end = response_data(r#"{"type":"content_block_stop","index":0}"#) + response_data(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#) + response_data(r#"{"type":"message_stop"}"#)
+    for proto in ["openai_chat", "anthropic_messages"] {
+        let is_chat = proto == "openai_chat"
+        let good = if is_chat { chat } else { anth }
+        let start = if is_chat { "" } else { anth_start }
+        let finish = if is_chat { response_data("[DONE]") } else { anth_end }
+        let accepted = call_provider_wire(proto, start + response_data(good) + finish)?
+        assert accepted.was_streamed and accepted.tool_calls.len() == 1
+        assert accepted.tool_calls[0].input_json.contains(r#""status":"failed""#)
+        for marker in [r#""type":"error""#, r#""status":"failed""#, r#""status":"error""#, r#""status":"cancelled""#, r#""status":"canceled""#, r#""status":"incomplete""#, r#""is_error":true"#, r#""success":false"#, r#""ok":false"#, r#""error":0"#, r#""type":"good","type":"good""#, r#""status":"completed","status":"completed""#, r#""ok":true,"ok":true"#, r#""success":true,"success":true"#, r#""is_error":false,"is_error":false"#, r#""error":null,"error":null"#] {
+            let nested = if is_chat { good.replace(r#"{"tool_calls""#, "{" + marker + r#", "tool_calls""#) } else { good.replace(r#"{"type":"tool_use""#, "{" + marker + r#", "type":"tool_use""#) }
+            let outer = good[..good.len() - 1] + "," + marker + "}"
+            let provider = good[..good.len() - 1] + r#", "provider":{"# + marker + "}}"
+            let choice = if is_chat { good.replace(r#"[{"index":0,"delta""#, "[{" + marker + r#", "index":0,"delta""#) } else { nested }
+            for body in [nested, outer, provider, choice] {
+                assert json_valid(body)
+                match call_provider_wire(proto, start + response_data(body) + finish) {
+                    Ok(_) => assert false
+                    Err(e) => assert e.http_status == 200
+                }
+            }
+            if not is_chat {
+                let bad_delta = response_data(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","# + marker + "}}")
+                assert call_provider_wire(proto, start + response_data(good) + bad_delta + finish).is_err()
+            }
+        }
+        if is_chat {
+            match call_provider_wire(proto, response_data(good) + finish + finish) {
+                Ok(_) => assert false
+                Err(e) => assert e.message.contains("sse_duplicate_done")
             }
         }
     }

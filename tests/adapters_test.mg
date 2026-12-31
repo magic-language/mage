@@ -795,12 +795,13 @@ test "generic and agy subprocess output rejects nested failure and progress even
         let (rc, _, _) = exec_run("/bin/chmod", ["+x", bin], "", 2000)?
         assert rc == 0
         let route = ModelRoute(name: provider, protocol: "cli_bridge", provider: provider, model: "agent", base_url: "", api_key_env: "", billing_mode: "subscription", cli_bin: bin, max_tokens: 1024, timeout_ms: 5000)
-        for body in [r#"{"text":"ok"}"#, r#"{"type":"response.completed","text":"ok"}"#, r#"{"type":"turn.completed","text":"ok"}"#, r#"{"type":"item.done","text":"ok"}"#, r#"{"type":"tool.succeeded","text":"ok"}"#, r#"{"text":"ok","response":{"output":[{"response":{"type":"response.completed"}}]}}"#, r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}"#] {
+        let completed = r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}"#
+        for body in [r#"{"text":"ok"}"#, r#"{"type":"response.completed","text":"ok"}"#, r#"{"type":"turn.completed","text":"ok"}"#, r#"{"type":"item.done","text":"ok"}"#, r#"{"type":"tool.succeeded","text":"ok"}"#, r#"{"type":"command.succeeded","text":"ok"}"#, completed, r#"{"output":"# + completed + "}"] {
             fs_write_text(payload, body)?
             let good = run_cli_bridge(route, req)?
             assert good.assistant_text == "ok"
         }
-        for kind in ["response.failed", "turn.error", "response.in_progress", " ITEM.QUEUED ", "output.rejected", "error", "failed", "cancelled", "canceled", "incomplete", "turn.started", "response.output_item.failed", "response.created", "tool.failed", "response.pending", "response.streaming", "item.pending", "tool.pending", "step.pending", "turn.pending", "command.failed", "command.error", "command.cancelled", "command.canceled", "command.incomplete", "command.started", "command.created", "command.in_progress", "command.queued", "command.delta", "command.aborted", "command.timed_out"] {
+        for kind in ["response.failed", "turn.error", "response.in_progress", " ITEM.QUEUED ", "output.rejected", "error", "failed", "cancelled", "canceled", "incomplete", "turn.started", "response.output_item.failed", "response.created", "tool.failed", "response.pending", "response.streaming", "item.pending", "tool.pending", "step.pending", "turn.pending", "response.output_text.done", "response.output_item.done", "response.output_item.added", "response.function_call_arguments.done", "response.future.succeeded"] {
             let event = r#"{"type":""# + kind + "\"}"
             for body in [r#"{"text":"CANARY","type":""# + kind + "\"}", r#"{"text":"CANARY","response":{"output":[{"response":"# + event + "}]}}", r#"{"text":"CANARY","data":{"events":[["# + event + "]]}}"] {
                 fs_write_text(payload, body)?
@@ -809,6 +810,16 @@ test "generic and agy subprocess output rejects nested failure and progress even
                     Err(e) => assert e.message == "cli_bridge_parse_error: adapters: cli_bridge nested error or non-completion event type"
                 }
             }
+        }
+        for prefix in ["command", "output", "custom.subsystem"] {
+            for suffix in ["rejected", "pending", "failed", "error", "canceled", "cancelled", "incomplete", "in_progress", "queued", "started", "created", "streaming", "aborted", "timed_out", "timeout", "expired", "denied", "refused", "delta"] {
+                let body = f"{{\"type\":\"{prefix}.{suffix}\",\"text\":\"CANARY\"}}"
+                assert parse_adapter_response_body("cli_bridge", provider, "agent", body, 100).is_err()
+            }
+        }
+        for body in [r#"{"text":"CANARY","response":{"output":[{"response":{"type":"response.completed"}}]}}"#, r#"{"type":"response.completed","response":{"status":"in_progress"},"text":"CANARY"}"#, r#"{"type":"response.output_item.done","output":{"status":"completed","output":[{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{}"}]}}"#] {
+            fs_write_text(payload, body)?
+            assert run_cli_bridge(route, req).is_err()
         }
     }
 }
@@ -926,6 +937,60 @@ test "Codex JSONL permits progress but requires clean completion of every starte
     for marker in [r#""exit_code":1"#, r#""exit_code":-1"#, r#""error":[]"#, r#""is_error":true"#, r#""success":false"#] {
         let failed = r#"{"type":"item.completed","item":{"id":"cmd_1","type":"command_execution","status":"completed","# + marker + "}}\n"
         assert parse_codex_jsonl_result("codex", "gpt-5", start + failed + ready, 100).is_err()
+    }
+}
+
+test "Responses JSON requires unique item and call identities" {
+    let first = r#"{"type":"function_call","id":"i1","call_id":"c1","name":"write","arguments":"{}"}"#
+    let second = r#"{"type":"function_call","id":"i2","call_id":"c2","name":"write","arguments":"{}"}"#
+    let prefix = r#"{"status":"completed","output":["# + first + ","
+    let accepted = parse_adapter_response_body("openai_responses", "openai", "model", prefix + second + "]}", 100)?
+    assert accepted.tool_calls.len() == 2
+    assert accepted.tool_calls[1].id == "c2"
+    for duplicate in [first, second.replace(r#""i2""#, r#""i1""#), second.replace(r#""c2""#, r#""c1""#), r#"{"type":"message","id":"i1","content":[]}"#] {
+        assert parse_adapter_response_body("openai_responses", "openai", "model", prefix + duplicate + "]}", 100).is_err()
+    }
+}
+
+test "Chat and Anthropic JSON validate provider control fields but not tool payloads" {
+    let chat_call = r#"{"id":"c","type":"function","function":{"name":"write","arguments":"{\"type\":\"error\",\"status\":\"failed\",\"ok\":false,\"error\":1}"}}"#
+    let anth_call = r#"{"id":"c","type":"tool_use","name":"write","input":{"type":"error","status":"failed","ok":false,"error":1}}"#
+    let chat = r#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":["# + chat_call + "]}}]}"
+    let anth = r#"{"stop_reason":"tool_use","content":["# + anth_call + "]}"
+    for proto in ["openai_chat", "anthropic_messages"] {
+        let good = if proto == "openai_chat" { chat } else { anth }
+        let parsed = parse_adapter_response_body(proto, "test", "model", good, 100)?
+        assert parsed.tool_calls.len() == 1
+        assert parsed.tool_calls[0].input_json.contains(r#""status":"failed""#)
+        for marker in [r#""type":"error""#, r#""status":"failed""#, r#""status":"error""#, r#""status":"cancelled""#, r#""status":"canceled""#, r#""status":"incomplete""#, r#""is_error":true"#, r#""success":false"#, r#""ok":false"#, r#""error":false"#, r#""type":"response","type":"response""#, r#""status":"completed","status":"completed""#, r#""ok":true,"ok":true"#, r#""success":true,"success":true"#, r#""is_error":false,"is_error":false"#, r#""error":null,"error":null"#] {
+            let root = good[..good.len() - 1] + "," + marker + "}"
+            let provider = good[..good.len() - 1] + r#", "provider":{"# + marker + "}}"
+            let nested = if proto == "openai_chat" { good.replace(r#"{"tool_calls""#, "{" + marker + r#", "tool_calls""#) } else { good.replace(r#"[{"id""#, "[{" + marker + r#", "id""#) }
+            let choice = if proto == "openai_chat" { good.replace(r#"[{"finish_reason""#, "[{" + marker + r#", "finish_reason""#) } else { nested }
+            for body in [root, provider, nested, choice] {
+                assert json_valid(body)
+                assert parse_adapter_response_body(proto, "test", "model", body, 100).is_err()
+            }
+        }
+    }
+}
+
+test "Codex JSONL rejects completed item ID reuse and deeply nested failure markers" {
+    let command = r#"{"type":"item.completed","item":{"type":"command_execution","id":"cmd","exit_code":0}}"# + "\n"
+    let message = r#"{"type":"item.completed","item":{"type":"agent_message","id":"msg","text":"ok"}}"# + "\n"
+    let finish = r#"{"type":"turn.completed","turn":{"response":{"item":{"status":"completed","ok":true,"error":null}}}}"#
+    let accepted = parse_codex_jsonl_result("codex", "model", command + message + finish, 100)?
+    assert accepted.assistant_text == "ok"
+    let start_reuse = r#"{"type":"item.started","item_id":"cmd","item":{"type":"command_execution"}}"# + "\n"
+    let update_reuse = start_reuse.replace("item.started", "item.updated")
+    for reused in [message, command, message.replace(r#""msg""#, r#""cmd""#), start_reuse, update_reuse] {
+        assert parse_codex_jsonl_result("codex", "model", command + message + reused + finish, 100) == Err("adapters: codex jsonl reuse of completed item id")
+    }
+    for marker in [r#""type":"response.failed""#, r#""type":"turn.pending""#, r#""status":"incomplete""#, r#""status":"in_progress""#, r#""is_error":true"#, r#""success":false"#, r#""ok":false"#, r#""error":{}"#] {
+        for terminal in [r#"{"type":"turn.completed","turn":{"response":{"# + marker + "}}}", r#"{"type":"turn.completed","turn":{"response":[{"item":{"turn":{"# + marker + "}}}]}}"] {
+            assert json_valid(terminal)
+            assert parse_codex_jsonl_result("codex", "model", message + terminal, 100).is_err()
+        }
     }
 }
 

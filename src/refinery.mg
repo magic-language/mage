@@ -812,15 +812,20 @@ priv fn rf_recover_staged_paths(cwd: str, scratch: str, paths: [str], before: [s
             }
         }
     }
+    rf_check_open_paths(scratch, deadline)?
+    rf_verify_parked_files(cwd, parked, paths, before, was_added, deadline)?
+    rf_check_open_paths(scratch, deadline)?
+    rf_verify_parked_files(cwd, parked, paths, before, was_added, deadline)?
+    let _ = rf_command_deadline("rm", ["-rf", "--", parked], cwd, "", deadline)?
+    return Ok()
+}
+
+priv fn rf_verify_parked_files(cwd: str, parked: str, paths: [str], before: [str], was_added: [bool], deadline: i64) -> Result<void, str> needs { clock, exec } {
     for i in 0..paths.len() {
-        if before[i] != "" {
-            if rf_file_identity(parked, cwd, paths[i], deadline)? != before[i] {
-                return Err(rf_promotion_concurrent_error(was_added[i]))
-            }
+        if before[i] != "" and rf_file_identity(parked, cwd, paths[i], deadline)? != before[i] {
+            return Err(f"{rf_promotion_concurrent_error(was_added[i])}: {parked}/{paths[i]}")
         }
     }
-    rf_check_open_paths(scratch, deadline)?
-    let _ = rf_command_deadline("rm", ["-rf", "--", parked], cwd, "", deadline)?
     return Ok()
 }
 
@@ -1209,7 +1214,50 @@ priv fn rf_cleanup_worktree(repo: str, wp: str, branch: str, q: str, budget: i64
         return Ok((path, "hard_timeout during worktree cleanup"))
     }
     let verify_batch = "expected=; n=$#; while [ \"$n\" -gt 0 ]; do [ \"$n\" -ge 3 ] || exit 1; mode=$1; oid=$2; p=./$3; shift 3; n=$((n - 3)); case $mode in 100644|100755) [ -f \"$p\" ] && [ ! -L \"$p\" ] || exit 1; set -- \"$@\" \"$p\"; expected=\"$expected\n$oid\";; 120000) [ -L \"$p\" ] || exit 1; actual=$(readlink -n -- \"$p\" | git hash-object --stdin) || exit 1; [ \"$actual\" = \"$oid\" ] || exit 1;; *) exit 1;; esac; done; [ \"$#\" -eq 0 ] && exit 0; actual=$(git hash-object --no-filters -- \"$@\") && [ \"$actual\" = \"${expected#?}\" ]"
-    let script = "wp=$1; q=$2; branch=$3; verify=$4; open_scan=$5\npresent() { [ -e \"$1\" ] || [ -L \"$1\" ]; }\nrestore() { reason=$1; if [ \"$moved\" = yes ] && present \"$q\"; then mv --no-copy -nT -- \"$q\" \"$wp\"; fi; printf '%s' \"$reason\"; exit 1; }\nif present \"$q\"; then restore existing_quarantine; fi\nif [ -n \"$wp\" ] && present \"$wp\"; then\n  [ -d \"$wp\" ] && [ ! -L \"$wp\" ] || restore quarantine_path_invalid\n  mv --no-copy -nT -- \"$wp\" \"$q\" || restore quarantine_rename_failed\n  present \"$wp\" && restore quarantine_rename_failed\n  moved=yes\n  [ -f \"$q/.git\" ] && [ ! -L \"$q/.git\" ] || restore invalid_worktree_pointer\n  status=$(cd -- \"$q\" && git --no-optional-locks -c core.fileMode=true -c core.fsmonitor=false status --porcelain --ignored=matching --untracked-files=all --ignore-submodules=none) || restore worktree_status_failed\n  [ -z \"$status\" ] || restore integration_worktree_dirty\n  flags=$(cd -- \"$q\" && git ls-files -v) || restore tracked_inventory_failed\n  if [ -n \"$flags\" ]; then\n    printf '%s\\n' \"$flags\" | grep -qv '^H '\n    [ \"$?\" -eq 1 ] || restore unsafe_tracked_index_flags\n  fi\n  (cd -- \"$q\" && { git ls-tree -r -z --format='%(objectmode)%x00%(objectname)%x00%(path)' HEAD || printf 'invalid\\0invalid\\0invalid\\0'; } | xargs -0 -r -n 300 -x sh -c \"$verify\" sh) || restore modified_tracked_file_detected\n  holder=$(sh -c \"$open_scan\" sh \"$q\" \"$PPID\") || restore open_fd_check_failed\n  [ -z \"$holder\" ] || restore \"open_fd_or_cwd: $holder\"\n  rm -rf -- \"$q\" || restore quarantine_remove_failed\n  if present \"$q\"; then restore quarantine_remove_incomplete; fi\nfi\nif [ -n \"$wp\" ] && present \"$wp\"; then restore worktree_path_reappeared; fi\ngit worktree prune --expire now || restore worktree_prune_failed\nif [ -n \"$branch\" ]; then\n  git show-ref --exists \"refs/heads/$branch\"\n  case $? in\n    0) git branch -D -- \"$branch\" >/dev/null || restore branch_delete_failed;;\n    2) ;;\n    *) restore branch_lookup_failed;;\n  esac\nfi\nexit 0"
+    let script = r#"
+wp=$1; q=$2; branch=$3; verify=$4; open_scan=$5
+present() { [ -e "$1" ] || [ -L "$1" ]; }
+restore() { reason=$1; if [ "$moved" = yes ] && present "$q"; then mv --no-copy -nT -- "$q" "$wp"; fi; printf '%s' "$reason"; exit 1; }
+check_open() {
+  holder=$(sh -c "$open_scan" sh "$q" "$$") || restore open_fd_check_failed
+  [ -z "$holder" ] || restore open_fd_or_cwd
+}
+check_status() {
+  status=$(cd -- "$q" && git --no-optional-locks -c core.fileMode=true -c core.fsmonitor=false -c core.untrackedCache=false status --porcelain --ignored=matching --untracked-files=all --ignore-submodules=none) || restore worktree_status_failed
+  [ -z "$status" ] || restore integration_worktree_dirty
+}
+if present "$q"; then restore existing_quarantine; fi
+if [ -n "$wp" ] && present "$wp"; then
+  [ -d "$wp" ] && [ ! -L "$wp" ] || restore quarantine_path_invalid
+  mv --no-copy -nT -- "$wp" "$q" || restore quarantine_rename_failed
+  present "$wp" && restore quarantine_rename_failed
+  moved=yes
+  check_open
+  [ -f "$q/.git" ] && [ ! -L "$q/.git" ] || restore invalid_worktree_pointer
+  check_status
+  flags=$(cd -- "$q" && git ls-files -v) || restore tracked_inventory_failed
+  if [ -n "$flags" ]; then
+    printf '%s\n' "$flags" | grep -qv '^H '
+    [ "$?" -eq 1 ] || restore unsafe_tracked_index_flags
+  fi
+  (cd -- "$q" && { git ls-tree -r -z --format='%(objectmode)%x00%(objectname)%x00%(path)' HEAD || printf 'invalid\0invalid\0invalid\0'; } | xargs -0 -r -n 300 -x sh -c "$verify" sh) || restore modified_tracked_file_detected
+  check_open
+  check_status
+  rm -rf -- "$q" || restore quarantine_remove_failed
+  if present "$q"; then restore quarantine_remove_incomplete; fi
+fi
+if [ -n "$wp" ] && present "$wp"; then restore worktree_path_reappeared; fi
+git worktree prune --expire now || restore worktree_prune_failed
+if [ -n "$branch" ]; then
+  git show-ref --exists "refs/heads/$branch"
+  case $? in
+    0) git branch -D -- "$branch" >/dev/null || restore branch_delete_failed;;
+    2) ;;
+    *) restore branch_lookup_failed;;
+  esac
+fi
+exit 0
+"#
     let env_map: Map<str, str> = {}
     let args = ["-c", script, "sh", wp, q, branch, verify_batch, rf_open_paths_script()]
     let outcome = exec_run_ex("sh", args, repo, env_map, "", budget)
