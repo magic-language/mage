@@ -693,13 +693,17 @@ priv fn make_turn_result(
     )
 }
 
+priv fn has_response_error(body: str) -> bool {
+    let error = j_raw_or(body, "error", "").trim()
+    return error != "" and error != "null" and j_str_or(body, "error", error).trim() != ""
+}
+
 priv fn responses_failure(body: str) -> str {
     let status = j_str_or(body, "status", "")
     if status == "failed" or status == "cancelled" or status == "incomplete" {
         return f"adapters: responses status is {status}"
     }
-    let error = j_raw_or(body, "error", "").trim()
-    if error != "" and error != "null" and j_str_or(body, "error", error).trim() != "" {
+    if has_response_error(body) {
         return "adapters: responses contains an error"
     }
     return ""
@@ -709,8 +713,12 @@ priv fn responses_error_event(kind: str) -> bool {
     return kind == "error" or kind == "response.failed" or kind == "response.cancelled" or kind == "response.incomplete"
 }
 
+priv fn has_uncompleted_status(body: str) -> bool {
+    return j_raw_or(body, "status", "") != "" and j_str_or(body, "status", "") != "completed"
+}
+
 priv fn validate_responses_status(body: str, required: bool) -> Result<void, str> {
-    if j_str_or(body, "status", "") != "completed" and (required or j_raw_or(body, "status", "") != "") {
+    if has_uncompleted_status(body) or (required and j_str_or(body, "status", "") != "completed") {
         return Err("adapters: responses status must be completed")
     }
     return Ok()
@@ -792,7 +800,7 @@ priv fn parse_responses_result(provider_name: str, model: str, body: str, elapse
     if failure != "" {
         return Err(failure)
     }
-    validate_responses_status(body, false)?
+    validate_responses_status(body, true)?
     return parse_responses_output(provider_name, model, body, elapsed_ms)
 }
 
@@ -1171,24 +1179,21 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
         return Err("adapters: codex cli jsonl output is empty")
     }
     let mut final_text = ""
-    let mut found_agent_msg = false
-    let mut parsed_lines: i64 = 0
+    let mut turn_completed = false
     let mut inp: i64 = 0
     let mut outp: i64 = 0
     let mut cached: i64 = 0
-    let mut stop_reason = "stop"
     for raw_line in trimmed.lines() {
         let line = raw_line.trim()
         if line == "" {
             continue
         }
-        if not json_valid(line) {
+        if not line.starts_with("{") or not json_valid(line) {
             let clip = if line.len() > 160 { line[..160] } else { line }
             return Err(f"adapters: unparseable codex jsonl line: {clip}")
         }
-        parsed_lines += 1
         let ev_type = j_str_or(line, "type", "")
-        if ev_type == "error" or ev_type == "turn.failed" {
+        if ev_type == "error" or ev_type == "turn.failed" or ev_type == "turn.cancelled" or ev_type == "turn.incomplete" or has_response_error(line) {
             let err_obj = j_raw_or(line, "error", "")
             let err_msg = if err_obj != "" and json_valid(err_obj) {
                 j_str_or(err_obj, "message", err_obj)
@@ -1197,7 +1202,18 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
             }
             return Err(f"adapters: codex jsonl error event: {err_msg}")
         }
+        let turn = j_raw_or(line, "turn", "")
+        let response = j_raw_or(line, "response", "")
+        if has_response_error(turn) or has_response_error(response) {
+            return Err("adapters: codex jsonl turn or response contains an error")
+        }
+        if has_uncompleted_status(line) or has_uncompleted_status(turn) or has_uncompleted_status(response) {
+            return Err("adapters: codex jsonl status must be completed when present")
+        }
         let completion = if ev_type.starts_with("response.") { completed_responses_payload(line, "")? } else { "" }
+        if turn_completed and (ev_type == "turn.started" or ev_type.starts_with("item.") or ev_type == "agent_message") {
+            return Err("adapters: codex jsonl turn activity after turn.completed")
+        }
         if ev_type == "item.completed" or ev_type == "item.updated" {
             let item_obj = j_raw_or(line, "item", "")
             if item_obj != "" and json_valid(item_obj) {
@@ -1206,11 +1222,13 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
                     let txt = extract_item_agent_text(item_obj)
                     if txt != "" {
                         final_text = txt
-                        found_agent_msg = true
                     }
                 }
             }
         } else if ev_type == "turn.completed" or completion != "" {
+            if ev_type == "turn.completed" {
+                turn_completed = true
+            }
             let usage_source = if completion == "" { line } else { completion }
             let usage_obj = j_raw_or(usage_source, "usage", "{}")
             if usage_obj != "" and json_valid(usage_obj) {
@@ -1218,19 +1236,17 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
                 outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", outp))
                 cached = clamp_usage(j_i64_or(usage_obj, "cached_input_tokens", j_i64_or(usage_obj, "cached_tokens", cached)))
             }
-            let st = j_str_or(line, "status", "")
-            if st == "incomplete" {
-                stop_reason = "length"
-            }
         } else if ev_type == "agent_message" {
             let txt = extract_item_agent_text(line)
             if txt != "" {
                 final_text = txt
-                found_agent_msg = true
             }
         }
     }
-    if parsed_lines == 0 or not found_agent_msg {
+    if not turn_completed {
+        return Err("adapters: codex jsonl stream ended before turn.completed")
+    }
+    if final_text == "" {
         return Err("adapters: codex jsonl stream contained no agent_message item")
     }
     let hit_pct = compute_openai_cache_hit_pct(inp, cached)
@@ -1238,7 +1254,7 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
         "cli_bridge",
         provider_name,
         model,
-        stop_reason,
+        "stop",
         final_text,
         [],
         TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: cached, cache_write_tokens: 0),
@@ -1246,6 +1262,39 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
         elapsed_ms,
         200
     ))
+}
+
+priv fn validate_cli_result(body: str) -> Result<void, str> {
+    if has_response_error(body) or j_raw_or(body, "is_error", "").trim() == "true" {
+        return Err("adapters: cli_bridge json output contains an error")
+    }
+    let status = j_str_or(body, "status", j_raw_or(body, "status", "")).trim().to_lower()
+    if status != "" and status != "ok" and status != "success" and status != "completed" {
+        return Err(f"adapters: cli_bridge status is {status}")
+    }
+    return Ok()
+}
+
+priv fn is_codex_jsonl_event(kind: str) -> bool {
+    return kind.starts_with("item.") or kind.starts_with("turn.") or kind.starts_with("thread.") or kind == "error" or kind == "agent_message"
+}
+
+priv fn is_responses_json(body: str) -> bool {
+    if j_str_or(body, "type", "").starts_with("response.") or j_str_or(body, "object", "") == "response" {
+        return true
+    }
+    match json_array_items(j_raw_or(body, "output", "")) {
+        Ok(items) {
+            for item in items {
+                let kind = j_str_or(item, "type", "")
+                if kind == "message" or kind == "function_call" or kind == "reasoning" or kind == "output_text" {
+                    return true
+                }
+            }
+        }
+        Err(_) {}
+    }
+    return false
 }
 
 priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: str, elapsed_ms: i64, strict_json: bool) -> Result<TurnResult, str> {
@@ -1269,44 +1318,45 @@ priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: 
         }
     }
     if json_valid(trimmed) {
+        validate_cli_result(trimmed)?
         let ev_type = j_str_or(trimmed, "type", "")
-        if ev_type.starts_with("response.") or j_str_or(trimmed, "object", "") == "response" {
-            return parse_responses_result(provider_name, model, trimmed, elapsed_ms)
-        }
-        if ev_type == "item.completed" or ev_type == "turn.completed" or ev_type == "turn.failed" or ev_type == "error" or ev_type == "agent_message" {
+        if is_codex_jsonl_event(ev_type) {
             return parse_codex_jsonl_result(provider_name, model, trimmed, elapsed_ms)
         }
-        if json_valid(j_raw_or(trimmed, "output", "notjson")) {
-            let inner = j_raw_or(trimmed, "output", "")
-            if inner != "" and inner != "notjson" {
-                let inner_trim = inner.trim()
-                if inner_trim != "" and inner_trim.starts_with("{") and inner_trim.ends_with("}") and json_valid(inner_trim) {
-                    if j_str_or(inner_trim, "type", "").starts_with("response.") or j_str_or(inner_trim, "object", "") == "response" {
-                        return parse_responses_result(provider_name, model, inner_trim, elapsed_ms)
-                    }
-                    let inner_res = parse_any_json_result(protocol, provider_name, model, inner_trim, elapsed_ms)
-                    match inner_res {
-                        Ok(r) => return Ok(r)
-                        Err(_) {}
-                    }
+        if is_responses_json(trimmed) {
+            return parse_responses_result(provider_name, model, trimmed, elapsed_ms)
+        }
+        let inner = j_raw_or(trimmed, "output", "").trim()
+        if inner != "" and json_valid(inner) {
+            if inner.starts_with("{") {
+                validate_cli_result(inner)?
+                if is_codex_jsonl_event(j_str_or(inner, "type", "")) {
+                    return parse_codex_jsonl_result(provider_name, model, inner, elapsed_ms)
                 }
-                let model_name = j_str_or(trimmed, "model", model)
-                let usage_obj = j_raw_or(trimmed, "usage", "{}")
-                let inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", j_i64_or(usage_obj, "prompt_tokens", 0)))
-                let outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", j_i64_or(usage_obj, "completion_tokens", 0)))
-                return Ok(make_turn_result(
-                    protocol,
-                    provider_name,
-                    model_name,
-                    "stop",
-                    inner_trim,
-                    [],
-                    TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: 0, cache_write_tokens: 0),
-                    0,
-                    elapsed_ms,
-                    200
-                ))
+                if is_responses_json(inner) {
+                    return parse_responses_result(provider_name, model, inner, elapsed_ms)
+                }
+                match parse_any_json_result(protocol, provider_name, model, inner, elapsed_ms) {
+                    Ok(r) => return Ok(r)
+                    Err(_) {}
+                }
             }
+            let model_name = j_str_or(trimmed, "model", model)
+            let usage_obj = j_raw_or(trimmed, "usage", "{}")
+            let inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", j_i64_or(usage_obj, "prompt_tokens", 0)))
+            let outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", j_i64_or(usage_obj, "completion_tokens", 0)))
+            return Ok(make_turn_result(
+                protocol,
+                provider_name,
+                model_name,
+                "stop",
+                inner,
+                [],
+                TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: 0, cache_write_tokens: 0),
+                0,
+                elapsed_ms,
+                200
+            ))
         }
         match parse_any_json_result(protocol, provider_name, model, trimmed, elapsed_ms) {
             Ok(r) {
