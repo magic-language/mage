@@ -1870,15 +1870,17 @@ test "e2e v033 P1-2: non-ASCII and space filenames hashed cleanly, failed git st
     }
     let big_path = f"{gdir}/multi_chunk.bin"
     fs_write_bytes(big_path, big_bytes)?
-    let bh1 = hash_file_bytes_sha256(big_path)
-    assert bh1 != "unreadable"
+    let bh1 = hash_file_bytes_sha256(big_path)?
     assert bh1.len() == 64
     let (_, gt1) = capture_worktree_rev(gdir, true, 0)
     big_bytes[139999] = u8((i64(big_bytes[139999]) + 1) % 256)
     fs_write_bytes(big_path, big_bytes)?
-    let bh2 = hash_file_bytes_sha256(big_path)
-    assert bh2 != "unreadable"
+    let bh2 = hash_file_bytes_sha256(big_path)?
     assert bh1 != bh2
+    match hash_file_bytes_sha256(f"{gdir}/definitely_missing_file.bin") {
+        Ok(_) { assert false }
+        Err(_) {}
+    }
     let (_, gt2) = capture_worktree_rev(gdir, true, 0)
     assert gt1 != gt2
 

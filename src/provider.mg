@@ -50,7 +50,7 @@ struct OpenAiStreamAcc {
     text_parts: [str]
     tc_ids: [str]
     tc_names: [str]
-    tc_args: [str]
+    tc_arg_parts: [[str]]
     stop_reason: str
     saw_done: bool
     saw_finish_reason: bool
@@ -424,7 +424,7 @@ fn openai_stream_acc_new() -> OpenAiStreamAcc {
         text_parts: [],
         tc_ids: [],
         tc_names: [],
-        tc_args: [],
+        tc_arg_parts: [],
         stop_reason: "",
         saw_done: false,
         saw_finish_reason: false,
@@ -580,7 +580,8 @@ fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bo
                                                     while acc.tc_ids.len() <= idx {
                                                         acc.tc_ids.push("")
                                                         acc.tc_names.push("")
-                                                        acc.tc_args.push("")
+                                                        let mut empty_frags: [str] = []
+                                                        acc.tc_arg_parts.push(empty_frags)
                                                     }
                                                     match json_get_str(tc, "id") {
                                                         Ok(id) {
@@ -605,7 +606,9 @@ fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bo
                                                             match json_get_str(fobj, "arguments") {
                                                                 Ok(ag) {
                                                                     if ag != "" {
-                                                                        acc.tc_args[idx] = acc.tc_args[idx] + ag
+                                                                        let mut frags = acc.tc_arg_parts[idx]
+                                                                        frags.push(ag)
+                                                                        acc.tc_arg_parts[idx] = frags
                                                                         got_token = true
                                                                     }
                                                                 }
@@ -672,7 +675,8 @@ fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, 
         let nm = acc.tc_names[i]
         if nm != "" {
             let cid = if acc.tc_ids[i] != "" { acc.tc_ids[i] } else { f"call_{i}" }
-            let raw_args = if acc.tc_args[i] != "" { acc.tc_args[i] } else { "{}" }
+            let joined_args = str_join(acc.tc_arg_parts[i], "")
+            let raw_args = if joined_args != "" { joined_args } else { "{}" }
             if not json_valid(raw_args) {
                 if acc.stop_reason == "length" {
                     truncated_tc = true

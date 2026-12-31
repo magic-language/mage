@@ -1127,10 +1127,6 @@ priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: 
     ))
 }
 
-priv fn parse_cli_result(protocol: str, provider_name: str, model: str, raw: str, elapsed_ms: i64) -> Result<TurnResult, str> {
-    return parse_cli_result_ex(protocol, provider_name, model, raw, elapsed_ms, false)
-}
-
 priv fn parse_any_json_result(protocol: str, provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
     match json_get_raw(body, "choices") {
         Ok(_c) {

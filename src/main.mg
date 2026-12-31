@@ -1396,10 +1396,6 @@ priv fn git_exec(repo_dir: str, git_args: [str], timeout_ms: i64) -> Result<(i64
     return exec_run_ex("git", git_args, repo_dir, env_map, "", timeout_ms)
 }
 
-priv fn strip_quotes(raw: str) -> str {
-    return unquote_git_path(raw.trim())
-}
-
 priv fn is_worker_mage_runtime_untracked(path: str) -> bool {
     if is_allowed_mage_untracked_path(path) {
         return true
@@ -1808,184 +1804,6 @@ priv fn watchdog_ticker_loop(
     }
 }
 
-priv fn run_peer_review_check(
-    task_id: str,
-    worker_id: str,
-    cycle: i64,
-    api_url: str,
-    api_key: str,
-    model: str,
-    wt_path: str,
-    base_sha: str,
-    task_summary: str,
-    owned_files: [str],
-    budget_wait_ms: i64,
-    coord: Mutex<Coordinator>,
-    wd: Mutex<WatchdogState>,
-    trace_handle: TraceHandle
-) -> PeerReviewOutcome needs { fs, net, exec, clock } {
-    let (df_rc, df_out, df_err) = match git_exec(wt_path, ["diff", f"{base_sha}..HEAD"], 15000) {
-        Ok(t) => t
-        Err(e) => return peer_review_error_outcome(f"peer_review git diff error: {e}", 0, true, 0, 0)
-    }
-    if df_rc != 0 {
-        return peer_review_error_outcome(f"peer_review git diff failed (rc={df_rc}): {df_err.trim()}", 0, true, 0, 0)
-    }
-    if df_out.trim() == "" {
-        return PeerReviewOutcome(
-            ok: true,
-            verdict: PeerReviewVerdict(verdict: "approve", approve: true, partial_review: false, reason: "empty diff", issues: []),
-            error_msg: "",
-            cost_micro_usd: 0,
-            pricing_known: true,
-            turns_charged: 0,
-            unknown_cost_turns: 0
-        )
-    }
-    let sys_prompt = peer_review_system_prompt()
-    let (user_prompt, is_partial) = build_peer_review_user_prompt_ex(task_summary, owned_files, df_out)
-    let review_route = default_single_route(api_url, "", model)
-    let review_bmode = parse_billing_mode(review_route.billing_mode)
-    let ctx_chars = clamp(sys_prompt.len() + user_prompt.len(), 0, 100000000)
-    let review_max_tokens: i64 = 16384
-    let (want_hold, _) = estimate_worst_case_route_micro_usd(review_route, ctx_chars, review_max_tokens)
-
-    let mut total_cost: i64 = 0
-    let mut all_known = true
-    let mut turns_charged: i64 = 0
-    let mut unk_turns: i64 = 0
-    let mut rev_attempt: i64 = 1
-    while rev_attempt <= 2 {
-        let t0 = now_ms()
-        let (lease, _, _) = match coord_acquire_provider_turn_for_mode(coord, review_bmode, want_hold, budget_wait_ms) {
-            Ok(tup) => tup
-            Err(e) => return peer_review_error_outcome(e, total_cost, all_known, turns_charged, unk_turns)
-        }
-        let ignored = watchdog_get_openrouter_ignored_providers(wd, now_ms())
-        let call_res = call_provider_raw_chat(api_url, api_key, model, sys_prompt, user_prompt, review_max_tokens, 90000, ignored)
-        match call_res {
-            Err(pe) {
-                if pe.confirmed_pre_gen {
-                    let _ = coord_refund_provider_turn(coord, move lease)
-                } else {
-                    let _ = coord_settle_provider_turn_ex(coord, move lease, 0, true)
-                }
-                match watchdog_record_provider_err(wd, pe.provider_name, pe.message, now_ms()) {
-                    Some(why) {
-                        trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "provider_circuit_breaker", f"excluded provider={pe.provider_name}: {why}")
-                    }
-                    None {}
-                }
-                let t1 = now_ms()
-                trace_emit_peer_review(trace_handle, task_id, worker_id, cycle, "error", pe.message, 1, t0, t1, max(t1 - t0, 1), 0, model, pe.provider_name)
-                let retryable = pe.kind == "retryable_rate_limit" or pe.kind == "retryable_server" or pe.kind == "ambiguous_transport"
-                if retryable and rev_attempt < 2 {
-                    sleep_ms(deterministic_backoff_ms(worker_id, cycle, rev_attempt, pe.retry_after_ms))
-                    rev_attempt += 1
-                    continue
-                }
-                return peer_review_error_outcome(f"peer_review provider error: {pe.kind}: {pe.message}", total_cost, all_known, turns_charged, unk_turns)
-            }
-            Ok(r) {
-                let u = r.usage
-                let safe_in = clamp(u.input_tokens, 0, 100000000)
-                let safe_out = clamp(u.output_tokens, 0, 100000000)
-                let safe_cr = clamp(u.cache_read_tokens, 0, 100000000)
-                let safe_cw = clamp(u.cache_write_tokens, 0, 100000000)
-                let charge = compute_turn_charge(review_bmode, review_route.provider, model, safe_in, safe_out, safe_cr, safe_cw)
-                let review_micro = charge.cost_micro_usd
-                total_cost += review_micro
-                turns_charged += 1
-                if not charge.pricing_known {
-                    all_known = false
-                    unk_turns += 1
-                }
-                let _ = coord_settle_provider_turn_ex(coord, move lease, review_micro, false)
-                let eff_ttft = if r.was_streamed { r.ttft_ms } else { 0 }
-                match watchdog_record_provider_ok(wd, r.provider_name, eff_ttft, r.decode_tps, safe_out, now_ms()) {
-                    Some(why) {
-                        trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "provider_circuit_breaker", f"excluded provider={r.provider_name}: {why}")
-                    }
-                    None {}
-                }
-                let t1 = now_ms()
-                let lat = max(t1 - t0, 1)
-                let low_stop = r.stop_reason.trim().to_lower()
-                if low_stop == "length" or low_stop == "max_tokens" or low_stop == "incomplete" {
-                    trace_emit_peer_review(
-                        trace_handle,
-                        task_id,
-                        worker_id,
-                        cycle,
-                        "error",
-                        f"peer_review_truncated: stop_reason={r.stop_reason}",
-                        1,
-                        t0,
-                        t1,
-                        lat,
-                        review_micro,
-                        model,
-                        r.provider_name
-                    )
-                    return peer_review_error_outcome(f"peer_review_truncated: stop_reason={r.stop_reason}", total_cost, all_known, turns_charged, unk_turns)
-                }
-                match parse_peer_review_verdict_ex(r.assistant_text, is_partial) {
-                    Ok(v) {
-                        trace_emit_peer_review(
-                            trace_handle,
-                            task_id,
-                            worker_id,
-                            cycle,
-                            v.verdict,
-                            v.reason,
-                            v.issues.len(),
-                            t0,
-                            t1,
-                            lat,
-                            review_micro,
-                            model,
-                            r.provider_name
-                        )
-                        return PeerReviewOutcome(
-                            ok: true,
-                            verdict: v,
-                            error_msg: "",
-                            cost_micro_usd: total_cost,
-                            pricing_known: all_known,
-                            turns_charged: turns_charged,
-                            unknown_cost_turns: unk_turns
-                        )
-                    }
-                    Err(perr) {
-                        trace_emit_peer_review(
-                            trace_handle,
-                            task_id,
-                            worker_id,
-                            cycle,
-                            "error",
-                            perr,
-                            1,
-                            t0,
-                            t1,
-                            lat,
-                            review_micro,
-                            model,
-                            r.provider_name
-                        )
-                        if rev_attempt < 2 {
-                            sleep_ms(deterministic_backoff_ms(worker_id, cycle, rev_attempt, 0))
-                            rev_attempt += 1
-                            continue
-                        }
-                        return peer_review_error_outcome(f"peer_review_invalid_json: {perr}", total_cost, all_known, turns_charged, unk_turns)
-                    }
-                }
-            }
-        }
-    }
-    return peer_review_error_outcome("peer_review: exhausted attempts", total_cost, all_known, turns_charged, unk_turns)
-}
-
 fn run_peer_review_check_route(
     task_id: str,
     worker_id: str,
@@ -2184,13 +2002,13 @@ fn run_peer_review_check_route(
     }
 }
 
-fn hash_file_bytes_sha256(full_path: str) -> str needs { fs } {
+fn hash_file_bytes_sha256(full_path: str) -> Result<str, str> needs { fs } {
     let file_size = match fs_stat_size(full_path) {
         Ok(sz) => sz
-        Err(_) => return "unreadable"
+        Err(e) => return Err(f"rev_error:hash_failed:{full_path}")
     }
     if file_size < 0 {
-        return "unreadable"
+        return Err(f"rev_error:hash_failed:{full_path}")
     }
     let f = fs_open_read(full_path)
     defer fs_close(f)
@@ -2202,7 +2020,7 @@ fn hash_file_bytes_sha256(full_path: str) -> str needs { fs } {
         match fs_pread(f, offset, want) {
             Ok(chunk) {
                 if chunk.len() == 0 {
-                    break
+                    return Err(f"rev_error:hash_failed:{full_path}")
                 }
                 let mut combined: [u8] = []
                 for b in acc {
@@ -2214,10 +2032,10 @@ fn hash_file_bytes_sha256(full_path: str) -> str needs { fs } {
                 acc = sha256_bytes(combined)
                 offset += chunk.len()
             }
-            Err(_) => return "unreadable"
+            Err(_) => return Err(f"rev_error:hash_failed:{full_path}")
         }
     }
-    return hex_encode(acc)
+    return Ok(hex_encode(acc))
 }
 
 priv fn sort_str_list(xs: [str]) -> [str] {
@@ -2239,7 +2057,7 @@ priv fn sort_str_list(xs: [str]) -> [str] {
     return out
 }
 
-priv fn hash_untracked_files_from_status(workdir: str, status_raw: str) -> str needs { fs } {
+priv fn hash_untracked_files_from_status(workdir: str, status_raw: str) -> Result<str, str> needs { fs } {
     let mut acc = sha256_hex("untracked_v2")
     for line in status_raw.lines() {
         if line.len() >= 4 and line.starts_with("?? ") {
@@ -2250,18 +2068,21 @@ priv fn hash_untracked_files_from_status(workdir: str, status_raw: str) -> str n
             match safe_resolve_path(workdir, rel) {
                 Ok(full) {
                     if not fs_is_dir(full) {
-                        let fh = hash_file_bytes_sha256(full)
+                        let fh = match hash_file_bytes_sha256(full) {
+                            Ok(h) => h
+                            Err(e) => return Err(e)
+                        }
                         acc = sha256_hex(f"{acc}\n{rel}={fh}")
                     }
                 }
-                Err(_) {}
+                Err(_) => return Err(f"rev_error:hash_failed:{rel}")
             }
         }
     }
-    return acc
+    return Ok(acc)
 }
 
-priv fn hash_nogit_workspace(workdir: str) -> str needs { fs } {
+priv fn hash_nogit_workspace(workdir: str) -> Result<str, str> needs { fs } {
     let mut acc = sha256_hex("nogit_v2")
     let mut stack: [str] = [""]
     while stack.len() > 0 {
@@ -2271,7 +2092,7 @@ priv fn hash_nogit_workspace(workdir: str) -> str needs { fs } {
         let cur_full = if cur_rel == "" { workdir } else { f"{workdir}/{cur_rel}" }
         let raw_entries = match fs_list_dir(cur_full) {
             Ok(xs) => xs
-            Err(_) => continue
+            Err(_) => return Err(f"rev_error:hash_failed:{cur_full}")
         }
         let entries = sort_str_list(raw_entries)
         let mut subdirs: [str] = []
@@ -2284,7 +2105,10 @@ priv fn hash_nogit_workspace(workdir: str) -> str needs { fs } {
             if fs_is_dir(child_full) {
                 subdirs.push(child_rel)
             } else {
-                let fh = hash_file_bytes_sha256(child_full)
+                let fh = match hash_file_bytes_sha256(child_full) {
+                    Ok(h) => h
+                    Err(e) => return Err(e)
+                }
                 acc = sha256_hex(f"{acc}\n{child_rel}={fh}")
             }
         }
@@ -2294,12 +2118,15 @@ priv fn hash_nogit_workspace(workdir: str) -> str needs { fs } {
             k -= 1
         }
     }
-    return acc[..24]
+    return Ok(acc[..24])
 }
 
 fn capture_worktree_rev(workdir: str, has_git: bool, _mut_counter: i64) -> (str, str) needs { fs, exec } {
     if not has_git {
-        let h = hash_nogit_workspace(workdir)
+        let h = match hash_nogit_workspace(workdir) {
+            Ok(v) => v
+            Err(e) => return ("rev_error", e)
+        }
         return ("nogit", h)
     }
     let status = match git_exec(workdir, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"], 5000) {
@@ -2376,7 +2203,10 @@ fn capture_worktree_rev(workdir: str, has_git: bool, _mut_counter: i64) -> (str,
         }
         Err(e) => return ("rev_error", f"rev_error:git_diff_cached_exec:{sha256_hex(e)[..12]}")
     }
-    let untracked_h = hash_untracked_files_from_status(workdir, status)
+    let untracked_h = match hash_untracked_files_from_status(workdir, status) {
+        Ok(v) => v
+        Err(e) => return ("rev_error", e)
+    }
     let rev_tree = sha256_hex(f"{head}|{tree}|{status}|{diff_head}|{diff_c}|{untracked_h}")[..24]
     return (head, rev_tree)
 }
@@ -2913,8 +2743,24 @@ fn run_agent_worker_wd(
         let mut did_submit = false
         let mut doom_escalated = false
         let mut turn_mutated = false
-        let mut turn_check_ok = false
         let mut turn_test_passes: i64 = cur_rev_test_passes
+        let mut batch_mutates_after: [bool] = []
+        let mut sm_i: i64 = 0
+        while sm_i < resp.tool_calls.len() {
+            batch_mutates_after.push(false)
+            sm_i += 1
+        }
+        let mut mut_seen_after = false
+        let mut sm_j = resp.tool_calls.len() - 1
+        while sm_j >= 0 {
+            batch_mutates_after[sm_j] = mut_seen_after
+            let sm_tc = resp.tool_calls[sm_j]
+            let sm_name = sm_tc.name
+            if (sm_name == "edit" or sm_name == "edit_file" or sm_name == "write" or sm_name == "write_file") and outcomes[sm_j].ok and not is_noop_mutation_output(outcomes[sm_j].output) {
+                mut_seen_after = true
+            }
+            sm_j -= 1
+        }
 
         let mut ti: i64 = 0
         while ti < resp.tool_calls.len() {
@@ -2987,7 +2833,6 @@ fn run_agent_worker_wd(
                     cur_rev_test_passes = -1
                     let (mut_h, mut_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
                     if oc.ran_check and oc.check_ok {
-                        turn_check_ok = true
                         cur_rev_evidence = RevisionEvidence(
                             task_id: task_id,
                             tree_sha: mut_t,
@@ -2999,7 +2844,6 @@ fn run_agent_worker_wd(
                             checked_at_ms: now_ms()
                         )
                     } else {
-                        turn_check_ok = false
                         cur_rev_evidence = RevisionEvidence(
                             task_id: task_id,
                             tree_sha: "",
@@ -3102,7 +2946,6 @@ fn run_agent_worker_wd(
                     first_mutation_turn = turns_done
                 }
                 turn_mutated = true
-                turn_check_ok = false
                 cur_rev_evidence = RevisionEvidence(
                     task_id: task_id,
                     tree_sha: "",
@@ -3124,7 +2967,7 @@ fn run_agent_worker_wd(
 
         if accepted_mutations > 0 or turn_test_passes > best_test_pass_count {
             let (cur_h, cur_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
-            let rev_check_ok = turn_check_ok or evidence_matches_rev(cur_rev_evidence, cur_h, cur_t)
+            let rev_check_ok = evidence_matches_rev(cur_rev_evidence, cur_h, cur_t)
             let safe_prev_t = max(best_test_pass_count, -1)
             let safe_new_t = max(turn_test_passes, -1)
             let safe_prev_m = max(best_mutations, 0)
@@ -3410,44 +3253,6 @@ priv fn configure_repo_magic_merge(repo_dir: str) -> Result<(str, str), str> nee
 priv fn remove_dir_recursive(path: str) needs { exec } {
     let env_map: Map<str, str> = {}
     let _ = exec_run_ex("rm", ["-rf", path], "/tmp", env_map, "", 15000)
-}
-
-priv fn checked_refinery_rollback(repo_dir: str, pre_merge_sha: str) -> Result<void, str> needs { exec } {
-    match git_exec(repo_dir, ["rev-parse", "-q", "--verify", "MERGE_HEAD"], 5000) {
-        Ok(mh_tup) {
-            let (mh_rc, _, _) = mh_tup
-            if mh_rc == 0 {
-                let _ = git_exec(repo_dir, ["merge", "--abort"], 15000)
-            }
-        }
-        Err(_) {}
-    }
-
-    let (rst_rc, _, rst_err) = git_exec(repo_dir, ["reset", "--hard", pre_merge_sha], 15000)?
-    if rst_rc != 0 {
-        return Err(f"rollback git reset --hard {pre_merge_sha} failed (rc={rst_rc}): {rst_err.trim()}")
-    }
-    let (cln_rc, _, cln_err) = git_exec(repo_dir, ["clean", "-fd"], 15000)?
-    if cln_rc != 0 {
-        return Err(f"rollback git clean -fd failed (rc={cln_rc}): {cln_err.trim()}")
-    }
-
-    let (hd_rc, hd_out, hd_err) = git_exec(repo_dir, ["rev-parse", "HEAD"], 10000)?
-    if hd_rc != 0 {
-        return Err(f"rollback verify rev-parse HEAD failed: {hd_err.trim()}")
-    }
-    let actual_sha = hd_out.trim()
-    if actual_sha != pre_merge_sha {
-        return Err(f"rollback verify HEAD mismatch: expected={pre_merge_sha} actual={actual_sha}")
-    }
-    let (st_rc, st_out, st_err) = git_exec(repo_dir, ["status", "--porcelain"], 10000)?
-    if st_rc != 0 {
-        return Err(f"rollback verify git status failed: {st_err.trim()}")
-    }
-    if st_out.trim() != "" {
-        return Err(f"rollback verify checkout still dirty: {st_out.trim()}")
-    }
-    return Ok()
 }
 
 priv fn write_preserved_error_summary(
@@ -7454,44 +7259,6 @@ fn execute_session_prompt_ex(
     return Ok((summary, rr, history_out))
 }
 
-priv fn execute_session_prompt(
-    prompt: str,
-    repo_dir: str,
-    route: ModelRoute,
-    api_key_override: str,
-    vplan: VerifyPlan,
-    explicit_verify: bool,
-    mode: SessionMode,
-    max_workers: i64,
-    max_turns: i64,
-    budget_micro: i64,
-    compact_pct: i64,
-    trace_path: str,
-    history_in: [CanonicalMessage]
-) -> Result<(SessionSummary, RunResult, [CanonicalMessage]), str> needs { fs, net, exec, env, clock, async, rand } {
-    let empty_files: [str] = []
-    let plan = build_execution_plan(prompt, empty_files, max_workers, session_mode_str(mode), mode == SessionMode.Repair)
-    let mut job_reg = job_registry_new(f"{repo_dir}/.mage/jobs")
-    return execute_session_prompt_ex(
-        prompt,
-        repo_dir,
-        empty_mage_config(),
-        route,
-        api_key_override,
-        vplan,
-        explicit_verify,
-        plan,
-        max_workers,
-        max_turns,
-        budget_micro,
-        compact_pct,
-        trace_path,
-        history_in,
-        mut job_reg,
-        true
-    )
-}
-
 priv fn cmd_session(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async, rand } {
     let (intent, config_path, trace_path, api_url_override, api_key_override, model_override, route_name) = parse_session_args(argv)?
     if intent.help_requested {
@@ -7688,7 +7455,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
 }
 
 fn usage() needs { io } {
-    print("mage v0.3.3 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.3.6 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
