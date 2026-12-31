@@ -107,7 +107,8 @@ priv fn deadline_test_repo(dir: str) -> Result<str, str> needs { fs, exec } {
     let _ = deadline_test_git(dir, ["config", "user.name", "Test"])?
     let _ = deadline_test_git(dir, ["config", "user.email", "test@local"])?
     fs_write_text(f"{dir}/val.txt", "broken\n")?
-    let _ = deadline_test_git(dir, ["add", "val.txt"])?
+    fs_write_text(f"{dir}/.gitignore", "local.secret\n.mage/\n")?
+    let _ = deadline_test_git(dir, ["add", "val.txt", ".gitignore"])?
     let _ = deadline_test_git(dir, ["commit", "-m", "init"])?
     return deadline_test_git(dir, ["rev-parse", "HEAD"])
 }
@@ -139,51 +140,101 @@ priv fn deadline_test_server(srv: i64, slow_cmd: str) -> Result<i64, str> needs 
     return Ok(requests)
 }
 
-priv fn deadline_delegate_probe(root: str, dir: str, url: str) -> str {
+priv fn deadline_delegate_probe(dir: str, url: str, timeout_ms: i64) -> str {
     let spec = json_escape(r#"{"tasks":[{"id":"slow","prompt":"Fix val.txt","owned_files":["val.txt"]}]}"#)
-    return f"import {root}/src/main as app\nimport {root}/src/config\nimport {root}/src/coordinator\nimport {root}/src/watchdog\nimport {root}/src/trace\nfn main() -> Result<i64, str> needs {{ io, fs, exec, net, env, clock, async, rand }} {{\n    let route = default_single_route({json_escape(url)}, \"\", \"gpt-4o-mini\")\n    let coord = coordinator_new(500000, 20, 1, 1, 1)?\n    let wd = watchdog_new(now_ms(), 1, [], 90000, 180000)\n    let trace = trace_new_with_run_id(\"\", \"deadline_delegate\", now_ms())?\n    let start = now_ms()\n    let summary = app.execute_delegate_tool({json_escape(dir)}, {spec}, route, false, route, \"test-key\", \"\", 1, 80, coord, wd, trace, start + 1000)?\n    print(f\"tasks_merged={{summary.tasks_merged}} {{summary.output}}\")\n    if now_ms() - start >= 4000 {{ return Err(\"child command outlived the parent deadline\") }}\n    return Ok(0)\n}}\n"
+    return f"import ../src/main as app\nimport ../src/config\nimport ../src/coordinator\nimport ../src/watchdog\nimport ../src/trace\nfn main() -> Result<i64, str> needs {{ io, fs, exec, net, env, clock, async, rand }} {{\n    let route = default_single_route({json_escape(url)}, \"\", \"gpt-4o-mini\")\n    let coord = coordinator_new(500000, 20, 1, 1, 1)?\n    let wd = watchdog_new(now_ms(), 1, [], 90000, 180000)\n    let trace = trace_new_with_run_id(\"\", \"deadline_delegate\", now_ms())?\n    let start = now_ms()\n    let summary = app.execute_delegate_tool({json_escape(dir)}, {spec}, route, false, route, \"test-key\", \"\", 1, 80, coord, wd, trace, start + {timeout_ms})?\n    print(f\"tasks_merged={{summary.tasks_merged}} {{summary.output}}\")\n    if now_ms() - start >= {timeout_ms} + 2500 {{ return Err(\"child command outlived the parent deadline\") }}\n    return Ok(0)\n}}\n"
 }
 
 test "v058 P1 delegation stops a slow child at the one second parent deadline" with fs, exec, net, env, async, rand {
-    let scratch = f"/tmp/mage_deadline_delegate_{rand_u64()}"
+    let _ = check_deadline_delegate(false)?
+}
+
+priv fn check_deadline_delegate(preserve: bool) -> Result<i64, str> needs { fs, exec, net, env, async, rand } {
+    let scratch = f"/tmp/mage_deadline_delegate.1{rand_u64()}"
     let dir = f"{scratch}/repo"
     let base = deadline_test_repo(dir)?
     let marker = f"{scratch}/child-started"
+    if preserve {
+        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; esac")?
+    }
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
     let port = http_local_port(srv)?
     let host = "http:" + "/" + "/127.0.0.1"
     let root = deadline_test_git(".", ["rev-parse", "--show-toplevel"])?
-    let probe = f"{scratch}/deadline_probe.mg"
-    fs_write_text(probe, deadline_delegate_probe(root, dir, f"{host}:{port}/v1/chat/completions"))?
+    fs_mkdir_all(f"{scratch}/probes")?
+    let (copy_rc, _, copy_err) = exec_run("cp", ["-R", f"{root}/src", f"{scratch}/src"], scratch, 5000)?
+    if copy_rc != 0 { return Err(copy_err) }
+    let probe = f"{scratch}/probes/deadline_probe.mg"
+    fs_write_text(probe, deadline_delegate_probe(dir, f"{host}:{port}/v1/chat/completions", if preserve { 10000 } else { 1000 }))?
     let magic = resolve_magic_bin()
     let mut result: Result<(i64, str, str), str> = Err("not run")
+    let child_cmd = if preserve { "" } else { f"touch {marker}; exec sleep 5" }
     scope {
-        spawn deadline_test_server(srv, f"touch {marker}; exec sleep 5")
-        result = exec_run(magic, ["run", probe], root, 15000)
+        spawn deadline_test_server(srv, child_cmd)
+        result = exec_run(magic, ["run", probe], scratch, 15000)
         let _ = http_get(f"{host}:{port}/shutdown")
     }
     let (rc, out, err) = result?
     let checked: Result<i64, str> = if rc == 0 { Ok(rc) } else { Err(f"delegation probe failed: {out} {err}") }
     let _ = checked?
     assert fs_exists(marker)?
-    assert out.contains("tasks_merged=0")
-    assert out.contains("hard_timeout")
-    assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
+    if preserve {
+        assert out.contains("tasks_merged=1")
+        assert out.contains("merged=true")
+        assert_preservation_note(dir, marker, out)?
+        assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    } else {
+        assert out.contains("tasks_merged=0")
+        assert out.contains("hard_timeout")
+        assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
+    }
     let _ = exec_run("rm", ["-rf", scratch], "/tmp", 5000)
+    return Ok(0)
 }
 
-priv fn check_repair_deadline(slow_oracle: bool) -> Result<i64, str> needs { fs, exec, net, env, async, rand } {
+priv fn install_deadline_hook(dir: str, cmd: str) -> Result<void, str> needs { fs, exec } {
+    let hook = f"{dir}/.git/hooks/post-checkout"
+    fs_write_text(hook, f"#!/bin/sh\n{cmd}\n")?
+    let (rc, _, error) = exec_run("chmod", ["+x", hook], dir, 5000)?
+    if rc != 0 { return Err(error) }
+    return Ok()
+}
+
+priv fn assert_preservation_note(dir: str, marker: str, out: str) -> Result<void, str> needs { fs, exec } {
+    let path = fs_read_text(marker)?.trim()
+    assert path.starts_with("/tmp/mage_refinery_")
+    assert out.contains(f"[preserved integration_worktree={path}]")
+    assert fs_read_text(f"{path}/local.secret")? == "keep\n"
+    let _ = deadline_test_git(dir, ["worktree", "remove", "--force", path])?
+    return Ok()
+}
+
+test "v058 P0 delegation reports the preserved integration worktree on merge success" with fs, exec, net, env, async, rand {
+    let _ = check_deadline_delegate(true)?
+}
+
+priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exec, net, env, async, rand } {
     let scratch = f"/tmp/mage_deadline_repair_{rand_u64()}"
     let dir = f"{scratch}/repo"
     let base = deadline_test_repo(dir)?
     let oracle = f"{scratch}/oracle.sh"
     let marker = f"{scratch}/evaluation-started"
-    let delay = if slow_oracle { f"touch {marker}; sleep 5; " } else { "" }
+    let finished = f"{scratch}/evaluation-finished"
+    let delay = if scenario == "oracle" { f"touch {marker}; sleep 5; " } else { "" }
+    let baseline_delay = if scenario == "baseline" { "sleep 1.2; " } else { "" }
     let passing = r#"{"score":1,"total":1,"holdout_score":1,"holdout_total":1,"passing_fixtures":["f1"],"clusters":[]}"#
     let failing = r#"{"score":0,"total":1,"holdout_score":0,"holdout_total":1,"passing_fixtures":[],"clusters":[{"id":"c1","summary":"Fix val.txt","files":["val.txt"]}]}"#
-    fs_write_text(oracle, f"if grep -q fixed val.txt; then {delay}printf '%s\\n' '{passing}'; else printf '%s\\n' '{failing}'; fi\n")?
-    let verify_cmd = if slow_oracle { "true" } else { f"touch {marker}; exec sleep 5" }
+    fs_write_text(oracle, f"if grep -q fixed val.txt; then {delay}printf '%s\\n' '{passing}'; else {baseline_delay}printf '%s\\n' '{failing}'; fi\n")?
+    let mut verify_cmd = "true"
+    if scenario == "verify" { verify_cmd = f"touch {marker}; exec sleep 5" }
+    if scenario == "baseline" { verify_cmd = f"touch {marker}; exec sleep 1.15" }
+    if scenario == "integration" {
+        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret; sleep 4; touch {finished};; esac")?
+    }
+    if scenario == "preserve" {
+        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; esac")?
+    }
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
     let port = http_local_port(srv)?
@@ -191,29 +242,109 @@ priv fn check_repair_deadline(slow_oracle: bool) -> Result<i64, str> needs { fs,
     let url = f"{host}:{port}/v1/chat/completions"
     let root = deadline_test_git(".", ["rev-parse", "--show-toplevel"])?
     let magic = resolve_magic_bin()
-    let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": "2"}
+    let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": if scenario == "preserve" { "10" } else { "2" }}
     let mut result: Result<(i64, str, str), str> = Err("not run")
     scope {
         spawn deadline_test_server(srv, "")
-        result = exec_run_ex(magic, ["run", "src/main.mg", "--", "repair", "--repo", dir, "--oracle-cmd", f"sh {oracle}", "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--max-waves", "1", "--workers", "1", "--verify-cmd", verify_cmd, "--watchdog-ms", "10"], root, vars, "", 18000)
+        result = exec_run_ex(magic, ["run", "src/main.mg", "--", "repair", "--repo", dir, "--oracle-cmd", f"sh {oracle}", "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--max-waves", "2", "--workers", "1", "--verify-cmd", verify_cmd, "--watchdog-ms", "10"], root, vars, "", 18000)
         let _ = http_get(f"{host}:{port}/shutdown")
     }
     let (rc, out, err) = result?
-    if not out.contains("hard_timeout") { return Err(f"repair did not report hard_timeout: {out} {err}") }
-    assert rc != 0
-    assert fs_exists(marker)?
-    assert out.contains("\"failure_phase\":\"hard_timeout\"")
-    assert out.contains("\"merges_ok\":0")
-    assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
-    assert fs_read_text(f"{dir}/val.txt")? == "broken\n"
+    if scenario == "preserve" {
+        if rc != 0 { return Err(f"repair did not merge: {out} {err}") }
+        assert out.contains("\"merges_ok\":1")
+        assert_preservation_note(dir, marker, out)?
+        assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    } else {
+        if not out.contains("hard_timeout") { return Err(f"repair did not report hard_timeout: {out} {err}") }
+        assert rc != 0
+        assert fs_exists(marker)?
+        assert out.contains("\"failure_phase\":\"hard_timeout\"")
+        assert out.contains("\"merges_ok\":0")
+        assert out.contains("\"waves_run\":1")
+        assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
+        assert fs_read_text(f"{dir}/val.txt")? == "broken\n"
+        if scenario == "integration" {
+            assert not fs_exists(finished)?
+            assert_preservation_note(dir, marker, out)?
+        }
+    }
     let _ = exec_run("rm", ["-rf", scratch], "/tmp", 5000)
     return Ok(0)
 }
 
 test "v058 P1 repair never promotes after a slow verifier exceeds the hard deadline" with fs, exec, net, env, async, rand {
-    let _ = check_repair_deadline(false)?
+    let _ = check_repair_deadline("verify")?
 }
 
 test "v058 P1 repair never promotes after a slow oracle exceeds the hard deadline" with fs, exec, net, env, async, rand {
-    let _ = check_repair_deadline(true)?
+    let _ = check_repair_deadline("oracle")?
+}
+
+test "v058 P1 repair baseline and verifier share one deadline across waves" with fs, exec, net, env, async, rand {
+    let _ = check_repair_deadline("baseline")?
+}
+
+test "v058 P1 repair stops a four second integration checkout hook and reports preserved data" with fs, exec, net, env, async, rand {
+    let _ = check_repair_deadline("integration")?
+}
+
+test "v058 P0 repair reports the preserved integration worktree on merge success" with fs, exec, net, env, async, rand {
+    let _ = check_repair_deadline("preserve")?
+}
+
+priv fn check_team_checkout(preserve: bool) -> Result<void, str> needs { fs, exec, net, env, async, rand } {
+    let scratch = f"/tmp/mage_astra_team_{rand_u64()}"
+    let dir = f"{scratch}/repo"
+    let base = deadline_test_repo(dir)?
+    let marker = f"{scratch}/checkout-started"
+    let finished = f"{scratch}/checkout-finished"
+    if preserve {
+        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; esac")?
+    } else {
+        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_wt_*) pwd > {marker}; sleep 2.5; touch {finished};; esac")?
+    }
+    let recipe = f"{scratch}/recipe.json"
+    fs_write_text(recipe, f"{{\"repo_dir\":{json_escape(dir)},\"tasks\":[{{\"id\":\"fix\",\"prompt\":\"Fix val.txt\",\"owned_files\":[\"val.txt\"]}}]}}")?
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let host = "http:" + "/" + "/127.0.0.1"
+    let url = f"{host}:{port}/v1/chat/completions"
+    let root = deadline_test_git(".", ["rev-parse", "--show-toplevel"])?
+    let magic = resolve_magic_bin()
+    let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": if preserve { "10" } else { "2" }}
+    let mut result: Result<(i64, str, str), str> = Err("not run")
+    scope {
+        spawn deadline_test_server(srv, "")
+        result = exec_run_ex(magic, ["run", "src/main.mg", "--", "team", "--recipe", recipe, "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--workers", "1", "--watchdog-ms", "10"], root, vars, "", 18000)
+        let _ = http_get(f"{host}:{port}/shutdown")
+    }
+    let (rc, out, err) = result?
+    if preserve {
+        if rc != 0 { return Err(f"team did not merge: {out} {err}") }
+        assert out.contains("\"merge_ok\":true")
+        assert_preservation_note(dir, marker, out)?
+        assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    } else {
+        if not out.contains("hard_timeout") { return Err(f"team did not report hard_timeout: {out} {err}") }
+        assert rc != 0
+        assert out.contains("\"failure_phase\":\"hard_timeout\"")
+        assert out.contains("\"merge_ok\":false")
+        assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
+        assert not fs_exists(finished)?
+        let path = fs_read_text(marker)?.trim()
+        assert path.starts_with("/tmp/mage_wt_")
+        let _ = deadline_test_git(dir, ["worktree", "remove", "--force", path])?
+    }
+    let _ = exec_run("rm", ["-rf", scratch], "/tmp", 5000)
+    return Ok()
+}
+
+test "v058 P1 team spends its two second deadline on worker checkout without promoting" with fs, exec, net, env, async, rand {
+    check_team_checkout(false)?
+}
+
+test "v058 P0 team reports the preserved integration worktree on merge success" with fs, exec, net, env, async, rand {
+    check_team_checkout(true)?
 }
