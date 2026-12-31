@@ -577,8 +577,8 @@ test "adapters recover mid-write truncated tool_call JSON as length stop even wh
     assert aresp.tool_calls.len() == 0
 }
 
-test "Anthropic subscription route rejects a metered key before the request" with net, exec, fs, env, fake_clock(1000) {
-    let route = ModelRoute(
+test "Anthropic subscription aliases reject metered keys before the request" with net, exec, fs, env, fake_clock(1000) {
+    let mut route = ModelRoute(
         name: "claude_subscription",
         protocol: "anthropic_messages",
         provider: "anthropic",
@@ -591,27 +591,64 @@ test "Anthropic subscription route rejects a metered key before the request" wit
         timeout_ms: 5000
     )
     let req = sample_request([])
-    let payload = build_adapter_request_body(route, req)?
-    match complete_route_with_precomputed_payload(route, "sk-ant-api03-metered-mock", req, payload) {
-        Ok(_) => assert false
-        Err(e) {
-            assert e.kind == "auth_fatal"
-            assert e.message == "subscription_route_rejects_metered_api_key"
-            assert e.confirmed_pre_gen
-            assert e.http_status == 0
+    let key = "sk-ant-api03-metered-mock"
+    for mode in ["plan", "cli_subscription", "Subscription", "subscription", "SUBSCRIPTION"] {
+        route.billing_mode = mode
+        let payload = build_adapter_request_body(route, req)?
+        let resolved = complete_route_with_precomputed_payload(route, key, req, payload)
+        let direct = call_http_adapter(route, req, key, payload, 5000, now_ms())
+        for result in [resolved, direct] {
+            match result {
+                Ok(_) => assert false
+                Err(e) {
+                    assert e.kind == "auth_fatal"
+                    assert e.message == "subscription_route_rejects_metered_api_key"
+                    assert e.confirmed_pre_gen
+                    assert e.http_status == 0
+                }
+            }
         }
     }
 }
 
-test "Responses rejects completed envelopes with failed payloads before exposing output" {
+test "Responses and Codex reject contradictory completions before exposing output" {
     let output = r#"[{"type":"message","content":[{"type":"output_text","text":"partial"}]},{"type":"function_call","call_id":"fc_1","name":"read","arguments":"{}"}]"#
-    let failures = [r#""status":"failed","error":null"#, r#""status":"cancelled"#, r#""status":"incomplete"#, r#""status":"completed","error":{"message":"upstream failed"}"#]
-    for failure in failures {
-        let response = "{" + failure + ",\"output\":" + output + "}"
-        let envelope = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + response + "}\n\n"
-        assert parse_adapter_response_body("openai_responses", "openai", "gpt-5", response, 100).is_err()
-        assert parse_adapter_response_body("openai_responses", "openai", "gpt-5", envelope, 100).is_err()
-        assert parse_adapter_response_body("openai_codex", "openai-codex", "gpt-5", envelope, 100).is_err()
+    let prefix = r#"{"type":"response.completed","response":{ "#
+    let complete = r#""status":"completed","error":null,"output":"# + output + "}"
+    let valid = prefix + complete + r#", "status":"completed","error":""}"#
+    let sse_prefix = "event: response.completed\ndata: "
+    let cli_prefix = r#"{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}"# + "\n"
+    let statuses = ["in_progress", "queued", "failed", "cancelled", "incomplete", ""]
+    let mut failures = [
+        prefix + "\"output\":" + output + "}}",
+        prefix + r#""status":"completed","error":{"message":"upstream failed"},"output":"# + output + "}}",
+        prefix + r#""status":"completed","error":"","output":"# + output + "}}",
+        prefix + complete + r#", "error":{"message":"outer failure"}}"#,
+        r#"{"type":"response.completed","response":null}"#
+    ]
+    for status in statuses {
+        failures.push(prefix + "\"status\":\"" + status + "\",\"output\":" + output + "}}")
+        failures.push(prefix + complete + ",\"status\":\"" + status + "\"}")
+    }
+    for proto in ["openai_responses", "openai_codex"] {
+        for envelope in failures {
+            assert parse_adapter_response_body(proto, proto, "gpt-5", envelope, 100).is_err()
+            assert parse_adapter_response_body(proto, proto, "gpt-5", sse_prefix + envelope + "\n\n", 100).is_err()
+        }
+        for status in statuses {
+            let plain = "{\"status\":\"" + status + "\",\"output\":" + output + "}"
+            assert parse_adapter_response_body(proto, proto, "gpt-5", plain, 100).is_err()
+        }
+        for body in [valid, sse_prefix + valid + "\n\n"] {
+            let parsed = parse_adapter_response_body(proto, proto, "gpt-5", body, 100)?
+            assert parsed.assistant_text == "partial"
+            assert parsed.tool_calls.len() == 1
+            assert parsed.protocol == proto
+        }
+    }
+    for envelope in failures {
+        assert parse_codex_jsonl_result("codex", "gpt-5", cli_prefix + envelope, 100).is_err()
+        assert parse_adapter_response_body("cli_bridge", "codex", "gpt-5", r#"{"output":"# + envelope + "}", 100).is_err()
     }
 }
 

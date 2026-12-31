@@ -2,6 +2,7 @@ import std/http as http
 import config
 import provider
 import oauth
+import billing
 
 struct CanonicalMessage {
     role: str
@@ -704,49 +705,98 @@ priv fn responses_failure(body: str) -> str {
     return ""
 }
 
+priv fn responses_error_event(kind: str) -> bool {
+    return kind == "error" or kind == "response.failed" or kind == "response.cancelled" or kind == "response.incomplete"
+}
+
+priv fn validate_responses_status(body: str, required: bool) -> Result<void, str> {
+    if j_str_or(body, "status", "") != "completed" and (required or j_raw_or(body, "status", "") != "") {
+        return Err("adapters: responses status must be completed")
+    }
+    return Ok()
+}
+
+priv fn completed_responses_payload(envelope: str, event_name: str) -> Result<str, str> {
+    let kind = j_str_or(envelope, "type", "")
+    if responses_error_event(kind) or responses_error_event(event_name) {
+        return Err("adapters: responses error event")
+    }
+    let failure = responses_failure(envelope)
+    if failure != "" {
+        return Err(failure)
+    }
+    let response = j_raw_or(envelope, "response", "").trim()
+    if kind != "response.completed" and event_name != "response.completed" {
+        let nested_failure = responses_failure(response)
+        if nested_failure != "" {
+            return Err(nested_failure)
+        }
+        return Ok("")
+    }
+    if (kind != "" and kind != "response.completed") or (event_name != "" and event_name != "response.completed" and event_name != "message") {
+        return Err("adapters: conflicting response.completed event types")
+    }
+    validate_responses_status(envelope, false)?
+    if not response.starts_with("{") {
+        return Err("adapters: response.completed missing response payload")
+    }
+    validate_responses_status(response, true)?
+    let error = j_raw_or(response, "error", "").trim()
+    if error != "" and error != "null" {
+        return Err("adapters: response.completed payload contains an error")
+    }
+    return Ok(response)
+}
+
 priv fn parse_responses_sse_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
     let mut completed_resp = ""
+    let mut event_name = ""
     for raw_line in body.lines() {
         let line = raw_line.trim()
-        if not line.starts_with("data:") {
-            continue
-        }
-        let payload = line[5..].trim()
-        if payload == "" or payload == "[DONE]" {
-            continue
-        }
-        if not json_valid(payload) {
-            return Err("adapters: responses sse malformed json event")
-        }
-        let ev_type = j_str_or(payload, "type", "")
-        if ev_type == "error" or ev_type == "response.failed" or ev_type == "response.cancelled" or ev_type == "response.incomplete" {
-            return Err(f"adapters: responses sse error event: {ev_type}")
-        }
-        let resp_obj = j_raw_or(payload, "response", "").trim()
-        let failure = responses_failure(resp_obj)
-        if failure != "" {
-            return Err(failure)
-        }
-        if ev_type == "response.completed" {
-            if not resp_obj.starts_with("{") {
-                return Err("adapters: responses sse response.completed missing response payload")
+        if line.starts_with("event:") {
+            event_name = line[6..].trim()
+        } else if line == "" {
+            event_name = ""
+        } else if line.starts_with("data:") {
+            let payload = line[5..].trim()
+            if payload == "" or payload == "[DONE]" {
+                continue
             }
-            completed_resp = resp_obj
+            if not json_valid(payload) {
+                return Err("adapters: responses sse malformed json event")
+            }
+            let response = completed_responses_payload(payload, event_name)?
+            if response != "" {
+                completed_resp = response
+            }
         }
     }
     if completed_resp == "" {
         return Err("adapters: responses sse stream ended before response.completed")
     }
-    let mut r = parse_responses_result(provider_name, model, completed_resp, elapsed_ms)?
+    let mut r = parse_responses_output(provider_name, model, completed_resp, elapsed_ms)?
     r.was_streamed = true
     return Ok(r)
 }
 
 priv fn parse_responses_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    let kind = j_str_or(body, "type", "")
+    if kind.starts_with("response.") or kind == "error" {
+        let response = completed_responses_payload(body, "")?
+        if response == "" {
+            return Err("adapters: responses event is not response.completed")
+        }
+        return parse_responses_output(provider_name, model, response, elapsed_ms)
+    }
     let failure = responses_failure(body)
     if failure != "" {
         return Err(failure)
     }
+    validate_responses_status(body, false)?
+    return parse_responses_output(provider_name, model, body, elapsed_ms)
+}
+
+priv fn parse_responses_output(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
     let output_raw = j_raw_or(body, "output", "[]")
     let items = match json_array_items(output_raw) {
         Ok(v) => v
@@ -797,8 +847,7 @@ priv fn parse_responses_result(provider_name: str, model: str, body: str, elapse
             continuation.push(it)
         }
     }
-    let status = j_str_or(body, "status", "completed")
-    let stop_reason = if status == "completed" { "stop" } else { status }
+    let stop_reason = "stop"
     let usage_obj = j_raw_or(body, "usage", "{}")
     let inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", 0))
     let outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", 0))
@@ -1148,6 +1197,7 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
             }
             return Err(f"adapters: codex jsonl error event: {err_msg}")
         }
+        let completion = if ev_type.starts_with("response.") { completed_responses_payload(line, "")? } else { "" }
         if ev_type == "item.completed" or ev_type == "item.updated" {
             let item_obj = j_raw_or(line, "item", "")
             if item_obj != "" and json_valid(item_obj) {
@@ -1160,8 +1210,9 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
                     }
                 }
             }
-        } else if ev_type == "turn.completed" or ev_type == "response.completed" {
-            let usage_obj = j_raw_or(line, "usage", "{}")
+        } else if ev_type == "turn.completed" or completion != "" {
+            let usage_source = if completion == "" { line } else { completion }
+            let usage_obj = j_raw_or(usage_source, "usage", "{}")
             if usage_obj != "" and json_valid(usage_obj) {
                 inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", inp))
                 outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", outp))
@@ -1202,7 +1253,7 @@ priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: 
     if trimmed == "" {
         return Err("adapters: empty cli_bridge output")
     }
-    if trimmed.contains("\n") {
+    if trimmed.contains("\n") and not json_valid(trimmed) {
         let mut has_json_lines = false
         for ln in trimmed.lines() {
             let t = ln.trim()
@@ -1219,6 +1270,9 @@ priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: 
     }
     if json_valid(trimmed) {
         let ev_type = j_str_or(trimmed, "type", "")
+        if ev_type.starts_with("response.") or j_str_or(trimmed, "object", "") == "response" {
+            return parse_responses_result(provider_name, model, trimmed, elapsed_ms)
+        }
         if ev_type == "item.completed" or ev_type == "turn.completed" or ev_type == "turn.failed" or ev_type == "error" or ev_type == "agent_message" {
             return parse_codex_jsonl_result(provider_name, model, trimmed, elapsed_ms)
         }
@@ -1227,6 +1281,9 @@ priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: 
             if inner != "" and inner != "notjson" {
                 let inner_trim = inner.trim()
                 if inner_trim != "" and inner_trim.starts_with("{") and inner_trim.ends_with("}") and json_valid(inner_trim) {
+                    if j_str_or(inner_trim, "type", "").starts_with("response.") or j_str_or(inner_trim, "object", "") == "response" {
+                        return parse_responses_result(provider_name, model, inner_trim, elapsed_ms)
+                    }
                     let inner_res = parse_any_json_result(protocol, provider_name, model, inner_trim, elapsed_ms)
                     match inner_res {
                         Ok(r) => return Ok(r)
@@ -1590,7 +1647,20 @@ fn call_http_adapter_with_account(
         if is_anthropic_oauth_token(api_key) {
             headers.set("authorization", f"Bearer {api_key}")
             headers.set("anthropic-beta", "oauth-2025-04-20")
-        } else if route.billing_mode != "subscription" and api_key != "" {
+        } else if api_key.trim() != "" {
+            if parse_billing_mode(route.billing_mode) == BillingMode.Subscription {
+                return Err(ProviderError(
+                    kind: "auth_fatal",
+                    http_status: 0,
+                    retry_after_ms: 0,
+                    confirmed_pre_gen: true,
+                    request_bytes: req_bytes,
+                    start_ms: t0,
+                    end_ms: now_ms(),
+                    provider_name: route.provider,
+                    message: "subscription_route_rejects_metered_api_key"
+                ))
+            }
             headers.set("x-api-key", api_key)
         }
         headers.set("anthropic-version", "2023-06-01")
@@ -1695,7 +1765,8 @@ fn call_http_adapter_with_account(
                             if r_first_ms < 0 and (ev_t == "response.output_text.delta" or ev_t == "response.function_call_arguments.delta" or ev_t == "response.output_item.added" or ev_t == "response.output_item.done") {
                                 r_first_ms = now_ms()
                             }
-                            if ev_t == "response.completed" or ev_t == "response.failed" or ev_t == "response.incomplete" or ev_t == "error" {
+                            let event_name = ev.event.trim()
+                            if ev_t == "response.completed" or event_name == "response.completed" or responses_error_event(ev_t) or responses_error_event(event_name) {
                                 r_done = true
                                 break
                             }
@@ -2042,19 +2113,6 @@ fn complete_route_with_precomputed_payload(
             let cred = discover_oauth_for_protocol("openai_codex")
             account_id = cred.account_id
         }
-    }
-    if proto == "anthropic_messages" and route.billing_mode == "subscription" and api_key != "" and not is_anthropic_oauth_token(api_key) {
-        return Err(ProviderError(
-            kind: "auth_fatal",
-            http_status: 0,
-            retry_after_ms: 0,
-            confirmed_pre_gen: true,
-            request_bytes: payload.len(),
-            start_ms: t0,
-            end_ms: now_ms(),
-            provider_name: route.provider,
-            message: "subscription_route_rejects_metered_api_key"
-        ))
     }
     let low_base = route.base_url.trim().to_lower()
     let is_local_url = low_base.contains("127.0.0.1") or low_base.contains("localhost")
