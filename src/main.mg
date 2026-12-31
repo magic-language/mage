@@ -2320,6 +2320,35 @@ priv fn git_exec(repo_dir: str, git_args: [str], timeout_ms: i64) -> Result<(i64
     return exec_run_ex("git", git_args, repo_dir, env_map, "", timeout_ms)
 }
 
+priv fn verify_branch_owned_files(repo_dir: str, base_sha: str, commit_sha: str, owned_files: [str]) -> Result<void, str> needs { exec } {
+    let (rc, out, err) = git_exec(repo_dir, ["-c", "core.quotePath=false", "diff", "--name-status", "-M", base_sha, commit_sha, "--"], 15000)?
+    if rc != 0 {
+        return Err(f"scope_check_failed: {err.trim()}")
+    }
+    verify_diff_name_status_ownership(out, owned_files, owned_files.len() == 0)?
+    return Ok()
+}
+
+priv fn can_remove_worker_worktree(wt_path: str) -> bool needs { exec } {
+    return match git_exec(wt_path, ["-c", "core.quotePath=false", "status", "--ignored", "--porcelain", "--untracked-files=all"], 10000) {
+        Err(_) => false
+        Ok(st) {
+            if st.0 != 0 {
+                return false
+            }
+            for line in st.1.lines() {
+                if line.len() < 4 or not (line.starts_with("?? ") or line.starts_with("!! ")) {
+                    return false
+                }
+                if not is_worker_mage_runtime_untracked(unquote_git_path(line[3..])) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
 priv fn is_worker_mage_runtime_untracked(path: str) -> bool {
     if is_allowed_mage_untracked_path(path) {
         return true
@@ -5152,6 +5181,27 @@ priv fn path_basename(p: str) -> str {
     return trimmed[last_slash + 1..]
 }
 
+priv fn stage_worker_paths(wt_path: str, dirty_paths: [str]) -> Result<(i64, str, str), str> needs { fs, exec } {
+    let mut add_args: [str] = ["--literal-pathspecs", "add", "-A", "--"]
+    for path in dirty_paths {
+        if fs_exists(f"{wt_path}/{path}")? {
+            add_args.push(path)
+        } else {
+            let (rc, listed, err) = git_exec(wt_path, ["--literal-pathspecs", "ls-files", "--", path], 10000)?
+            if rc != 0 {
+                return Err(f"git ls-files failed (rc={rc}): {err.trim()}")
+            }
+            if listed != "" {
+                add_args.push(path)
+            }
+        }
+    }
+    if add_args.len() == 4 {
+        return Ok((0, "", ""))
+    }
+    return git_exec(wt_path, add_args, 15000)
+}
+
 priv fn commit_worker_changes(
     wt_path: str,
     base_sha: str,
@@ -5177,11 +5227,7 @@ priv fn commit_worker_changes(
             let (dirty_paths, total_changed) = pair
             let mut stage_ok = true
             if dirty_paths.len() > 0 {
-                let mut add_args: [str] = ["add", "--"]
-                for dp in dirty_paths {
-                    add_args.push(dp)
-                }
-                match git_exec(wt_path, add_args, 15000) {
+                match stage_worker_paths(wt_path, dirty_paths) {
                     Err(e) {
                         stage_ok = false
                         err_msg = f"git add error: {e}"
@@ -5546,23 +5592,6 @@ priv fn team_worker_loop(
                 }
                 Err(e) {
                     wt_err = f"resume worktree git error: {e}"
-                }
-            }
-            if wt_ok {
-                let owner_path = f"{wt_path}/.mage/worktree_owner.json"
-                match fs_read_text(owner_path) {
-                    Ok(raw_own) {
-                        if json_valid(raw_own) {
-                            let own_kind = match json_get_str(raw_own, "owner") { Ok(v) => v, Err(_) => "" }
-                            let own_repo = match json_get_str(raw_own, "repo") { Ok(v) => v, Err(_) => "" }
-                            let own_task = match json_get_str(raw_own, "task_id") { Ok(v) => v, Err(_) => "" }
-                            let own_br = match json_get_str(raw_own, "branch") { Ok(v) => v, Err(_) => "" }
-                            if own_kind == "mage" and own_repo == repo_dir and own_task == task.id and own_br == branch {
-                                wt_owned_by_mage = true
-                            }
-                        }
-                    }
-                    Err(_) {}
                 }
             }
             if wt_ok {
@@ -6030,7 +6059,11 @@ priv fn team_worker_loop(
         }
 
         watchdog_update_worker(wd, worker_id, task.id, "refinery", rep.turns, rep.accepted_mutations, rep.cost_micro_usd, now_ms())
-        let ref_wait_ms = coord_acquire_refinery(coord)
+        let ref_acquisition = coord_acquire_refinery_bounded(coord, 300000)
+        let ref_wait_ms = match ref_acquisition {
+            Ok(ms) => ms
+            Err(_) => 300000
+        }
         let ref_t0 = now_ms()
         let mut merge_ok = false
         let mut conflicts: i64 = 0
@@ -6041,12 +6074,20 @@ priv fn team_worker_loop(
         let mut failure_phase = commit_failure_phase
 
         let (already_poisoned, poison_why) = coord_is_refinery_poisoned(coord)
-        if already_poisoned {
+        let ref_acquired = match ref_acquisition {
+            Ok(_) => true
+            Err(re) {
+                failure_phase = "refinery_timeout"
+                rep.error_msg = re
+                false
+            }
+        }
+        if ref_acquired and already_poisoned {
             failure_phase = "refinery_poisoned"
             if rep.error_msg == "" {
                 rep.error_msg = f"refinery_poisoned: {poison_why}"
             }
-        } else if ready_to_merge {
+        } else if ref_acquired and ready_to_merge {
             if oracle_cmd.trim() == "" {
                 verify_wait_ms = if verify_cmd.trim() != "" { coord_acquire_build(coord) } else { 0 }
                 let tm0 = now_ms()
@@ -6142,6 +6183,16 @@ priv fn team_worker_loop(
                                                     verify_passed = false
                                                     failure_phase = "dirty_after_verify"
                                                     rep.error_msg = de
+                                                }
+                                            }
+                                        }
+                                        if verify_passed {
+                                            match verify_branch_owned_files(wp, iw.base_sha, evaluated_sha, task.owned_files) {
+                                                Ok(_) {}
+                                                Err(oe) {
+                                                    verify_passed = false
+                                                    failure_phase = "ownership_violation"
+                                                    rep.error_msg = oe
                                                 }
                                             }
                                         }
@@ -6248,15 +6299,25 @@ priv fn team_worker_loop(
 
         let mut preserved_branch = ""
         let mut preserved_worktree = ""
-        if merge_ok and wt_owned_by_mage {
+        if merge_ok and wt_owned_by_mage and can_remove_worker_worktree(wt_path) {
             let cl_t0 = now_ms()
             let (wr_rc, _, wr_err) = match git_exec(repo_dir, ["worktree", "remove", "--force", wt_path], 15000) {
                 Ok(t) => t
                 Err(e) => (-1, "", e)
             }
-            let (br_rc, _, br_err) = match git_exec(repo_dir, ["branch", "-D", branch], 10000) {
-                Ok(t) => t
-                Err(e) => (-1, "", e)
+            let (br_rc, _, br_err) = if wr_rc == 0 {
+                match git_exec(repo_dir, ["branch", "-D", branch], 10000) {
+                    Ok(t) => t
+                    Err(e) => (-1, "", e)
+                }
+            } else {
+                (-1, "", "")
+            }
+            if wr_rc != 0 {
+                preserved_worktree = wt_path
+            }
+            if br_rc != 0 {
+                preserved_branch = branch
             }
             let cl_t1 = now_ms()
             trace_emit_worktree_op(
@@ -6289,7 +6350,9 @@ priv fn team_worker_loop(
         }
 
         let ref_t1 = now_ms()
-        coord_release_refinery(coord, merge_ok)
+        if ref_acquired {
+            coord_release_refinery(coord, merge_ok)
+        }
         watchdog_record_task_finish(wd, worker_id, merge_ok, ref_t1)
 
         trace_emit_refinery_merge(
@@ -7723,18 +7786,23 @@ priv fn run_delegate_pool_worker(
                             }
                         }
                         if review_ok {
-                            let _ = coord_acquire_refinery(coord)
-                            let iso = integrate_branch_isolated(repo_dir, base_branch, branch, spec_task_id, verify_cmd, 60000)
-                            match iso {
-                                Ok(ir) {
-                                    ok_merge = ir.ok
-                                    note = if ir.ok { rr.submission } else { ir.error_msg }
+                            match coord_acquire_refinery_bounded(coord, 300000) {
+                                Err(re) {
+                                    note = f"refinery_timeout: {re}"
                                 }
-                                Err(e) {
-                                    note = e
+                                Ok(_) {
+                                    match integrate_branch_isolated_owned(repo_dir, base_branch, branch, spec_task_id, verify_cmd, 60000, owned_files, owned_files.len() == 0) {
+                                        Ok(ir) {
+                                            ok_merge = ir.ok
+                                            note = if ir.ok { rr.submission } else { ir.error_msg }
+                                        }
+                                        Err(e) {
+                                            note = e
+                                        }
+                                    }
+                                    coord_release_refinery(coord, ok_merge)
                                 }
                             }
-                            coord_release_refinery(coord, ok_merge)
                         }
                     } else {
                         note = cm_err
@@ -9458,37 +9526,45 @@ fn resolve_session_route(
         )
     }
     let final_proto = normalize_protocol(route.protocol, route.base_url)
-    if final_proto == "anthropic_messages" and route.billing_mode == "api_metered" {
-        let explicit_k = api_key_override.trim()
-        let env_k = if explicit_k != "" {
-            explicit_k
-        } else if route.api_key_env.trim() != "" {
-            match env_get(route.api_key_env.trim()) {
-                Some(v) => v.trim()
-                None => ""
+    if final_proto == "anthropic_messages" {
+        let mut key = api_key_override.trim()
+        let mut key_env = route.api_key_env
+        if key == "" and key_env.trim() != "" {
+            match env_get(key_env.trim()) {
+                Some(v) => key = v.trim()
+                None {}
             }
+        }
+        if key == "" and key_env.trim() != "ANTHROPIC_API_KEY" {
+            match env_get("ANTHROPIC_API_KEY") {
+                Some(v) {
+                    if v.trim() != "" and not is_anthropic_oauth_token(v.trim()) {
+                        key = v.trim()
+                        key_env = "ANTHROPIC_API_KEY"
+                    }
+                }
+                None {}
+            }
+        }
+        let billing_mode = if key != "" and not is_anthropic_oauth_token(key) {
+            "api_metered"
+        } else if route.billing_mode == "api_metered" and (key != "" or discover_oauth_for_protocol(final_proto).token != "") {
+            "subscription"
         } else {
-            ""
+            route.billing_mode
         }
-        let use_sub = if env_k != "" {
-            is_anthropic_oauth_token(env_k)
-        } else {
-            discover_oauth_for_protocol("anthropic_messages").token != ""
-        }
-        if use_sub {
-            route = ModelRoute(
-                name: route.name,
-                protocol: route.protocol,
-                provider: route.provider,
-                model: route.model,
-                base_url: route.base_url,
-                api_key_env: route.api_key_env,
-                billing_mode: "subscription",
-                cli_bin: route.cli_bin,
-                max_tokens: route.max_tokens,
-                timeout_ms: route.timeout_ms
-            )
-        }
+        route = ModelRoute(
+            name: route.name,
+            protocol: route.protocol,
+            provider: route.provider,
+            model: route.model,
+            base_url: route.base_url,
+            api_key_env: key_env,
+            billing_mode: billing_mode,
+            cli_bin: route.cli_bin,
+            max_tokens: route.max_tokens,
+            timeout_ms: route.timeout_ms
+        )
     }
     return route
 }
@@ -9732,7 +9808,7 @@ fn execute_session_prompt_ex(
     let _ = trace_emit_summary(trace_handle, eff_workers)
     let final_flush_rc = trace_flush(trace_handle)
     let trace_failed = final_flush_rc < 0
-    let delegated_incomplete = rr.delegated_tasks_total > 0 and rr.delegated_tasks_merged < rr.delegated_tasks_total and not (rr.accepted_mutations > 0 and not verify_blocked and verify_status == "passed")
+    let delegated_incomplete = rr.delegated_tasks_total > 0 and rr.delegated_tasks_merged < rr.delegated_tasks_total
     let outcome = map_run_status_to_outcome(rr.status, verify_blocked or review_rejected or delegated_incomplete or trace_failed)
     let base_summary = if rr.submission.trim() != "" { rr.submission.trim() } else { rr.status }
     let del_note = if delegated_incomplete { f" [delegated_tasks_failed: merged={rr.delegated_tasks_merged}/{rr.delegated_tasks_total}]" } else { "" }
@@ -10238,4 +10314,29 @@ fn main() needs { io, fs, net, exec, env, clock, async, rand } {
             exit(1)
         }
     }
+}
+
+test "v058 P1-2 worker commits an owned staged rename" with fs, exec, fake_clock(1000), rand {
+    let repo = f"/tmp/mage_owned_rename_{rand_u64()}"
+    fs_mkdir_all(repo)?
+    let init = exec_run("git", ["-C", repo, "init", "-b", "main"], "/tmp", 10000)?
+    assert init.0 == 0
+    let _ = exec_run("git", ["-C", repo, "config", "user.name", "Test"], "/tmp", 5000)?
+    let _ = exec_run("git", ["-C", repo, "config", "user.email", "test@local"], "/tmp", 5000)?
+    fs_write_text(f"{repo}/original.txt", "owned data\n")?
+    let add = exec_run("git", ["-C", repo, "add", "--", "original.txt"], "/tmp", 5000)?
+    assert add.0 == 0
+    let initial = exec_run("git", ["-C", repo, "commit", "-m", "initial"], "/tmp", 5000)?
+    assert initial.0 == 0
+    let base = exec_run("git", ["-C", repo, "rev-parse", "HEAD"], "/tmp", 5000)?
+    let rename = exec_run("git", ["-C", repo, "mv", "--", "original.txt", "renamed.txt"], "/tmp", 5000)?
+    assert rename.0 == 0
+    let trace = trace_new_with_run_id(f"{repo}/.mage/trace.jsonl", "rename", 1000)?
+    let rejected = commit_worker_changes(repo, base.1.trim(), "rename", "worker", ["renamed.txt"], false, "rename", trace)
+    assert not rejected.0
+    let accepted = commit_worker_changes(repo, base.1.trim(), "rename", "worker", ["original.txt", "renamed.txt"], false, "rename", trace)
+    assert accepted.0
+    let change = exec_run("git", ["-C", repo, "diff", "--name-status", "-M", base.1.trim(), "HEAD"], "/tmp", 5000)?
+    assert change.1.trim() == "R100\toriginal.txt\trenamed.txt"
+    let _ = exec_run("rm", ["-rf", repo], "/tmp", 5000)
 }
