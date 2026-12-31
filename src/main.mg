@@ -2089,6 +2089,241 @@ fn canonical_messages_payload_chars(msgs: [CanonicalMessage]) -> i64 {
     return clamp(total, 0, 100000000)
 }
 
+fn canonical_messages_raw_chars(msgs: [CanonicalMessage]) -> i64 {
+    let mut total: i64 = 0
+    for m in msgs {
+        total += m.content.len() + m.tool_call_id.len()
+        for c in m.continuation {
+            total += c.len()
+        }
+        for tc in m.tool_calls {
+            total += tc.id.len() + tc.name.len() + tc.input_json.len()
+        }
+    }
+    return clamp(total, 0, 100000000)
+}
+
+fn canonical_tools_raw_chars(tools: [CanonicalToolSpec]) -> i64 {
+    let mut total: i64 = 0
+    for t in tools {
+        total += t.name.len() + t.description.len() + t.parameters_json.len()
+    }
+    return clamp(total, 0, 100000000)
+}
+
+fn preflight_ctx_chars_fallback(route: ModelRoute, req: TurnRequest) -> i64 {
+    let sys_c = req.system_prompt.len()
+    let tool_c = canonical_tools_raw_chars(req.tools)
+    let msg_c = canonical_messages_raw_chars(req.messages)
+    let _ = route
+    return clamp(2 * (sys_c + tool_c + msg_c) + 1024, 0, 100000000)
+}
+
+fn preflight_ctx_chars(route: ModelRoute, payload: Result<str, str>, req: TurnRequest) -> i64 {
+    match payload {
+        Ok(p) => {
+            return clamp(p.len(), 0, 100000000)
+        }
+        Err(_) {
+            return preflight_ctx_chars_fallback(route, req)
+        }
+    }
+}
+
+struct SoftTimeoutCheckOutcome {
+    decision: str
+    reason: str
+    extend_s: i64
+    ok: bool
+    input_tokens: i64
+    output_tokens: i64
+    cache_read_tokens: i64
+    cache_write_tokens: i64
+    cost_micro_usd: i64
+    overrun_micro_usd: i64
+    forfeited_micro_usd: i64
+    pricing_known: bool
+    ctx_chars: i64
+}
+
+fn perform_soft_timeout_supervisor_check(
+    coord: Mutex<Coordinator>,
+    bmode: BillingMode,
+    route: ModelRoute,
+    api_key_override: str,
+    chk_req: TurnRequest,
+    hard_timeout_ms: i64,
+    elapsed_worker_ms: i64,
+    trace_handle: TraceHandle,
+    task_id: str,
+    worker_id: str,
+    turn: i64
+) -> Result<SoftTimeoutCheckOutcome, str> needs { net, exec, fs, clock, env, async } {
+    if hard_timeout_ms > 0 and elapsed_worker_ms >= hard_timeout_ms {
+        let _ = trace_flush(trace_handle)
+        return Err("hard_timeout")
+    }
+    let chk_payload_res = build_adapter_request_body(route, chk_req)
+    let chk_chars = preflight_ctx_chars(route, chk_payload_res, chk_req)
+    let chk_payload = match chk_payload_res {
+        Ok(p) => p
+        Err(_) => ""
+    }
+    let (chk_hold_micro, _) = estimate_worst_case_route_micro_usd(route, chk_chars, 256)
+    let chk_acq = coord_acquire_provider_turn_for_mode(coord, bmode, chk_hold_micro, 30000)
+    let (chk_lease, chk_wait_ms, chk_hold_units) = match chk_acq {
+        Ok(tup) => tup
+        Err(reason) {
+            trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "soft_timeout_check_denied", f"turn={turn} reason={reason}")
+            let _ = trace_flush(trace_handle)
+            return Err(reason)
+        }
+    }
+    let mut dec = SoftCheckDecision(decision: "CONTINUE", reason: "default_continue", extend_s: 120)
+    let mut chk_ok = false
+    let mut chk_turn_micro: i64 = 0
+    let mut chk_forfeited_micro: i64 = 0
+    let mut chk_overrun_micro: i64 = 0
+    let mut chk_in_tok: i64 = 0
+    let mut chk_out_tok: i64 = 0
+    let mut chk_cr_tok: i64 = 0
+    let mut chk_cw_tok: i64 = 0
+    let mut chk_pricing_known = true
+    let mut chk_start_ms: i64 = now_ms()
+    let mut chk_end_ms: i64 = chk_start_ms
+    let chk_res = complete_route_with_payload(route, api_key_override, chk_req, chk_payload)
+    match chk_res {
+        Ok(cr) {
+            let cu = cr.usage
+            let c_in = clamp(cu.input_tokens, 0, 100000000)
+            let c_out = clamp(cu.output_tokens, 0, 100000000)
+            let c_cr = clamp(cu.cache_read_tokens, 0, 100000000)
+            let c_cw = clamp(cu.cache_write_tokens, 0, 100000000)
+            let c_charge = compute_turn_charge(bmode, route.provider, route.model, c_in, c_out, c_cr, c_cw)
+            chk_pricing_known = c_charge.pricing_known
+            chk_turn_micro = c_charge.cost_micro_usd
+            match coord_settle_provider_turn_ex(coord, move chk_lease, chk_turn_micro, false) {
+                Ok(st) {
+                    chk_overrun_micro = st.1
+                }
+                Err(_) {}
+            }
+            chk_ok = true
+            chk_in_tok = c_in
+            chk_out_tok = c_out
+            chk_cr_tok = c_cr
+            chk_cw_tok = c_cw
+            chk_start_ms = max(now_ms() - max(cr.total_ms, 0), 0)
+            chk_end_ms = now_ms()
+            dec = parse_soft_check_decision(cr.assistant_text)
+        }
+        Err(_) {
+            match coord_settle_provider_turn_ex(coord, move chk_lease, 0, true) {
+                Ok(st) {
+                    chk_forfeited_micro = st.2
+                }
+                Err(_) {}
+            }
+            chk_end_ms = now_ms()
+        }
+    }
+    trace_emit_llm_turn_ex(
+        trace_handle,
+        task_id,
+        worker_id,
+        turn,
+        -1,
+        route.model,
+        route.provider,
+        if chk_ok { 200 } else { 0 },
+        "soft_timeout_check",
+        0,
+        chk_payload.len(),
+        chk_chars,
+        chk_in_tok,
+        0,
+        chk_out_tok,
+        0,
+        chk_start_ms,
+        chk_end_ms,
+        0,
+        0,
+        max(chk_end_ms - chk_start_ms, 0),
+        0,
+        chk_turn_micro,
+        chk_hold_units,
+        chk_turn_micro,
+        chk_forfeited_micro,
+        chk_overrun_micro,
+        chk_wait_ms,
+        0,
+        0,
+        false,
+        if chk_ok { "ok" } else { "error" },
+        if chk_ok { "" } else { "soft_timeout_check_failed" }
+    )
+    return Ok(SoftTimeoutCheckOutcome(
+        decision: dec.decision,
+        reason: dec.reason,
+        extend_s: dec.extend_s,
+        ok: chk_ok,
+        input_tokens: chk_in_tok,
+        output_tokens: chk_out_tok,
+        cache_read_tokens: chk_cr_tok,
+        cache_write_tokens: chk_cw_tok,
+        cost_micro_usd: chk_turn_micro,
+        overrun_micro_usd: chk_overrun_micro,
+        forfeited_micro_usd: chk_forfeited_micro,
+        pricing_known: chk_pricing_known,
+        ctx_chars: chk_chars
+    ))
+}
+
+fn complete_route_with_payload(
+    route: ModelRoute,
+    api_key_override: str,
+    req: TurnRequest,
+    payload: str
+) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
+    let proto = normalize_protocol(route.protocol, route.base_url)
+    if proto == "cli_bridge" {
+        return run_cli_bridge(route, req)
+    }
+    let t0 = now_ms()
+    let mut api_key = api_key_override.trim()
+    if api_key == "" and route.api_key_env.trim() != "" {
+        match env_get(route.api_key_env.trim()) {
+            Some(v) => api_key = v.trim()
+            None {}
+        }
+    }
+    let low_base = route.base_url.trim().to_lower()
+    let is_local_url = low_base.contains("127.0.0.1") or low_base.contains("localhost")
+    if api_key == "" and proto != "local" and not (is_local_url and route.api_key_env.trim() == "") {
+        return Err(ProviderError(
+            kind: "auth_fatal",
+            http_status: 0,
+            retry_after_ms: 0,
+            confirmed_pre_gen: true,
+            request_bytes: payload.len(),
+            start_ms: t0,
+            end_ms: now_ms(),
+            provider_name: route.provider,
+            message: f"missing_api_key_env: {route.api_key_env}"
+        ))
+    }
+    let eff_timeout = if req.timeout_ms > 0 {
+        req.timeout_ms
+    } else if route.timeout_ms > 0 {
+        route.timeout_ms
+    } else {
+        60000
+    }
+    let eff_timeout = clamp(eff_timeout, 100, 600000)
+    let _ = fs_exists(".")
+    return call_http_adapter(route, req, api_key, payload, eff_timeout, t0)
+}
+
 fn coord_turn_limit_for_max_turns(max_turns: i64, multiplier: i64) -> i64 {
     if max_turns <= 0 {
         return 1000000
@@ -7131,12 +7366,40 @@ fn run_agent_worker_route_with_jobs(
                 provider_ignore: [],
                 workdir: workdir
             )
+            let chk_outcome = perform_soft_timeout_supervisor_check(
+                coord,
+                bmode,
+                route,
+                api_key_override,
+                chk_req,
+                hard_timeout_ms,
+                elapsed_worker_ms,
+                trace_handle,
+                task_id,
+                worker_id,
+                turns_done
+            )
             let mut dec = SoftCheckDecision(decision: "CONTINUE", reason: "default_continue", extend_s: 120)
-            match complete_route_with_key(route, api_key_override, chk_req) {
-                Ok(cr) => {
-                    dec = parse_soft_check_decision(cr.assistant_text)
+            match chk_outcome {
+                Ok(oc) {
+                    dec = SoftCheckDecision(decision: oc.decision, reason: oc.reason, extend_s: oc.extend_s)
+                    if not oc.pricing_known {
+                        all_pricing_known = false
+                        unknown_cost_turns += 1
+                    }
+                    total_input += oc.input_tokens
+                    total_output += oc.output_tokens
+                    total_cache_read += oc.cache_read_tokens
+                    total_cache_write += oc.cache_write_tokens
+                    total_cost_micro += oc.cost_micro_usd
+                    total_overrun_micro += oc.overrun_micro_usd
+                    total_forfeited_micro += oc.forfeited_micro_usd
                 }
-                Err(_) {}
+                Err(reason) {
+                    let _ = trace_flush(trace_handle)
+                    status = reason
+                    break
+                }
             }
             trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "soft_timeout_check", f"decision={dec.decision} extend_s={dec.extend_s} reason={dec.reason}")
             let _ = trace_flush(trace_handle)
@@ -7188,9 +7451,22 @@ fn run_agent_worker_route_with_jobs(
             }
         }
 
-        let tools_schema_chars = canonical_tools_schema_chars(tools_list)
-        let msg_payload_chars = canonical_messages_payload_chars(history)
-        let ctx_chars = clamp(sys_prompt.len() + tools_schema_chars + msg_payload_chars, 0, 100000000)
+        let preflight_req = TurnRequest(
+            system_prompt: sys_prompt,
+            messages: history,
+            tools: tools_list,
+            max_tokens: eff_max_tokens,
+            timeout_ms: eff_timeout,
+            stream: false,
+            provider_ignore: [],
+            workdir: workdir
+        )
+        let preflight_payload_res = build_adapter_request_body(route, preflight_req)
+        let ctx_chars = preflight_ctx_chars(route, preflight_payload_res, preflight_req)
+        let mut preflight_payload = match preflight_payload_res {
+            Ok(p) => p
+            Err(_) => ""
+        }
         let safe_ctx = ctx_chars
         let (want_hold, _) = estimate_worst_case_route_micro_usd(route, safe_ctx, eff_max_tokens)
 
@@ -7241,7 +7517,17 @@ fn run_agent_worker_route_with_jobs(
                 provider_ignore: ignored,
                 workdir: workdir
             )
-            let call_res = complete_route_with_key(route, api_key_override, req)
+            let exact_res = build_adapter_request_body(route, req)
+            let call_res = match exact_res {
+                Ok(payload) => {
+                    preflight_payload = payload
+                    complete_route_with_payload(route, api_key_override, req, preflight_payload)
+                }
+                Err(_) => {
+                    preflight_payload = ""
+                    complete_route_with_key(route, api_key_override, req)
+                }
+            }
             match call_res {
                 Ok(r) {
                     let u = r.usage

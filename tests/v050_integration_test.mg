@@ -921,3 +921,220 @@ test "v051 ambiguous_transport never triggers automatic POST replay while confir
     )
     assert not is_safe_retryable_provider_error(srv_unconfirmed)
 }
+
+test "v050 preflight ctx_chars is byte exact against the serialized adapter payload including tool result ids and json escaping" {
+    let route = ModelRoute(
+        name: "preflight-route",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4.1",
+        base_url: "https://api.openai.com/v1/chat/completions",
+        api_key_env: "OPENAI_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 30000
+    )
+    let tools = canonical_tool_specs()
+    let sys = canonical_system_prompt()
+
+    let short_id = "c1"
+    let long_id = "call_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let short_msgs = [
+        CanonicalMessage(role: "user", content: "read note.txt", tool_call_id: "", tool_calls: [], continuation: []),
+        CanonicalMessage(role: "assistant", content: "", tool_call_id: "", tool_calls: [ToolCall(id: short_id, name: "read", input_json: "{\"path\":\"note.txt\"}")], continuation: []),
+        CanonicalMessage(role: "tool", content: "ok", tool_call_id: short_id, tool_calls: [], continuation: [])
+    ]
+    let long_msgs = [
+        CanonicalMessage(role: "user", content: "read note.txt", tool_call_id: "", tool_calls: [], continuation: []),
+        CanonicalMessage(role: "assistant", content: "", tool_call_id: "", tool_calls: [ToolCall(id: long_id, name: "read", input_json: "{\"path\":\"note.txt\"}")], continuation: []),
+        CanonicalMessage(role: "tool", content: "ok", tool_call_id: long_id, tool_calls: [], continuation: [])
+    ]
+    let req_short = TurnRequest(
+        system_prompt: sys,
+        messages: short_msgs,
+        tools: tools,
+        max_tokens: 4096,
+        timeout_ms: 30000,
+        stream: false,
+        provider_ignore: [],
+        workdir: "."
+    )
+    let req_long = TurnRequest(
+        system_prompt: sys,
+        messages: long_msgs,
+        tools: tools,
+        max_tokens: 4096,
+        timeout_ms: 30000,
+        stream: false,
+        provider_ignore: [],
+        workdir: "."
+    )
+    let p_short = build_adapter_request_body(route, req_short)?
+    let p_long = build_adapter_request_body(route, req_long)?
+    assert json_valid(p_short)
+    assert json_valid(p_long)
+    let ctx_short = preflight_ctx_chars(route, Ok(p_short), req_short)
+    let ctx_long = preflight_ctx_chars(route, Ok(p_long), req_long)
+    assert ctx_short == p_short.len()
+    assert ctx_long == p_long.len()
+    assert ctx_long > ctx_short
+    assert p_long.contains(long_id)
+    let short_approx = sys.len() + canonical_tools_schema_chars(tools) + canonical_messages_payload_chars(short_msgs)
+    assert ctx_short > short_approx
+
+    let quote_sb = StrBuf.new(2048)
+    let mut qi: i64 = 0
+    while qi < 500 {
+        quote_sb.push("\"")
+        qi += 1
+    }
+    let esc_msgs = [CanonicalMessage(role: "user", content: f"x{quote_sb.to_str()}y", tool_call_id: "", tool_calls: [], continuation: [])]
+    let req_esc = TurnRequest(
+        system_prompt: sys,
+        messages: esc_msgs,
+        tools: tools,
+        max_tokens: 4096,
+        timeout_ms: 30000,
+        stream: false,
+        provider_ignore: [],
+        workdir: "."
+    )
+    let p_esc = build_adapter_request_body(route, req_esc)?
+    assert json_valid(p_esc)
+    let ctx_esc = preflight_ctx_chars(route, Ok(p_esc), req_esc)
+    assert ctx_esc == p_esc.len()
+    let esc_approx = sys.len() + canonical_tools_schema_chars(tools) + canonical_messages_payload_chars(esc_msgs)
+    assert ctx_esc > esc_approx + 400
+
+    let fallback_ctx = preflight_ctx_chars(route, Err("serialize_failed"), req_short)
+    let raw_chars = sys.len() + canonical_tools_raw_chars(tools) + canonical_messages_raw_chars(short_msgs)
+    assert fallback_ctx == 2 * raw_chars + 1024
+    assert fallback_ctx > raw_chars
+}
+
+priv fn mock_soft_timeout_check_server(srv: i64, report_ch: chan<str>) needs { net, async } {
+    let mut calls: i64 = 0
+    while calls < 5 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        let body = http_req_body(conn)
+        if body.contains("Soft-timeout health check") {
+            calls += 1
+            let resp = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"decision\":\"WRAP_UP\",\"reason\":\"budget check\",\"extend_s\":60}"}}],"usage":{"prompt_tokens":120,"completion_tokens":40}}"#
+            let _ = http_respond(conn, 200, "application/json", resp)
+        } else {
+            let _ = http_respond(conn, 400, "application/json", "{\"error\":\"unexpected_request\"}")
+        }
+    }
+    send(report_ch, f"calls={calls}")
+}
+
+test "v050 soft-timeout supervisor charges coordinator budget and emits llm_turn trace" with fs, net, exec, env, fake_clock(96000), async, rand {
+    let dir = f"/tmp/mage_v050_softchk_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/note.txt", "initial\n")?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<str> = chan(1)
+    let route = ModelRoute(
+        name: "soft-chk",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4.1",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let trace_path = f"{dir}/.mage/trace.jsonl"
+    let trace_handle = trace_new_with_run_id(trace_path, "run_softchk", 96000)?
+    let bmode = parse_billing_mode("api_metered")
+    let check_prompt = f"Soft-timeout health check at elapsed_s=5, turns=3/0, mutations=1, cost_micro_usd=0, active_jobs=0. Decide whether the worker is making productive progress or stuck. Reply ONLY with JSON: {{\"decision\":\"CONTINUE\"|\"WRAP_UP\"|\"ABORT_STUCK\",\"reason\":\"short reason\",\"extend_s\":120}}."
+    let chk_req = TurnRequest(
+        system_prompt: "You are a concise supervisor deciding whether a running coding session should CONTINUE, WRAP_UP, or ABORT_STUCK. Output strict JSON only.",
+        messages: [CanonicalMessage(role: "user", content: check_prompt, tool_call_id: "", tool_calls: [], continuation: [])],
+        tools: [],
+        max_tokens: 256,
+        timeout_ms: 30000,
+        stream: false,
+        provider_ignore: [],
+        workdir: dir
+    )
+
+    let coord = coordinator_new(500000000, 0, 1, 1, 1)?
+    let coord2 = coordinator_new(500000000, 3, 1, 1, 1)?
+    let mut exhausted: i64 = 0
+    while exhausted < 3 {
+        match coord_acquire_provider_turn_for_mode(coord2, bmode, 1, 1000) {
+            Ok(tup) {
+                let (l2, _, _) = tup
+                match coord_settle_provider_turn_ex(coord2, move l2, 0, false) {
+                    Ok(_) {
+                        exhausted += 1
+                    }
+                    Err(_) {
+                        exhausted += 3
+                    }
+                }
+            }
+            Err(_) {
+                exhausted += 3
+            }
+        }
+    }
+    let mut res: Result<SoftTimeoutCheckOutcome, str> = Err("uninit")
+    let mut res_denied: Result<SoftTimeoutCheckOutcome, str> = Err("uninit")
+    scope {
+        spawn mock_soft_timeout_check_server(srv, ch)
+        res = perform_soft_timeout_supervisor_check(coord, bmode, route, "k", chk_req, 0, 5000, trace_handle, "t_soft", "w1", 3)
+        res_denied = perform_soft_timeout_supervisor_check(coord2, bmode, route, "k", chk_req, 0, 5000, trace_handle, "t_soft_deny", "w2", 3)
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let rep = recv(ch)
+    let oc = res?
+    assert rep == "calls=1"
+    assert oc.ok
+    assert oc.decision == "WRAP_UP"
+    assert oc.reason == "budget check"
+    assert oc.extend_s == 60
+    assert oc.input_tokens == 120
+    assert oc.output_tokens == 40
+    assert oc.pricing_known
+    assert oc.cost_micro_usd > 0
+    assert oc.ctx_chars > 0
+    let snap = coord_snapshot(coord)
+    assert snap.turns_used == 1
+    assert snap.remaining_units < snap.cap_units
+
+    let denied = res_denied.is_err()
+    assert denied
+    match res_denied {
+        Ok(_) {
+            assert false
+        }
+        Err(reason) {
+            assert reason == "max_turns_reached"
+        }
+    }
+    let snap2 = coord_snapshot(coord2)
+    assert snap2.turns_used == 3
+    assert snap2.remaining_units == snap2.cap_units
+
+    let tr = fs_read_text(trace_path)?
+    assert tr.contains("\"event\":\"llm_turn\"")
+    assert tr.contains("soft_timeout_check")
+    assert tr.contains("\"outcome\":\"ok\"")
+    assert tr.contains("soft_timeout_check_denied")
+}
