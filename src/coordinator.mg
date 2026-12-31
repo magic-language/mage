@@ -488,6 +488,7 @@ fn coord_acquire_provider_turn_ex(
         let mut sid: i64 = 0
         let mut hold: i64 = 0
         let mut wait_ch: Option<chan<bool>> = None
+        let mut provider_wake: Option<chan<bool>> = None
         let mut err_wakes: [chan<bool>] = []
         lock coord as mut c {
             if wait_id > 0 {
@@ -507,6 +508,9 @@ fn coord_acquire_provider_turn_ex(
                     match compute_turn_hold(c.budget, want_hold) {
                         Err(code) {
                             if code == 6 {
+                                if wait_id > 0 and not wait_in_budget_q and c.permits.provider_inflight < c.permits.max_provider_inflight {
+                                    provider_wake = fifo_pop(mut c.provider_waiters)
+                                }
                                 wait_in_budget_q = true
                                 let ch: chan<bool> = chan(1)
                                 wait_id = fifo_push_id(mut c.budget_waiters, ch)
@@ -549,10 +553,7 @@ fn coord_acquire_provider_turn_ex(
                         bi += 1
                     }
                 } else if c.permits.provider_inflight < c.permits.max_provider_inflight {
-                    match fifo_pop(mut c.provider_waiters) {
-                        Some(wch) { err_wakes.push(wch) }
-                        None {}
-                    }
+                    provider_wake = fifo_pop(mut c.provider_waiters)
                     match fifo_pop(mut c.budget_waiters) {
                         Some(wch) { err_wakes.push(wch) }
                         None {}
@@ -560,6 +561,7 @@ fn coord_acquire_provider_turn_ex(
                 }
             }
         }
+        fifo_wake(provider_wake)
         if err_wakes.len() > 0 {
             fifo_wake_all(err_wakes)
         }
@@ -948,6 +950,14 @@ fn coord_provider_waiters_count(coord: Mutex<Coordinator>) -> i64 {
     let mut n: i64 = 0
     lock coord as c {
         n = fifo_live_count(c.provider_waiters) + fifo_live_count(c.budget_waiters)
+    }
+    return n
+}
+
+fn coord_budget_waiters_count(coord: Mutex<Coordinator>) -> i64 {
+    let mut n: i64 = 0
+    lock coord as c {
+        n = fifo_live_count(c.budget_waiters)
     }
     return n
 }
