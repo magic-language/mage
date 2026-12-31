@@ -100,6 +100,124 @@ fn safe_resolve_path(workdir: str, rel_path: str) -> Result<str, str> {
     return Ok(f"{base}/{joined}")
 }
 
+priv fn collapse_path_raw(raw: str) -> str {
+    let trimmed = strip_trailing_slashes(raw.trim())
+    if trimmed == "" or trimmed == "/" {
+        return trimmed
+    }
+    let mut parts: [str] = []
+    for seg in trimmed.split("/") {
+        if seg == "" or seg == "." {
+            continue
+        }
+        if seg == ".." {
+            let cur_n = parts.len()
+            if cur_n > 0 {
+                parts = parts[..cur_n - 1]
+            }
+            continue
+        }
+        parts.push(seg)
+    }
+    if parts.len() == 0 {
+        return "/"
+    }
+    let sb = StrBuf.new(trimmed.len() + 2)
+    for seg in parts {
+        sb.push("/")
+        sb.push(seg)
+    }
+    return sb.to_str()
+}
+
+priv fn raw_path_is_abs(raw: str) -> bool {
+    let t = raw.trim()
+    if t.starts_with("/") {
+        return true
+    }
+    if t == ".." or t.starts_with("../") or t.contains("/../") or t.ends_with("/..") {
+        return true
+    }
+    return false
+}
+
+priv fn resolve_read_allow_path(workdir: str, rel_path: str, read_roots: [str]) -> Result<str, str> needs { fs } {
+    let t = rel_path.trim()
+    if t == "" {
+        return safe_resolve_path(workdir, rel_path)
+    }
+    if read_roots.len() > 0 and t.starts_with("/") and not t.contains("\n") {
+        let cand = collapse_path_raw(t)
+        for rr in read_roots {
+            let clean_root = collapse_path_raw(rr)
+            if clean_root == "" or clean_root == "/" {
+                continue
+            }
+            if cand == clean_root or cand.starts_with(clean_root + "/") {
+                return Ok(cand)
+            }
+        }
+        let cand_exists = match fs_exists(cand) {
+            Ok(v) => v,
+            Err(_) => false
+        }
+        if cand_exists {
+            let roots_str = str_join(read_roots, ",")
+            return Err(f"path_sandbox: absolute_path_not_allowlisted: {t} (allowlisted read_roots: {roots_str})")
+        }
+    }
+    return safe_resolve_path(workdir, rel_path)
+}
+
+priv fn read_candidate_paths(workdir: str, path: str, read_roots: [str]) -> [str] {
+    let mut out: [str] = []
+    let base = strip_trailing_slashes(workdir.trim())
+    if base != "" {
+        out.push(base)
+    }
+    let t = path.trim()
+    if read_roots.len() > 0 and t != "" {
+        let mut anchor = ""
+        if raw_path_is_abs(t) {
+            let cand = collapse_path_raw(t)
+            if cand != "/" and cand.ends_with(t) {
+                anchor = cand[..cand.len() - t.len()]
+            }
+        } else {
+            anchor = t
+        }
+        if anchor != "" {
+            for rr in read_roots {
+                let clean_root = collapse_path_raw(rr)
+                if clean_root == "" or clean_root == "/" {
+                    continue
+                }
+                if clean_root.ends_with(anchor) {
+                    let prefix = clean_root[..clean_root.len() - anchor.len()]
+                    let mut pref = prefix
+                    if pref == "" {
+                        pref = "/"
+                    } else if pref.ends_with("/") and pref.len() > 1 {
+                        pref = pref[..pref.len() - 1]
+                    }
+                    if pref != "" {
+                        let mut seen = false
+                        for ex in out {
+                            if ex == pref {
+                                seen = true
+                            }
+                        }
+                        if not seen {
+                            out.push(pref)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
 fn path_matches_owned(rel_path: str, owned_files: [str]) -> bool {
     if owned_files.len() == 0 {
         return true
@@ -728,7 +846,12 @@ priv fn soft_check_fallback_tuple(text: str) -> (str, str, i64) {
 }
 
 fn tool_read(workdir: str, rel_path: str, start_line: i64, max_lines: i64) -> Result<str, str> needs { fs } {
-    let full = safe_resolve_path(workdir, rel_path)?
+    let none_roots: [str] = []
+    return tool_read_ex(workdir, rel_path, start_line, max_lines, none_roots)
+}
+
+fn tool_read_ex(workdir: str, rel_path: str, start_line: i64, max_lines: i64, read_roots: [str]) -> Result<str, str> needs { fs } {
+    let full = resolve_read_allow_path(workdir, rel_path, read_roots)?
     let content = fs_read_text(full)?
     let full_sha = file_sha256(content)
     let rev = full_sha[..12]
@@ -778,11 +901,29 @@ fn tool_read(workdir: str, rel_path: str, start_line: i64, max_lines: i64) -> Re
 }
 
 fn tool_list_dir(workdir: str, rel_path: str) -> Result<str, str> needs { fs } {
+    let none_roots: [str] = []
+    return tool_list_dir_ex(workdir, rel_path, none_roots)
+}
+
+fn tool_list_dir_ex(workdir: str, rel_path: str, read_roots: [str]) -> Result<str, str> needs { fs } {
     let base = strip_trailing_slashes(workdir.trim())
-    let target = if rel_path.trim() == "" or rel_path.trim() == "." {
-        base
-    } else {
-        safe_resolve_path(workdir, rel_path)?
+    let mut target = base
+    if rel_path.trim() != "" and rel_path.trim() != "." {
+        let mut resolved: Result<str, str> = Err("list_dir: unresolved path")
+        for cbase in read_candidate_paths(workdir, rel_path, read_roots) {
+            match safe_resolve_path(cbase, rel_path) {
+                Ok(full) {
+                    resolved = Ok(full)
+                    if fs_is_dir(full) {
+                        break
+                    }
+                }
+                Err(e) {
+                    resolved = Err(e)
+                }
+            }
+        }
+        target = resolved?
     }
     let entries = fs_list_dir(target)?
     let sb = StrBuf.new(512)
@@ -983,6 +1124,11 @@ priv fn search_single_file_fallback(base: str, rel_file: str, pattern: str, cap_
 }
 
 fn tool_search_fast(workdir: str, pattern: str, path_filter: str, glob_filter: str, max_matches: i64) -> Result<(str, i64, i64, i64), str> needs { fs, exec } {
+    let none_roots: [str] = []
+    return tool_search_fast_ex(workdir, pattern, path_filter, glob_filter, max_matches, none_roots)
+}
+
+fn tool_search_fast_ex(workdir: str, pattern: str, path_filter: str, glob_filter: str, max_matches: i64, read_roots: [str]) -> Result<(str, i64, i64, i64), str> needs { fs, exec } {
     if pattern == "" {
         return Err("search: empty pattern")
     }
@@ -995,9 +1141,45 @@ fn tool_search_fast(workdir: str, pattern: str, path_filter: str, glob_filter: s
     let mut target_full = base
     let mut target_rel = ""
     if pf != "" and pf != "." {
-        target_full = safe_resolve_path(workdir, pf)?
-        target_rel = normalize_rel_path(pf)?
-        target_arg = target_rel
+        let mut picked_base = base
+        let mut rel_under_root = ""
+        let mut used_root = false
+        if read_roots.len() > 0 and pf.starts_with("/") {
+            let cand = collapse_path_raw(pf)
+            for rr in read_roots {
+                let clean_root = collapse_path_raw(rr)
+                if clean_root == "" or clean_root == "/" {
+                    continue
+                }
+                if cand == clean_root {
+                    picked_base = clean_root
+                    rel_under_root = "."
+                    used_root = true
+                    break
+                }
+                if cand.starts_with(clean_root + "/") {
+                    picked_base = clean_root
+                    rel_under_root = cand[clean_root.len() + 1..]
+                    used_root = true
+                    break
+                }
+            }
+        }
+        if used_root {
+            target_full = collapse_path_raw(f"{picked_base}/{rel_under_root}")
+            if rel_under_root == "." {
+                target_rel = ""
+                target_arg = "."
+            } else {
+                target_rel = rel_under_root
+                target_arg = rel_under_root
+            }
+            base = picked_base
+        } else {
+            target_full = safe_resolve_path(picked_base, pf)?
+            target_rel = normalize_rel_path(pf)?
+            target_arg = target_rel
+        }
     }
     let gf = glob_filter.trim()
     let mut gi: i64 = 0
@@ -1017,7 +1199,13 @@ fn tool_search_fast(workdir: str, pattern: str, path_filter: str, glob_filter: s
         "--color=never",
         "--max-count",
         f"{cap_matches}",
-        "--max-filesize=1M",
+        "--max-filesize=2M",
+        "--glob",
+        "!.git",
+        "--glob",
+        "!target",
+        "--glob",
+        "!.mage",
         "--stats"
     ]
     if gf != "" {
@@ -1128,12 +1316,40 @@ fn tool_search_fast(workdir: str, pattern: str, path_filter: str, glob_filter: s
 }
 
 fn tool_find_files(workdir: str, pattern: str, max_files: i64) -> Result<str, str> needs { fs, exec } {
-    let base = strip_trailing_slashes(workdir.trim())
+    let none_roots: [str] = []
+    return tool_find_files_ex(workdir, pattern, max_files, none_roots)
+}
+
+fn tool_find_files_ex(workdir: str, pattern: str, max_files: i64, read_roots: [str]) -> Result<str, str> needs { fs, exec } {
+    let mut base = strip_trailing_slashes(workdir.trim())
     if base == "" or not fs_is_dir(base) {
         return Err("find_files: invalid workdir")
     }
+    let pat_trim = pattern.trim()
+    let mut pat = pat_trim
+    if read_roots.len() > 0 and pat_trim.starts_with("/") {
+        let cand = collapse_path_raw(pat_trim)
+        let mut matched_root = ""
+        for rr in read_roots {
+            let clean_root = collapse_path_raw(rr)
+            if clean_root == "" or clean_root == "/" {
+                continue
+            }
+            if cand == clean_root or cand.starts_with(clean_root + "/") {
+                matched_root = clean_root
+                break
+            }
+        }
+        if matched_root != "" {
+            base = matched_root
+            if cand == matched_root {
+                pat = ""
+            } else {
+                pat = cand[matched_root.len() + 1..]
+            }
+        }
+    }
     let cap = clamp(if max_files <= 0 { 200 } else { max_files }, 1, 500)
-    let pat = pattern.trim()
     let is_glob = pat.contains("*") or pat.contains("?") or pat.contains("[")
     let max_bytes: i64 = 16384
 
@@ -1281,7 +1497,12 @@ priv fn is_outline_decl_line(trimmed: str) -> bool {
 }
 
 fn tool_outline(workdir: str, rel_path: str, max_symbols: i64) -> Result<str, str> needs { fs } {
-    let full = safe_resolve_path(workdir, rel_path)?
+    let none_roots: [str] = []
+    return tool_outline_ex(workdir, rel_path, max_symbols, none_roots)
+}
+
+fn tool_outline_ex(workdir: str, rel_path: str, max_symbols: i64, read_roots: [str]) -> Result<str, str> needs { fs } {
+    let full = resolve_read_allow_path(workdir, rel_path, read_roots)?
     let fsize = fs_stat_size(full)?
     if fsize > 1048576 {
         return Err(f"outline: file `{rel_path}` exceeds 1 MiB limit ({fsize} bytes)")
@@ -1457,6 +1678,66 @@ fn tool_edit_legacy(workdir: str, rel_path: str, expected_rev: str, old_text: st
 
 fn tool_edit(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_text: str) -> Result<str, str> needs { fs } {
     return tool_edit_legacy(workdir, rel_path, expected_rev, old_text, new_text)
+}
+
+fn tool_edit_multi_hunks(workdir: str, rel_path: str, expected_rev: str, hunks: [(str, str)]) -> Result<str, str> needs { fs } {
+    if hunks.len() == 0 {
+        return Err("edit: edits array cannot be empty")
+    }
+    let full = safe_resolve_path(workdir, rel_path)?
+    let content = fs_read_text(full)?
+    let cur_sha = file_sha256(content)
+    let cur_rev = cur_sha[..12]
+    check_expected_version_required(expected_rev, cur_rev, cur_sha)?
+    let mut cur = content
+    let out = StrBuf.new(512)
+    let mut applied: i64 = 0
+    let mut total_delta: i64 = 0
+    for h in hunks {
+        let (h_old, h_new) = h
+        applied += 1
+        if h_old == "" {
+            return Err(f"edit: hunk {applied} old_text cannot be empty (atomic rollback: zero hunks applied)")
+        }
+        let pos = cur.find(h_old)
+        if pos < 0 {
+            return Err(f"edit: hunk {applied} old_text_not_found (atomic rollback: zero hunks applied)")
+        }
+        let rest = cur[pos + h_old.len()..]
+        if rest.find(h_old) >= 0 {
+            return Err(f"edit: hunk {applied} old_text_not_unique (atomic rollback: zero hunks applied)")
+        }
+        let start_line = count_lines_before(cur, pos)
+        let old_n = if h_old == "" { 0 } else { h_old.lines().len() }
+        let new_n = if h_new == "" { 0 } else { h_new.lines().len() }
+        cur = cur[..pos] + h_new + rest
+        let mut ln_delta = new_n - old_n
+        if ln_delta == 0 and h_old.ends_with("\n") != h_new.ends_with("\n") {
+            ln_delta = 1
+        }
+        let start_at = if old_n > 0 { start_line } else { start_line + 1 }
+        out.push(format_concise_diff(rel_path, start_at, h_old, h_new, 1200))
+        total_delta += ln_delta
+    }
+    if cur == content {
+        let anchors_noop = format_refreshed_anchors(cur, 1, 2, 5)
+        return Ok(f"ok path={rel_path} rev={cur_rev} file_sha256={cur_sha} changed=false noop_write=true hunks={applied}\n{anchors_noop}")
+    }
+    atomic_write_file(full, cur)?
+    let new_sha = file_sha256(cur)
+    let new_rev = new_sha[..12]
+    let total_lines = cur.lines().len()
+    let mut center_end = 2 + total_delta
+    if center_end < 2 {
+        center_end = 2
+    }
+    let mut center_start = 1
+    if total_lines > 200 {
+        center_start = 1
+        center_end = 2
+    }
+    let anchors = format_refreshed_anchors(cur, center_start, center_end, 5)
+    return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha} bytes={cur.len()} hunks={applied}\n{out.to_str()}{anchors}")
 }
 
 fn tool_write(workdir: str, rel_path: str, expected_rev: str, content: str) -> Result<str, str> needs { fs } {
