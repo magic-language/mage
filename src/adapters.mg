@@ -69,6 +69,41 @@ fn canonical_tool_specs() -> [CanonicalToolSpec] {
             parameters_json: r#"{"type":"object","properties":{"cmd":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}},"required":["cmd"]}"#
         ),
         CanonicalToolSpec(
+            name: "list_dir",
+            description: "List files and directories inside workdir.",
+            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"}}}"#
+        ),
+        CanonicalToolSpec(
+            name: "artifact",
+            description: "Read numbered line slices from a spilled command output log.",
+            parameters_json: r#"{"type":"object","properties":{"artifact":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["artifact"]}"#
+        ),
+        CanonicalToolSpec(
+            name: "job_start",
+            description: "Start a persistent background command and return its job_id.",
+            parameters_json: r#"{"type":"object","properties":{"cmd":{"type":"string"},"cwd":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["cmd"]}"#
+        ),
+        CanonicalToolSpec(
+            name: "job_status",
+            description: "Check status and exit code of a background job.",
+            parameters_json: r#"{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}"#
+        ),
+        CanonicalToolSpec(
+            name: "job_logs",
+            description: "Tail recent output lines from a background job log.",
+            parameters_json: r#"{"type":"object","properties":{"job_id":{"type":"string"},"tail_lines":{"type":"integer"},"max_bytes":{"type":"integer"}},"required":["job_id"]}"#
+        ),
+        CanonicalToolSpec(
+            name: "job_kill",
+            description: "Terminate a running background job.",
+            parameters_json: r#"{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}"#
+        ),
+        CanonicalToolSpec(
+            name: "job_list",
+            description: "List all background jobs in this session.",
+            parameters_json: r#"{"type":"object","properties":{}}"#
+        ),
+        CanonicalToolSpec(
             name: "submit",
             description: "Finish the task with a concise summary.",
             parameters_json: r#"{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}"#
@@ -1039,7 +1074,7 @@ priv fn adapter_endpoint(proto: str, base_url: str, model: str) -> str {
     return f"{base}/v1/chat/completions"
 }
 
-fn complete_route(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
+fn complete_route_with_key(route: ModelRoute, api_key_override: str, req: TurnRequest) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
     let proto = normalize_protocol(route.protocol, route.base_url)
     if proto == "cli_bridge" {
         return run_cli_bridge(route, req)
@@ -1059,8 +1094,8 @@ fn complete_route(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, Pro
             message: e
         ))
     }
-    let mut api_key = ""
-    if route.api_key_env.trim() != "" {
+    let mut api_key = api_key_override.trim()
+    if api_key == "" and route.api_key_env.trim() != "" {
         match env_get(route.api_key_env.trim()) {
             Some(v) => api_key = v.trim()
             None {}
@@ -1138,4 +1173,8 @@ fn complete_route(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, Pro
             message: f"adapter_parse_error: {e}"
         ))
     }
+}
+
+fn complete_route(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
+    return complete_route_with_key(route, "", req)
 }

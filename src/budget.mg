@@ -77,6 +77,16 @@ fn reserve_turn(mut b: Budget, hold_cents: i64) -> Result<i64, i64> {
     return Ok(b.cap_cents - b.spent_cents - b.reserved_cents)
 }
 
+fn reserve_turn_free(mut b: Budget) -> Result<i64, i64> {
+    ensures result.is_err() => b.reserved_cents == old(b.reserved_cents) and b.turns_used == old(b.turns_used) and b.spent_cents == old(b.spent_cents) and b.overrun_cents == old(b.overrun_cents)
+    ensures result.is_ok() => b.reserved_cents == old(b.reserved_cents) and b.turns_used == old(b.turns_used) + 1 and b.spent_cents == old(b.spent_cents) and b.overrun_cents == old(b.overrun_cents)
+    if b.turns_used >= b.max_turns {
+        return Err(1)
+    }
+    b.turns_used = b.turns_used + 1
+    return Ok(b.cap_cents - b.spent_cents - b.reserved_cents)
+}
+
 fn settle_turn(mut b: Budget, hold_cents: i64, actual_cents: i64) -> Result<i64, i64> {
     requires hold_cents >= 0
     requires actual_cents >= 0
@@ -235,11 +245,21 @@ module lease {
         return TurnLease(session_id: session_id, hold_cents: hold_cents)
     }
 
+    fn open_zero_turn_lease(session_id: i64) -> TurnLease {
+        return TurnLease(session_id: session_id, hold_cents: 0)
+    }
+
     fn settle_turn_lease(move l: TurnLease, mut b: Budget, actual_cents: i64) -> Result<(i64, i64), i64> {
         let hold = l.hold_cents
         consume(move l)
-        if hold <= 0 or hold > b.reserved_cents {
+        if hold < 0 or hold > b.reserved_cents {
             return Err(5)
+        }
+        if hold == 0 {
+            if actual_cents <= 0 {
+                return Ok((budget_remaining_cents(b), 0))
+            }
+            return settle_turn_actual(mut b, 0, actual_cents)
         }
         let nonneg_actual = if actual_cents < 0 { 0 } else { actual_cents }
         return settle_turn_actual(mut b, hold, nonneg_actual)
@@ -248,8 +268,11 @@ module lease {
     fn forfeit_turn_lease(move l: TurnLease, mut b: Budget) -> Result<i64, i64> {
         let hold = l.hold_cents
         consume(move l)
-        if hold <= 0 or hold > b.reserved_cents {
+        if hold < 0 or hold > b.reserved_cents {
             return Err(5)
+        }
+        if hold == 0 {
+            return Ok(budget_remaining_cents(b))
         }
         return settle_turn(mut b, hold, hold)
     }
@@ -257,8 +280,14 @@ module lease {
     fn forfeit_turn_lease_retry(move l: TurnLease, mut b: Budget) -> Result<i64, i64> {
         let hold = l.hold_cents
         consume(move l)
-        if hold <= 0 or hold > b.reserved_cents {
+        if hold < 0 or hold > b.reserved_cents {
             return Err(5)
+        }
+        if hold == 0 {
+            if b.turns_used > 0 {
+                return forfeit_turn_retry(mut b, 0)
+            }
+            return Ok(budget_remaining_cents(b))
         }
         if b.turns_used > 0 {
             return forfeit_turn_retry(mut b, hold)
@@ -269,7 +298,7 @@ module lease {
     fn refund_turn_lease(move l: TurnLease, mut b: Budget) -> Result<i64, i64> {
         let hold = l.hold_cents
         consume(move l)
-        if hold <= 0 or hold > b.reserved_cents {
+        if hold < 0 or hold > b.reserved_cents {
             return Err(5)
         }
         refund_turn(mut b, hold)
@@ -279,7 +308,7 @@ module lease {
     fn refund_turn_lease_pre_gen(move l: TurnLease, mut b: Budget) -> Result<i64, i64> {
         let hold = l.hold_cents
         consume(move l)
-        if hold <= 0 or hold > b.reserved_cents {
+        if hold < 0 or hold > b.reserved_cents {
             return Err(5)
         }
         if b.turns_used > 0 {

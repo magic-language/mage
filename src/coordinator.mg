@@ -1,4 +1,5 @@
 import budget
+import billing
 
 struct PermitPool {
     max_workers: i64
@@ -339,6 +340,49 @@ fn coord_acquire_provider_turn_ex(
 fn coord_acquire_provider_turn(coord: Mutex<Coordinator>, want_hold: i64) -> Result<(TurnLease, i64), str> needs { clock } {
     let (lease, wait_ms, _) = coord_acquire_provider_turn_ex(coord, want_hold, 30000)?
     return Ok((lease, wait_ms))
+}
+
+fn coord_acquire_provider_turn_for_mode(
+    coord: Mutex<Coordinator>,
+    mode: BillingMode,
+    want_hold: i64,
+    budget_wait_timeout_ms: i64
+) -> Result<(TurnLease, i64, i64), str> needs { clock } {
+    if not allows_zero_hold(mode) {
+        return coord_acquire_provider_turn_ex(coord, want_hold, budget_wait_timeout_ms)
+    }
+    let t0 = now_ms()
+    while true {
+        let mut acquired = false
+        let mut err_msg = ""
+        let mut sid: i64 = 0
+        lock coord as mut c {
+            if c.budget.turns_used >= c.budget.max_turns {
+                err_msg = "max_turns_reached"
+            } else if c.permits.provider_inflight < c.permits.max_provider_inflight {
+                match reserve_turn_free(mut c.budget) {
+                    Ok(_) {
+                        let _ = try_acquire_provider(mut c.permits)
+                        c.next_session_id = c.next_session_id + 1
+                        sid = c.next_session_id
+                        acquired = true
+                    }
+                    Err(code) {
+                        err_msg = budget_err_msg(code)
+                    }
+                }
+            }
+        }
+        if err_msg != "" {
+            return Err(err_msg)
+        }
+        if acquired {
+            let wait_ms = max(now_ms() - t0, 0)
+            return Ok((open_zero_turn_lease(sid), wait_ms, 0))
+        }
+        sleep_ms(5)
+    }
+    return Err("coordinator: unreachable")
 }
 
 fn coord_settle_provider_turn_ex(

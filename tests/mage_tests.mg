@@ -934,7 +934,7 @@ priv fn mock_progress_guard_server(srv: i64, report_ch: chan<str>) needs { net, 
         if turn == 1 and body.contains("=== FILE: owned.mg rev=") {
             saw_preload = true
         }
-        if turn == 5 and body.contains("progress_guard: you have made 0 edits to your owned files in 3 turns.") {
+        if turn == 5 and body.contains("progress_guard_warn:") {
             saw_progress_guard = true
         }
         if turn == 6 and body.contains("ok path=owned.mg rev=") and body.contains("check_status=ok") {
@@ -954,7 +954,7 @@ priv fn mock_progress_guard_server(srv: i64, report_ch: chan<str>) needs { net, 
     send(report_ch, f"preload={saw_preload} guard={saw_progress_guard} write_ok={saw_write_ok}")
 }
 
-test "progress_guard blocks run after 3 zero-mutation turns, records rejection_reason, and preloaded write succeeds without expected_rev" with fs, net, exec, env, fake_clock(1000), async, rand {
+test "progress_guard soft-warns run after 3 zero-mutation turns without blocking, and preloaded write succeeds without expected_rev" with fs, net, exec, env, fake_clock(1000), async, rand {
     let dir = f"/tmp/mage_test_pg_{rand_u64()}"
     fs_mkdir_all(dir)?
     fs_write_text(f"{dir}/owned.mg", "fn answer() -> i64 {\n    return 1\n}\n")?
@@ -1019,7 +1019,7 @@ test "progress_guard blocks run after 3 zero-mutation turns, records rejection_r
     assert rep.contains("guard=true")
     assert rep.contains("write_ok=true")
     let tr = fs_read_text(trace_path)?
-    assert tr.contains("\"rejection_reason\":\"progress_guard\"")
+    assert not tr.contains("\"rejection_reason\":\"progress_guard\"")
     assert fs_read_text(f"{dir}/owned.mg")?.contains("return 42")
 }
 
@@ -1562,4 +1562,69 @@ test "worker loop appends 3-turns-left wrap-up nudge only at max_turns - 3 witho
     assert r.turns == 6
     assert rep.contains("early=false")
     assert rep.contains("turn5=true")
+}
+
+test "coordinator allows zero hold for subscription and local_free while enforcing positive hold for metered" with fake_clock(1000) {
+    let coord = coordinator_new(0, 4, 1, 1, 1)?
+    let mut metered_rejected = false
+    match coord_acquire_provider_turn_for_mode(coord, BillingMode.ApiMetered, 0, 1000) {
+        Ok(tup) {
+            let (l, _, _) = tup
+            let _ = coord_refund_provider_turn(coord, move l)
+            assert false
+        }
+        Err(_) {
+            metered_rejected = true
+        }
+    }
+    assert metered_rejected
+
+    let (sub_lease, _, sub_hold) = coord_acquire_provider_turn_for_mode(coord, BillingMode.Subscription, 0, 1000)?
+    assert sub_hold == 0
+    let (rem1, ov1, forf1) = coord_settle_provider_turn_ex(coord, move sub_lease, 0, false)?
+    assert rem1 == 0 and ov1 == 0 and forf1 == 0
+
+    let (loc_lease, _, loc_hold) = coord_acquire_provider_turn_for_mode(coord, BillingMode.LocalFree, 0, 1000)?
+    assert loc_hold == 0
+    let (rem2, ov2, forf2) = coord_settle_provider_turn_ex(coord, move loc_lease, 0, false)?
+    assert rem2 == 0 and ov2 == 0 and forf2 == 0
+
+    let snap = coord_snapshot(coord)
+    assert snap.turns_used == 2
+    assert snap.spent_units == 0
+    assert snap.reserved_units == 0
+}
+
+test "background job tools dispatch cleanly through execute_tool_batch_with_jobs and cleanup on exit" with fs, exec, env, fake_clock(1000), async, rand {
+    let dir = f"/tmp/mage_test_bg_dispatch_{rand_u64()}"
+    let spill = f"{dir}/.mage/spill"
+    fs_mkdir_all(spill)?
+    let coord = coordinator_new(1000, 10, 1, 1, 1)?
+    let mut known: Map<str, str> = {}
+    let mut job_reg = job_registry_new(f"{dir}/.mage/jobs")
+
+    let start_calls = [ToolCall(id: "j1", name: "job_start", input_json: "{\"cmd\":\"echo bg_hello; sleep 30\",\"timeout_ms\":60000}")]
+    let out1 = execute_tool_batch_with_jobs(dir, spill, 1, start_calls, [], true, coord, mut known, mut job_reg, false, true, 0, 0)
+    assert out1.len() == 1
+    assert out1[0].ok
+    assert out1[0].output.contains("job_id=job_1")
+    assert out1[0].output.contains("status=running")
+
+    let _ = exec_run("/bin/sleep", ["0.05"], "", 1000)
+
+    let inspect_calls = [
+        ToolCall(id: "j2", name: "job_logs", input_json: "{\"job_id\":\"job_1\",\"tail_lines\":10}"),
+        ToolCall(id: "j3", name: "job_list", input_json: "{}"),
+        ToolCall(id: "j4", name: "job_kill", input_json: "{\"job_id\":\"job_1\"}")
+    ]
+    let out2 = execute_tool_batch_with_jobs(dir, spill, 2, inspect_calls, [], true, coord, mut known, mut job_reg, false, true, 0, 0)
+    assert out2.len() == 3
+    assert out2[0].ok
+    assert out2[0].output.contains("bg_hello")
+    assert out2[1].ok
+    assert out2[1].output.contains("job_1")
+    assert out2[2].ok
+    assert out2[2].output.contains("status=killed")
+
+    assert job_cleanup_all(mut job_reg) == 0
 }
