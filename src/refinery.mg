@@ -42,6 +42,12 @@ fn evidence_matches_rev(ev: RevisionEvidence, current_head_sha: str, current_tre
     if ch == "" or ct == "" {
         return false
     }
+    if ch == "rev_error" or ct == "rev_error" or ch.starts_with("rev_error") or ct.starts_with("rev_error") {
+        return false
+    }
+    if ev.head_sha == "rev_error" or ev.tree_sha == "rev_error" or ev.head_sha.starts_with("rev_error") or ev.tree_sha.starts_with("rev_error") {
+        return false
+    }
     return ev.head_sha == ch and ev.tree_sha == ct
 }
 

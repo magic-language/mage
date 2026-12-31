@@ -1324,7 +1324,7 @@ fn execute_tool_batch_with_jobs(
                     oc.output = oc.output + "\n" + soft_progress_warn_message_for_state(safe_tsm, cur_muts)
                 }
             }
-            if oc.ok and (cname == "edit" or cname == "edit_file" or cname == "write" or cname == "write_file") {
+            if oc.ok and (cname == "edit" or cname == "edit_file" or cname == "write" or cname == "write_file") and not is_noop_mutation_output(oc.output) {
                 batch_mutations += 1
             }
             outcomes[i] = oc
@@ -2013,36 +2013,37 @@ fn run_peer_review_check_route(
     df_sb.push(df_tracked)
     match git_exec(wt_path, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"], 5000) {
         Ok(st) {
-            if st.0 == 0 {
-                for line in st.1.lines() {
-                    if line.len() >= 4 and line.starts_with("?? ") {
-                        let rel = unquote_git_path(line[3..])
-                        if rel == "" or is_worker_mage_runtime_untracked(rel) {
-                            continue
-                        }
-                        match safe_resolve_path(wt_path, rel) {
-                            Ok(full) {
-                                if not fs_is_dir(full) {
-                                    match fs_read_text(full) {
-                                        Ok(content) {
-                                            df_sb.push(f"\ndiff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n")
-                                            for cl in content.lines() {
-                                                df_sb.push("+")
-                                                df_sb.push(cl)
-                                                df_sb.push("\n")
-                                            }
+            if st.0 != 0 {
+                return peer_review_error_outcome(f"peer_review git status failed (rc={st.0}): {st.2.trim()}", 0, true, 0, 0)
+            }
+            for line in st.1.lines() {
+                if line.len() >= 4 and line.starts_with("?? ") {
+                    let rel = unquote_git_path(line[3..])
+                    if rel == "" or is_worker_mage_runtime_untracked(rel) {
+                        continue
+                    }
+                    match safe_resolve_path(wt_path, rel) {
+                        Ok(full) {
+                            if not fs_is_dir(full) {
+                                match fs_read_text(full) {
+                                    Ok(content) {
+                                        df_sb.push(f"\ndiff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n")
+                                        for cl in content.lines() {
+                                            df_sb.push("+")
+                                            df_sb.push(cl)
+                                            df_sb.push("\n")
                                         }
-                                        Err(_) {}
                                     }
+                                    Err(_) {}
                                 }
                             }
-                            Err(_) {}
                         }
+                        Err(_) {}
                     }
                 }
             }
         }
-        Err(_) {}
+        Err(e) => return peer_review_error_outcome(f"peer_review git status error: {e}", 0, true, 0, 0)
     }
     let df_out = df_sb.to_str()
     if df_out.trim() == "" {
@@ -4248,6 +4249,7 @@ priv fn team_worker_loop(
                     trace_handle
                 )
                 rep.cost_micro_usd = rep.cost_micro_usd + rv.cost_micro_usd
+                rep.turns = rep.turns + rv.turns_charged
                 if not rv.pricing_known or rv.unknown_cost_turns > 0 {
                     rep.pricing_known = false
                     rep.unknown_cost_turns += max(rv.unknown_cost_turns, 1)
@@ -4682,7 +4684,7 @@ priv fn parse_usd_to_micro(raw: str) -> Result<i64, str> {
     }
 }
 
-priv fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async, rand } {
+fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async, rand } {
     let mut recipe_path = ""
     let mut api_url = "https://openrouter.ai/api/v1/chat/completions"
     let mut api_key = ""
@@ -6257,6 +6259,8 @@ fn run_agent_worker_route_with_jobs(
     let mut delegated_turns: i64 = 0
     let mut delegated_cost_micro: i64 = 0
     let mut direct_mutations: i64 = 0
+    let mut parent_bg_jobs_started: i64 = 0
+    let mut last_clean_rev = capture_worktree_rev(workdir, has_git_repo, 0)
     let mut post_delegate_head = base_sha
     let mut post_delegate_tree = ""
     let mut cur_rev_evidence = RevisionEvidence(
@@ -6647,6 +6651,10 @@ fn run_agent_worker_route_with_jobs(
             let mut r_idx: i64 = 0
             for tc in resp.tool_calls {
                 if tc.name == "delegate" {
+                    let pre_del_rev = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
+                    if pre_del_rev.0 == "rev_error" or pre_del_rev.0 != last_clean_rev.0 or pre_del_rev.1 != last_clean_rev.1 {
+                        direct_mutations += 1
+                    }
                     let dt0 = now_ms()
                     let dres = if allow_delegate {
                         execute_delegate_tool(workdir, tc.input_json, route, review_enabled, reviewer_route, api_key_override, verify_cmd, max_workers, compact_trigger_pct, coord, wd, trace_handle)
@@ -6665,9 +6673,21 @@ fn run_agent_worker_route_with_jobs(
                                 all_pricing_known = false
                                 unknown_cost_turns += ds.unknown_cost_turns
                             }
+                            if has_git_repo {
+                                match check_integration_worktree_clean(workdir) {
+                                    Ok(_) {}
+                                    Err(_) {
+                                        direct_mutations += 1
+                                    }
+                                }
+                            }
                             let (pd_h, pd_t) = capture_worktree_rev(workdir, has_git_repo, accepted_mutations)
+                            if pd_h == "rev_error" {
+                                direct_mutations += 1
+                            }
                             post_delegate_head = pd_h
                             post_delegate_tree = pd_t
+                            last_clean_rev = (pd_h, pd_t)
                             outcomes.push(ToolExecOutcome(
                                 ok: ds.ok,
                                 output: ds.output,
@@ -6754,6 +6774,9 @@ fn run_agent_worker_route_with_jobs(
                 let rev_seen = extract_rev_token(oc.output)
                 if rev_seen != "" {
                     last_rev = rev_seen
+                }
+                if tc.name == "job_start" {
+                    parent_bg_jobs_started += 1
                 }
                 let is_direct_edit_tool = tc.name == "edit" or tc.name == "edit_file" or tc.name == "write" or tc.name == "write_file"
                 let is_real_direct_edit = is_direct_edit_tool and not is_noop_mutation_output(oc.output)
@@ -6911,6 +6934,14 @@ fn run_agent_worker_route_with_jobs(
 
     if cleanup_jobs_on_exit {
         let _ = job_cleanup_all(mut job_reg)
+    }
+    if parent_bg_jobs_started > 0 and has_git_repo {
+        match check_integration_worktree_clean(workdir) {
+            Ok(_) {}
+            Err(_) {
+                direct_mutations += 1
+            }
+        }
     }
     let worker_wall = max(now_ms() - worker_t0, 1)
     trace_record_worker_wall(trace_handle, worker_wall)
@@ -7362,7 +7393,7 @@ fn execute_session_prompt_ex(
     let parent_unreviewed_edits = if rr.delegated_tasks_total == 0 {
         workspace_mutated
     } else {
-        rr.direct_mutations > 0 or post_session_rev.0 != rr.post_delegate_head or post_session_rev.1 != rr.post_delegate_tree
+        rr.direct_mutations > 0 or post_session_rev.0 == "rev_error" or rr.post_delegate_head == "rev_error" or post_session_rev.0 != rr.post_delegate_head or post_session_rev.1 != rr.post_delegate_tree
     }
     if worker_ok and not verify_blocked and is_git and workspace_mutated and review_enabled and parent_unreviewed_edits {
         let eff_rev_key = resolve_route_api_key_override(reviewer_route, api_key_override)

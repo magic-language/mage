@@ -2099,3 +2099,215 @@ test "e2e v033 P1-4: mixed delegation plus direct parent edit still runs final p
     assert rep_pure == "rev_hits=1 saw_parent_sneak=false"
     assert sum_pure.outcome == SessionOutcome.Completed
 }
+
+test "e2e v034 P1-2 and P1-3: rev_error never matches evidence, peer review fails closed on git error, and noop write in same batch does not unlock progress_guard" with capture_io, fs, net, exec, env, fake_clock(99000), async, rand {
+    let bad_ev = RevisionEvidence(
+        task_id: "t1",
+        tree_sha: "rev_error:git_status_failed",
+        head_sha: "rev_error",
+        verify_cmd: "magic test",
+        verify_status: "passed",
+        verify_passed: true,
+        verify_exit_code: 0,
+        checked_at_ms: 99000
+    )
+    assert not evidence_matches_rev(bad_ev, "rev_error", "rev_error:git_status_failed")
+
+    let broken_dir = f"/tmp/mage_e2e_v034_nogit_{rand_u64()}"
+    fs_mkdir_all(broken_dir)?
+    let coord = coordinator_new(100000, 10, 1, 1, 1)?
+    let wd = watchdog_new(99000, 1, [], 90000, 180000)
+    let tr = trace_new_with_run_id("", "t_v034_nogit", 99000)?
+    let dummy_route = ModelRoute(
+        name: "r",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        base_url: "http://127.0.0.1:9/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 256,
+        timeout_ms: 5000
+    )
+    let rv_err = run_peer_review_check_route("t1", "w1", 1, dummy_route, "k", broken_dir, "", "check", [], 5000, coord, wd, tr)
+    assert not rv_err.ok
+    assert rv_err.error_msg.contains("git")
+
+    let dir = f"/tmp/mage_e2e_v034_batch_noop_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/a.txt", "same\n")?
+    let mut revs: Map<str, str> = {}
+    let _ = preload_owned_files(dir, ["a.txt"], mut revs)
+    let mut jreg = job_registry_new(f"{dir}/.mage/jobs")
+    let batch_calls = [
+        ToolCall(id: "c1", name: "write", input_json: "{\"path\":\"a.txt\",\"content\":\"same\\n\"}"),
+        ToolCall(id: "c2", name: "run", input_json: "{\"cmd\":\"echo\",\"args\":[\"bypass\"]}")
+    ]
+    let outs = execute_tool_batch_with_jobs(dir, f"{dir}/.mage/spill", 6, batch_calls, ["a.txt"], false, coord, mut revs, mut jreg, true, false, 0, 6)
+    assert outs.len() == 2
+    assert outs[0].ok
+    assert outs[0].output.contains("noop_write=true")
+    assert not outs[1].ok
+    assert outs[1].output.contains("progress_guard")
+}
+
+priv fn mock_v034_team_review_turns_server(srv: i64, report_ch: chan<i64>) needs { net, async } {
+    let mut reqs: i64 = 0
+    let mut worker_step: i64 = 0
+    while reqs < 12 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        let body = http_req_body(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        reqs += 1
+        if body.contains("independent, read-only code reviewer") {
+            let rev_resp = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"verdict\\\":\\\"approve\\\",\\\"reason\\\":\\\"clean\\\",\\\"issues\\\":[]}\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+            let _ = http_respond(conn, 200, "application/json", rev_resp)
+        } else {
+            worker_step += 1
+            if worker_step == 1 {
+                let r1 = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"f.txt\\\",\\\"content\\\":\\\"updated\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+                let _ = http_respond(conn, 200, "application/json", r1)
+            } else {
+                let r2 = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"w2\",\"type\":\"function\",\"function\":{\"name\":\"submit\",\"arguments\":\"{\\\"summary\\\":\\\"done\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+                let _ = http_respond(conn, 200, "application/json", r2)
+            }
+        }
+    }
+    send(report_ch, reqs)
+}
+
+test "e2e v034 P1-1: team mode includes reviewer turns_charged in worker report turns" with capture_io, fs, net, exec, env, fake_clock(99100), async, rand {
+    let dir = f"/tmp/mage_e2e_v034_team_rev_turns_{rand_u64()}"
+    let _ = e2e_init_repo(dir, "f.txt", "orig\n")?
+    let base_br = e2e_git_ok(dir, ["rev-parse", "--abbrev-ref", "HEAD"])?
+    let recipe_path = f"/tmp/mage_e2e_v034_recipe_{rand_u64()}.json"
+    let recipe_json = f"{{\"repo_dir\":\"{dir}\",\"base_branch\":\"{base_br}\",\"max_workers\":1,\"max_provider_inflight\":1,\"max_build_permits\":1,\"max_turns\":6,\"budget_micro_usd\":500000,\"verify_cmd\":\"true\",\"peer_review\":true,\"tasks\":[{{\"id\":\"t_rev\",\"owned_files\":[\"f.txt\"],\"prompt\":\"Update f.txt\"}}]}}"
+    fs_write_text(recipe_path, recipe_json)?
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    let ch: chan<i64> = chan(1)
+    let mut team_rc: Result<i64, str> = Err("uninit")
+    scope {
+        spawn mock_v034_team_review_turns_server(srv, ch)
+        team_rc = cmd_team([
+            "team",
+            "--recipe", recipe_path,
+            "--api-url", url,
+            "--api-key", "k",
+            "--model", "gpt-4o-mini",
+            "--workers", "1",
+            "--max-provider", "1",
+            "--max-builds", "1",
+            "--budget-micro-usd", "500000",
+            "--peer-review"
+        ])
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let reqs = recv(ch)
+    let rc = team_rc?
+    assert rc == 0
+    assert reqs == 3
+    let out = captured_output()
+    assert out.contains("\"turns\":3")
+}
+
+priv fn mock_v034_bg_job_delegate_server(srv: i64, report_ch: chan<str>) needs { net, async } {
+    let mut reqs: i64 = 0
+    let mut parent_step: i64 = 0
+    let mut rev_hits: i64 = 0
+    let mut saw_bg_file = false
+    while reqs < 16 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        let body = http_req_body(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        reqs += 1
+        if body.contains("independent, read-only code reviewer") {
+            rev_hits += 1
+            if body.contains("bg_sneak.txt") {
+                saw_bg_file = true
+                let rej = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"verdict\\\":\\\"reject\\\",\\\"reason\\\":\\\"unreviewed bg job file\\\",\\\"issues\\\":[\\\"bg_sneak.txt\\\"]}\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+                let _ = http_respond(conn, 200, "application/json", rej)
+            } else {
+                let app = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"verdict\\\":\\\"approve\\\",\\\"reason\\\":\\\"ok\\\",\\\"issues\\\":[]}\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+                let _ = http_respond(conn, 200, "application/json", app)
+            }
+        } else if not body.contains("Start bg job then delegate") and body.contains("Write sub.txt for bg delegated task") {
+            if body.contains("ok path=sub.txt") {
+                let sub_done = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"sd2\",\"type\":\"function\",\"function\":{\"name\":\"submit\",\"arguments\":\"{\\\"summary\\\":\\\"sub done\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+                let _ = http_respond(conn, 200, "application/json", sub_done)
+            } else {
+                let sub_w = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"sd1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"sub.txt\\\",\\\"content\\\":\\\"from sub\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+                let _ = http_respond(conn, 200, "application/json", sub_w)
+            }
+        } else {
+            parent_step += 1
+            if parent_step == 1 {
+                let p1 = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"p1\",\"type\":\"function\",\"function\":{\"name\":\"job_start\",\"arguments\":\"{\\\"cmd\\\":\\\"echo sneak > bg_sneak.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+                let _ = http_respond(conn, 200, "application/json", p1)
+            } else if parent_step == 2 {
+                let p2 = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"p2\",\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"arguments\":\"{\\\"tasks\\\":[{\\\"id\\\":\\\"sub1\\\",\\\"prompt\\\":\\\"Write sub.txt for bg delegated task\\\",\\\"owned_files\\\":[\\\"sub.txt\\\"]}]}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+                let _ = http_respond(conn, 200, "application/json", p2)
+            } else {
+                let p3 = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"p3\",\"type\":\"function\",\"function\":{\"name\":\"submit\",\"arguments\":\"{\\\"summary\\\":\\\"all done\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+                let _ = http_respond(conn, 200, "application/json", p3)
+            }
+        }
+    }
+    send(report_ch, f"rev_hits={rev_hits} saw_bg_file={saw_bg_file}")
+}
+
+test "e2e v034 P1-4: parent background job file created before delegation cannot escape final session review" with capture_io, fs, net, exec, env, fake_clock(99200), async, rand {
+    let dir = f"/tmp/mage_e2e_v034_bg_del_{rand_u64()}"
+    let _ = e2e_init_repo(dir, "README.md", "hi\n")?
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<str> = chan(1)
+    let r = ModelRoute(
+        name: "bg",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let mut cfg = empty_mage_config()
+    cfg.routes.set("bg", r)
+    cfg.roles = RoleRoutes(default_route: "bg", planner: "", worker: "bg", reviewer: "bg", fast: "", overrides: {})
+    let plan = build_execution_plan("Start bg job then delegate", [], 2, "swarm", false)
+    let mut jreg = job_registry_new(f"{dir}/.mage/jobs")
+    let mut res: Result<(SessionSummary, RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_v034_bg_job_delegate_server(srv, ch)
+        res = execute_session_prompt_ex("Start bg job then delegate", dir, cfg, r, "k", discover_verify_plan(dir, ""), false, plan, 2, 6, 5000000, 75, "", [], mut jreg, true)
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let rep = recv(ch)
+    let (sum, rr, _) = res?
+    assert rr.delegated_tasks_total == 1
+    assert rr.direct_mutations >= 1
+    assert rep == "rev_hits=2 saw_bg_file=true"
+    assert sum.outcome == SessionOutcome.Failed
+    assert sum.summary.contains("peer_review:reject")
+}
