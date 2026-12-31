@@ -488,8 +488,11 @@ test "scale 100 sustained release-mode workers with independent server metering 
     let srv_bin = f"/tmp/mage_d3_srv_{tag}"
     let port_file = f"/tmp/mage_d3_port_{tag}.txt"
     let rep_file = f"/tmp/mage_d3_rep_{tag}.txt"
-    let cli_mg = f"/tmp/mage_d3_cli_{tag}.mg"
-    let cli_bin = f"/tmp/mage_d3_cli_{tag}"
+    let scratch = f"/tmp/mage_s100_{tag}"
+    fs_mkdir_all(scratch)?
+    defer exec_run("rm", ["-rf", "--", scratch], "/tmp", 5000)
+    let cli_mg = f"{scratch}/client.mg"
+    let cli_bin = f"{scratch}/client"
     fs_write_text(srv_c, d3_c_server_source())?
     let (cc_rc, _cc_out, _cc_err) = exec_run_ex("clang", ["-O1", srv_c, "-o", srv_bin, "-lpthread"], "/tmp", {}, "", 30000)?
     assert cc_rc == 0
@@ -513,12 +516,11 @@ test "scale 100 sustained release-mode workers with independent server metering 
         tries += 1
     }
     assert port > 0
-    let (root_rc, root, _) = exec_run("pwd", ["-P"], ".", 5000)?
-    assert root_rc == 0
-    assert fs_exists(f"{root.trim()}/magic.toml")?
-    fs_write_text(cli_mg, d3_client_source(port, f"{root.trim()}/src"))?
+    let (copy_rc, _, _) = exec_run("cp", ["-R", "--", "src", scratch], ".", 5000)?
+    assert copy_rc == 0
+    fs_write_text(cli_mg, d3_client_source(port, "./src"))?
     let magic_bin = resolve_magic_bin()
-    let (mb_rc, _mb_out, _mb_err) = exec_run_ex(magic_bin, ["build", "--release", cli_mg, "-o", cli_bin], "/tmp", {}, "", 180000)?
+    let (mb_rc, _mb_out, _mb_err) = exec_run_ex(magic_bin, ["build", "--release", "client.mg", "-o", cli_bin], scratch, {}, "", 180000)?
     assert mb_rc == 0
     let (run_rc, run_out, _run_err) = exec_run_ex(cli_bin, [], "/tmp", {}, "", 180000)?
     assert run_rc == 0

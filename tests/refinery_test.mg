@@ -752,15 +752,34 @@ test "expired refinery deadline prevents worktree creation" with fs, exec, rand,
     assert not tgit_ok(dir, ["branch", "--list"], 10000)?.contains("mage/integrate/")
 }
 
+priv fn t_assert_pre_promotion_timeout(dir: str, detail: str) -> Result<void, str> needs { fs, exec } {
+    if detail == "hard_timeout before promotion" {
+        let worktrees = tgit_ok(dir, ["worktree", "list", "--porcelain"], 10000)?
+        if worktrees.contains("/tmp/mage_refinery_") {
+            return Err("timed-out integration worktree was not reported")
+        }
+        return Ok()
+    }
+    let prefix = "hard_timeout before promotion; [preserved integration_worktree="
+    if not detail.starts_with(prefix) {
+        return Err(f"unexpected pre-promotion timeout report: {detail}")
+    }
+    let path = detail[prefix.len()..].split("]")[0]
+    if not fs_exists(path)? {
+        return Err(f"reported integration worktree does not exist: {path}")
+    }
+    return Ok()
+}
+
 test "slow verifier hits the hard deadline without promoting" with fs, exec, rand, fake_clock(2000) {
     let dir = f"/tmp/mage_test_rf_slow_verify_{rand_u64()}"
     init_test_repo(dir)?
     let before = tgit_ok(dir, ["rev-parse", "master"], 10000)?
     let verify = f"touch '{dir}/.git/verify-started'; sleep 3; touch '{dir}/.git/verify-finished'"
-    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_verify", verify, 10000, [], true, now_ms() + 500)?
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_verify", verify, 10000, [], true, now_ms() + 1500)?
     assert not res.ok
     assert res.failure_phase == "hard_timeout"
-    assert res.error_msg == "hard_timeout before promotion"
+    t_assert_pre_promotion_timeout(dir, res.error_msg)?
     assert fs_exists(f"{dir}/.git/verify-started")?
     assert not fs_exists(f"{dir}/.git/verify-finished")?
     assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == before
@@ -777,10 +796,10 @@ test "slow integration merge hook hits the hard deadline without promoting" with
     let (rc, _, _) = exec_run_ex("chmod", ["+x", hook], dir, env_map, "", 10000)?
     assert rc == 0
 
-    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_merge", "true", 10000, [], true, now_ms() + 500)?
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_merge", "true", 10000, [], true, now_ms() + 1500)?
     assert not res.ok
     assert res.failure_phase == "hard_timeout"
-    assert res.error_msg == "hard_timeout before promotion"
+    t_assert_pre_promotion_timeout(dir, res.error_msg)?
     assert fs_exists(f"{dir}/.git/merge-started")?
     assert not fs_exists(f"{dir}/.git/merge-finished")?
     assert tgit_ok(dir, ["rev-parse", "master"], 10000)? == before
@@ -878,27 +897,20 @@ test "promotion preserves preexisting locks and honors the uncertain marker" wit
     }
 }
 
-test "cleanup preserves an ignored write made after quarantine rename" with fs, exec, rand, fake_clock(2000) {
-    let dir = f"/tmp/mage_test_rf_quarantined_write_{rand_u64()}"
-    init_test_repo(dir)?
-    fs_write_text(f"{dir}/.git/info/exclude", "/.mage/spill/\n")?
-    let iw = create_integration_worktree_deadline(dir, "master", "late_write", now_ms() + 10000)?
-    check_integration_worktree_clean_deadline(iw.worktree_path, now_ms() + 10000)?
-    verify_branch_owned_files_deadline(iw.worktree_path, iw.base_sha, "worker", ["worker.txt"], now_ms() + 10000)?
-    let hook = f"{dir}/.git/fsmonitor-write"
-    fs_write_text(hook, "#!/bin/sh\ncase \"$PWD\" in\n    *.cleanup_*) mkdir -p .mage/spill && echo late > .mage/spill/user.txt ;;\nesac\nexit 1\n")?
-    let env_map: Map<str, str> = {}
-    let (rc, _, _) = exec_run_ex("chmod", ["+x", hook], dir, env_map, "", 10000)?
-    assert rc == 0
-    let _ = tgit_ok(dir, ["config", "core.fsmonitor", hook], 10000)?
-    let note = cleanup_integration_worktree(iw)?
-    assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
-    assert fs_read_text(f"{iw.worktree_path}/.mage/spill/user.txt")? == "late\n"
-    assert tgit_ok(dir, ["rev-parse", iw.temp_branch], 10000)? == iw.base_sha
-    assert fs_remove(f"{iw.worktree_path}/.mage/spill/user.txt") == 0
-    let _ = tgit_ok(dir, ["config", "--unset", "core.fsmonitor"], 10000)?
-    assert cleanup_integration_worktree(iw)? == ""
-    assert not fs_exists(iw.worktree_path)?
+test "cleanup preserves an ignored write made after quarantine rename" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "cleanup preserves an ignored write made after quarantine rename"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "git", "case $PWD in\n  *.cleanup_*) case \" $* \" in *' status '*) mkdir -p .mage/spill && printf 'late\\n' > .mage/spill/user.txt;; esac;;\nesac")?
+    } else {
+        let dir = f"/tmp/mage_test_rf_quarantined_write_{rand_u64()}"
+        init_test_repo(dir)?
+        fs_write_text(f"{dir}/.git/info/exclude", "/.mage/spill/\n")?
+        let iw = create_integration_worktree_deadline(dir, "master", "late_write", now_ms() + 10000)?
+        let note = cleanup_integration_worktree(iw)?
+        assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
+        assert fs_read_text(f"{iw.worktree_path}/.mage/spill/user.txt")? == "late\n"
+        assert tgit_ok(dir, ["rev-parse", iw.temp_branch], 10000)? == iw.base_sha
+    }
 }
 
 priv fn t_run_refinery_shim(test_name: str, command: str, script: str) -> Result<void, str> needs { fs, exec, rand, env } {
@@ -955,10 +967,10 @@ test "quarantine inventories preserve a tracked write and all parked files" with
     }
 }
 
-test "quarantine root rmdir failure restores every tracked file and git pointer" with fs, exec, rand, env, fake_clock(2000) {
-    let name = "quarantine root rmdir failure restores every tracked file and git pointer"
+test "quarantine removal failure restores every surviving file and git pointer" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "quarantine removal failure restores every surviving file and git pointer"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
-        t_run_refinery_shim(name, "rmdir", "case $2 in\n  *.cleanup_??????????) printf 'late\\n' > \"$2/late.txt\" || exit 1;;\nesac")?
+        t_run_refinery_shim(name, "rm", "case $3 in\n  /tmp/mage_refinery_*.cleanup_*) printf 'late\\n' > \"$3/late.txt\"; exit 1;;\nesac")?
     } else {
         let dir = f"/tmp/mage_test_rf_rmdir_late_{rand_u64()}"
         init_test_repo(dir)?
@@ -966,7 +978,7 @@ test "quarantine root rmdir failure restores every tracked file and git pointer"
         let iw = create_integration_worktree(dir, "master", "rmdir_late")?
         let note = cleanup_integration_worktree(iw)?
         assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
-        assert note.contains("rmdir_nonempty")
+        assert note.contains("quarantine_remove_failed")
         assert fs_read_text(f"{iw.worktree_path}/late.txt")? == "late\n"
         assert fs_read_text(f"{iw.worktree_path}/val.txt")? == "original\n"
         assert fs_read_text(f"{iw.worktree_path}/base.txt")? == "base\n"
@@ -1029,11 +1041,148 @@ test "post promotion rev parse is bounded by the hard deadline" with fs, exec, r
         let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_post_verify", "true", 10000, [], true, start + 2000)?
         assert not res.ok
         assert res.failure_phase == "hard_timeout"
-        assert res.error_msg == "hard_timeout: post_promotion_verify_timed_out"
+        assert res.error_msg.starts_with("hard_timeout after promotion")
+        assert res.error_msg.contains("marker retained:")
         assert now_ms() - start < 3200
         assert fs_exists(f"{dir}/.git/promotion-finished")?
         assert fs_exists(f"{dir}/.git/post-verify-started")?
         assert not fs_exists(f"{dir}/.git/post-verify-finished")?
         assert fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
     }
+}
+
+priv fn t_shell(dir: str, script: str, args: [str]) -> Result<str, str> needs { exec } {
+    let mut cmd = ["-c", script, "sh"]
+    for arg in args {
+        cmd.push(arg)
+    }
+    let env_map: Map<str, str> = {}
+    let (rc, out, err) = exec_run_ex("sh", cmd, dir, env_map, "", 2000)?
+    if rc != 0 {
+        return Err(f"fixture shell failed: {rc}: {out} {err}")
+    }
+    return Ok(out.trim())
+}
+
+test "cleanup preserves an externally held tracked file across quarantine" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_rf_cleanup_fd_{rand_u64()}"
+    init_test_repo(dir)?
+    let iw = create_integration_worktree(dir, "master", "cleanup_fd")?
+    let ready = f"{dir}/ready"
+    let release = f"{dir}/release"
+    let done = f"{dir}/done"
+    let _ = t_shell(dir, "sh -c 'exec 9>>\"$1\"; touch \"$2\"; for i in 1 2 3 4 5 6 7 8 9 10; do [ ! -e \"$3\" ] || break; sleep 0.5; done; printf \"held edit\\n\" >&9; exec 9>&-; touch \"$4\"' sh \"$@\" </dev/null >/dev/null 2>&1 & while [ ! -e \"$2\" ]; do sleep 0.01; done", [f"{iw.worktree_path}/base.txt", ready, release, done])?
+    let note = cleanup_integration_worktree_deadline(iw, now_ms() + 2000)?
+    fs_write_text(release, "")?
+    let _ = t_shell(dir, "while [ ! -e \"$1\" ]; do sleep 0.01; done", [done])?
+    if not note.contains("open_fd_or_cwd") or not note.contains(f"[preserved integration_worktree={iw.worktree_path}]") {
+        let failure: Result<void, str> = Err(f"unexpected cleanup report: {note}")
+        failure?
+    }
+    assert fs_read_text(f"{iw.worktree_path}/base.txt")? == "base\nheld edit\n"
+}
+
+priv fn t_make_promotion_fixture(dir: str) -> Result<void, str> needs { fs, exec } {
+    init_test_repo(dir)?
+    let _ = tgit_ok(dir, ["checkout", "worker"], 10000)?
+    fs_write_text(f"{dir}/base.txt", "promoted\n")?
+    let _ = tgit_ok(dir, ["commit", "-am", "modify tracked base file"], 10000)?
+    let _ = tgit_ok(dir, ["checkout", "master"], 10000)?
+    return Ok()
+}
+
+test "timeout recovery preserves an externally held parked file" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_rf_recovery_fd_{rand_u64()}"
+    t_make_promotion_fixture(dir)?
+    let hook = f"{dir}/.git/hooks/reference-transaction"
+    fs_write_text(hook, "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read -r old new ref; do\n [ \"$ref\" = refs/heads/master ] || continue\n setsid sh -c 'exec 9>>base.txt; touch .git/holder-ready; for i in 1 2 3 4 5 6 7 8 9 10; do [ ! -e .git/holder-release ] || break; sleep 0.5; done; printf \"held edit\\n\" >&9; exec 9>&-; touch .git/holder-done' </dev/null >/dev/null 2>&1 &\n while [ ! -e .git/holder-ready ]; do sleep 0.01; done\n sleep 4\ndone\n")?
+    let _ = t_shell(dir, "chmod +x \"$1\"", [hook])?
+    let before = tgit_ok(dir, ["rev-parse", "HEAD"], 10000)?
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "recovery_fd", "true", 10000, [], true, now_ms() + 2000)?
+    fs_write_text(f"{dir}/.git/holder-release", "")?
+    let parked = t_shell(dir, "while [ ! -e .git/holder-done ]; do sleep 0.01; done; for p in .mage-promotion-recovery_*/parked/base.txt; do [ -f \"$p\" ] || exit 1; printf '%s' \"$p\"; done", [])?
+    assert not res.ok
+    assert res.error_msg.contains("open_fd_or_cwd")
+    assert res.error_msg.contains(f"{dir}/{parked}") or res.error_msg.contains(f"{dir}/.mage-promotion-recovery_")
+    assert fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+    assert tgit_ok(dir, ["rev-parse", "HEAD"], 10000)? == before
+    assert fs_read_text(f"{dir}/base.txt")? == "base\n"
+    assert fs_read_text(f"{dir}/{parked}")? == "promoted\nheld edit\n"
+}
+
+priv fn t_post_merge_timeout(revert: bool) -> Result<void, str> needs { fs, exec, rand, clock } {
+    let dir = f"/tmp/mage_rf_after_promotion_{rand_u64()}"
+    t_make_promotion_fixture(dir)?
+    let hook = f"{dir}/.git/hooks/post-merge"
+    let action = if revert { "printf 'base\\n' > base.txt" } else { "true" }
+    fs_write_text(hook, f"#!/bin/sh\n[ -d .git ] || exit 0\ngit rev-parse HEAD > .git/advanced-head\n{action}\nsleep 4\n")?
+    let _ = t_shell(dir, "chmod +x \"$1\"", [hook])?
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "after_promotion", "true", 10000, [], true, now_ms() + 2000)?
+    assert not res.ok
+    assert res.failure_phase == "hard_timeout"
+    assert res.error_msg.starts_with("hard_timeout after promotion (base branch already advanced)")
+    assert tgit_ok(dir, ["rev-parse", "HEAD"], 10000)? == fs_read_text(f"{dir}/.git/advanced-head")?.trim()
+    if revert {
+        assert fs_read_text(f"{dir}/base.txt")? == "base\n"
+        assert res.error_msg.contains("concurrent_base_edit_preserved")
+        assert res.error_msg.contains("marker retained:")
+        assert fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+    } else {
+        assert fs_read_text(f"{dir}/base.txt")? == "promoted\n"
+        assert res.error_msg.contains("uncertain marker cleared")
+        assert not fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+    }
+    return Ok()
+}
+
+test "promotion timeout preserves an intentional revert to the old blob" with fs, exec, rand, fake_clock(2000) {
+    t_post_merge_timeout(true)?
+}
+
+test "a timed out post-merge hook is reported after promotion" with fs, exec, rand, fake_clock(2000) {
+    t_post_merge_timeout(false)?
+}
+
+test "clean quarantine with 100 tracked files completes inside two seconds" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_rf_bulk_cleanup_{rand_u64()}"
+    init_test_repo(dir)?
+    fs_mkdir_all(f"{dir}/bulk")?
+    for i in 0..100 {
+        fs_write_text(f"{dir}/bulk/{i}.txt", f"fixture {i}\n")?
+    }
+    let _ = tgit_ok(dir, ["add", "bulk"], 10000)?
+    let _ = tgit_ok(dir, ["commit", "-m", "bulk cleanup fixture"], 10000)?
+    let iw = create_integration_worktree(dir, "master", "bulk_cleanup")?
+    let start = now_ms()
+    assert cleanup_integration_worktree_deadline(iw, start + 2000)? == ""
+    assert now_ms() - start < 2000
+    assert not fs_exists(iw.worktree_path)?
+}
+
+test "expired integration cleanup preserves the original checkout" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_rf_expired_cleanup_{rand_u64()}"
+    init_test_repo(dir)?
+    let iw = create_integration_worktree(dir, "master", "expired_cleanup")?
+    let note = cleanup_integration_worktree_deadline(iw, now_ms())?
+    assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
+    assert note.contains("hard_timeout during worktree cleanup")
+    assert fs_read_text(f"{iw.worktree_path}/base.txt")? == "base\n"
+    assert tgit_ok(iw.worktree_path, ["rev-parse", "HEAD"], 10000)? == iw.base_sha
+}
+
+test "integration cleanup preserves a directory held as an external CWD" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_rf_cleanup_cwd_{rand_u64()}"
+    init_test_repo(dir)?
+    let iw = create_integration_worktree(dir, "master", "cleanup_cwd")?
+    let ready = f"{dir}/ready"
+    let release = f"{dir}/release"
+    let done = f"{dir}/done"
+    let _ = t_shell(dir, "sh -c 'cd -- \"$1\" || exit 1; touch \"$2\"; for i in 1 2 3 4 5 6 7 8 9 10; do [ ! -e \"$3\" ] || break; sleep 0.5; done; cd /; touch \"$4\"' sh \"$@\" </dev/null >/dev/null 2>&1 & while [ ! -e \"$2\" ]; do sleep 0.01; done", [iw.worktree_path, ready, release, done])?
+    let note = cleanup_integration_worktree_deadline(iw, now_ms() + 2000)?
+    fs_write_text(release, "")?
+    let _ = t_shell(dir, "while [ ! -e \"$1\" ]; do sleep 0.01; done", [done])?
+    assert note.contains("open_fd_or_cwd")
+    assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
+    assert fs_read_text(f"{iw.worktree_path}/base.txt")? == "base\n"
+    assert cleanup_integration_worktree_deadline(iw, now_ms() + 2000)? == ""
 }

@@ -164,7 +164,7 @@ priv fn check_deadline_delegate(preserve: bool) -> Result<i64, str> needs { fs, 
     let marker = f"{scratch}/child-started"
     let worker = f"{scratch}/worker"
     if preserve {
-        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_delegate_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user;; esac")?
+        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_delegate_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user; echo checkout-owned > .mage/worktree_owner.json;; esac")?
     }
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
@@ -215,9 +215,72 @@ priv fn assert_worker_spill(marker: str, out: str) -> Result<void, str> needs { 
     let path = fs_read_text(marker)?.trim()
     assert out.contains(path)
     assert fs_read_text(f"{path}/.mage/spill/step_user")? == "keep\n"
+    assert fs_read_text(f"{path}/.mage/worktree_owner.json")? == "checkout-owned\n"
     assert deadline_test_git(path, ["symbolic-ref", "--short", "HEAD"])? != "main"
     let _ = exec_run("rm", ["-r", "--", path], "/tmp", 5000)?
     return Ok()
+}
+
+priv fn check_open_worker(holder: str) -> Result<void, str> needs { fs, exec, clock, rand } {
+    let scratch = f"/tmp/mage_worker_holder_{rand_u64()}"
+    let repo = f"{scratch}/repo"
+    let work = f"{scratch}/worker"
+    let _ = deadline_test_repo(repo)?
+    defer exec_run("rm", ["-rf", "--", scratch], "/tmp", 5000)
+    let _ = deadline_test_git(repo, ["worktree", "add", "-b", "worker", work])?
+    let script = r#"
+set -eu
+if [ "$1" = fd ]; then exec 3>>worker/val.txt; else cd worker; fi
+printf '%s\n' "$$" > "$2/ready"
+while [ ! -f "$2/go" ]; do sleep .02; done
+if [ "$1" = fd ]; then printf 'late\n' >&3; else printf 'late\n' >>val.txt; fi
+"#
+    let h = exec_spawn("sh", ["-c", script, "sh", holder, scratch], scratch, {}, false, "")?
+    defer exec_wait(h, 2000, 4096)
+    let (rc, _, err) = exec_run_ex("sh", ["-c", "while [ ! -s ready ]; do sleep .02; done"], scratch, {}, "", 2000)?
+    if rc != 0 { return Err(f"holder did not start: {err}") }
+    let pid = fs_read_text(f"{scratch}/ready")?.trim()
+    let link = if holder == "fd" { f"/proc/{pid}/fd/3" } else { f"/proc/{pid}/cwd" }
+    let (link_rc, target, link_err) = exec_run_ex("readlink", ["--", link], scratch, {}, "", 2000)?
+    if link_rc != 0 or not target.starts_with(work) { return Err(f"holder link {link} unreadable: {target} {link_err}") }
+    let note = safe_cleanup_worker_worktree(repo, work, "worker", true, false, Ok([]), [], now_ms() + 2500)
+    fs_write_text(f"{scratch}/go", "")?
+    let preserved: Result<void, str> = if note.contains(f"worktree={work}]") and note.contains("open file descriptor or working directory") { Ok() } else { Err(f"{holder}: unexpected cleanup note: {note}") }
+    preserved?
+    let (done, _, done_err) = exec_wait(h, 2000, 4096)?
+    if done != 0 { return Err(f"holder did not finish: {done_err}") }
+    assert fs_read_text(f"{work}/val.txt")? == "broken\nlate\n"
+    return Ok()
+}
+
+test "v0514 worker cleanup preserves a clean tree held by an external FD or CWD" with fs, exec, fake_clock(1000), rand {
+    check_open_worker("fd")?
+    check_open_worker("cwd")?
+}
+
+test "v0514 worker cleanup preserves an expired worktree and removes 100 clean files within two seconds" with fs, exec, fake_clock(1000), rand {
+    let scratch = f"/tmp/mage_worker_budget_{rand_u64()}"
+    let repo = f"{scratch}/repo"
+    let work = f"{scratch}/worker"
+    let _ = deadline_test_repo(repo)?
+    defer exec_run("rm", ["-rf", "--", scratch], "/tmp", 5000)
+    for i in 0..100 { fs_write_text(f"{repo}/file_{i}", "tracked\n")? }
+    let _ = deadline_test_git(repo, ["add", "."])?
+    let _ = deadline_test_git(repo, ["commit", "-m", "100 files"])?
+    let _ = deadline_test_git(repo, ["worktree", "add", "-b", "worker", work])?
+    let expired = safe_cleanup_worker_worktree(repo, work, "worker", true, false, Ok([]), [], now_ms() - 1)
+    assert expired.contains(f"worktree={work}]")
+    assert expired.contains("hard_timeout")
+    assert fs_read_text(f"{work}/file_99")? == "tracked\n"
+    let deadline = now_ms() + 2000
+    let note = safe_cleanup_worker_worktree(repo, work, "worker", true, false, Ok([]), [], deadline)
+    let clean: Result<void, str> = if note == "" { Ok() } else { Err(note) }
+    clean?
+    assert not fs_exists(work)?
+    let registered = deadline_test_git(repo, ["worktree", "list", "--porcelain"])?
+    assert not registered.contains(work)
+    let branches = deadline_test_git(repo, ["branch", "--list", "worker"])?
+    assert branches == ""
 }
 
 priv fn assert_preservation_note(dir: str, marker: str, out: str) -> Result<void, str> needs { fs, exec } {
@@ -254,7 +317,13 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
         install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret; sleep 4; touch {finished};; esac")?
     }
     if scenario == "preserve" {
-        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_repair_*|/tmp/mage_wt_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user;; esac")?
+        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_repair_*|/tmp/mage_wt_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user; echo checkout-owned > .mage/worktree_owner.json;; esac")?
+    }
+    if scenario == "posthook" {
+        let hook = f"{dir}/.git/hooks/post-merge"
+        fs_write_text(hook, f"#!/bin/sh\nif [ \"$PWD\" = {dir} ]; then git rev-parse HEAD > {marker}; exec sleep 8; fi\n")?
+        let (chmod_rc, _, chmod_err) = exec_run("chmod", ["+x", hook], dir, 2000)?
+        if chmod_rc != 0 { return Err(chmod_err) }
     }
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
@@ -263,7 +332,7 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
     let url = f"{host}:{port}/v1/chat/completions"
     let root = deadline_test_root()?
     let magic = resolve_magic_bin()
-    let timeout = if scenario == "preserve" { "10" } else if scenario == "baseline" { "7" } else { "2" }
+    let timeout = if scenario == "preserve" { "10" } else if scenario == "baseline" { "7" } else if scenario == "posthook" { "3" } else { "2" }
     let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": timeout}
     let mut result: Result<(i64, str, str), str> = Err("not run")
     scope {
@@ -277,6 +346,16 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
         assert out.contains("\"merges_ok\":1")
         assert_preservation_note(dir, marker, out)?
         assert_worker_spill(worker, out)?
+        assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    } else if scenario == "posthook" {
+        if not out.contains("hard_timeout after promotion") { return Err(f"missing post-promotion timeout: {out} {err}") }
+        assert rc != 0
+        assert out.contains("\"merges_ok\":1")
+        assert out.contains("uncertain_marker=")
+        assert not out.contains("hard_timeout before promotion")
+        let current = deadline_test_git(dir, ["rev-parse", "HEAD"])?
+        assert current != base
+        assert current == fs_read_text(marker)?.trim()
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
     } else {
         if not out.contains("hard_timeout") { return Err(f"repair did not report hard_timeout: {out} {err}") }
@@ -294,6 +373,10 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
     }
     let _ = exec_run("rm", ["-r", "--", scratch], "/tmp", 5000)
     return Ok(0)
+}
+
+test "v0514 repair reports a post-promotion timeout without masking the advanced ref" with fs, exec, net, env, async, rand {
+    let _ = check_repair_deadline("posthook")?
 }
 
 test "v058 P1 repair never promotes after a slow verifier exceeds the hard deadline" with fs, exec, net, env, async, rand {
@@ -316,15 +399,32 @@ test "v058 P0 repair reports the preserved integration worktree on merge success
     let _ = check_repair_deadline("preserve")?
 }
 
-priv fn check_team_checkout(preserve: bool) -> Result<void, str> needs { fs, exec, net, env, async, rand } {
+priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec, net, env, async, rand } {
     let scratch = f"/tmp/mage_astra_team_{rand_u64()}"
     let dir = f"{scratch}/repo"
     let base = deadline_test_repo(dir)?
     let marker = f"{scratch}/checkout-started"
     let finished = f"{scratch}/checkout-finished"
     let worker = f"{scratch}/worker"
+    let preserve = scenario == "preserve"
+    let cleanup_timeout = scenario == "cleanup_timeout"
+    let cleanup_failure = scenario == "cleanup_failure"
+    let mut vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": if preserve or cleanup_failure { "10" } else if cleanup_timeout { "3" } else { "2" }}
     if preserve {
-        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_repair_*|/tmp/mage_wt_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user;; esac")?
+        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_repair_*|/tmp/mage_wt_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user; echo checkout-owned > .mage/worktree_owner.json;; esac")?
+    } else if cleanup_timeout or cleanup_failure {
+        let cmd = if cleanup_timeout { "git" } else { "rm" }
+        let shim = f"{scratch}/{cmd}"
+        let script = if cleanup_timeout {
+            f"case \"$PWD:$*\" in /tmp/mage_wt_*.cleanup_*:'ls-files -v -z') pwd > {marker}; sleep 8; touch {finished};; esac\nexec /usr/bin/git \"$@\"\n"
+        } else {
+            f"case \"$4\" in /tmp/mage_wt_*.cleanup_*) printf '%s\\n' \"$4\" > {marker}; /usr/bin/rm -f -- \"$4/.mage/worktree_owner.json\"; exit 1;; esac\nexec /usr/bin/rm \"$@\"\n"
+        }
+        fs_write_text(shim, "#!/bin/sh\n" + script)?
+        let (rc, _, err) = exec_run("chmod", ["+x", shim], scratch, 2000)?
+        if rc != 0 { return Err(err) }
+        let path = env_get("PATH").unwrap_or("/usr/bin:/bin")
+        vars.insert("PATH", f"{scratch}:{path}")
     } else {
         install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_wt_*) pwd > {marker}; sleep 2.5; touch {finished};; esac")?
     }
@@ -337,7 +437,6 @@ priv fn check_team_checkout(preserve: bool) -> Result<void, str> needs { fs, exe
     let url = f"{host}:{port}/v1/chat/completions"
     let root = deadline_test_root()?
     let magic = resolve_magic_bin()
-    let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": if preserve { "10" } else { "2" }}
     let mut result: Result<(i64, str, str), str> = Err("not run")
     scope {
         spawn deadline_test_server(srv, "")
@@ -351,6 +450,25 @@ priv fn check_team_checkout(preserve: bool) -> Result<void, str> needs { fs, exe
         assert_preservation_note(dir, marker, out)?
         assert_worker_spill(worker, out)?
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    } else if cleanup_timeout or cleanup_failure {
+        if not fs_exists(marker)? { return Err(f"worker cleanup shim did not run: {out} {err}") }
+        let quarantine = fs_read_text(marker)?.trim()
+        let suffix = quarantine.find(".cleanup_")
+        assert suffix > 0
+        let path = if cleanup_timeout { quarantine } else { quarantine[..suffix] }
+        assert out.contains(f"worktree={path}]")
+        assert fs_read_text(f"{path}/val.txt")? == "fixed\n"
+        assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+        assert out.contains("\"merge_ok\":true")
+        if cleanup_timeout {
+            assert rc != 0
+            assert out.contains("hard_timeout after promotion")
+            assert not fs_exists(finished)?
+        } else {
+            assert rc == 0
+            assert not fs_exists(quarantine)?
+        }
+        let _ = exec_run("rm", ["-rf", "--", path], "/tmp", 5000)?
     } else {
         if not out.contains("hard_timeout") { return Err(f"team did not report hard_timeout: {out} {err}") }
         assert rc != 0
@@ -367,11 +485,19 @@ priv fn check_team_checkout(preserve: bool) -> Result<void, str> needs { fs, exe
 }
 
 test "v058 P1 team spends its two second deadline on worker checkout without promoting" with fs, exec, net, env, async, rand {
-    check_team_checkout(false)?
+    check_team_checkout("checkout_timeout")?
 }
 
 test "v058 P0 team reports the preserved integration worktree on merge success" with fs, exec, net, env, async, rand {
-    check_team_checkout(true)?
+    check_team_checkout("preserve")?
+}
+
+test "v0514 team reports worker cleanup timeout with the promoted ref and surviving quarantine" with fs, exec, net, env, async, rand {
+    check_team_checkout("cleanup_timeout")?
+}
+
+test "v0514 team restores and reports the surviving worktree after partial removal" with fs, exec, net, env, async, rand {
+    check_team_checkout("cleanup_failure")?
 }
 
 priv fn astra_parent_server(srv: i64) -> Result<void, str> needs { net } {

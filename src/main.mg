@@ -2532,9 +2532,12 @@ priv fn is_worker_porcelain_runtime_path(path: str) -> bool {
     return is_worker_mage_runtime_untracked(path)
 }
 
-priv fn worker_cleanup_command(dir: str, cmd: str, args: [str]) -> Result<str, str> needs { exec } {
+priv fn worker_cleanup_command(dir: str, cmd: str, args: [str], deadline_ms: i64) -> Result<str, str> needs { exec, clock } {
+    if deadline_expired(deadline_ms) { return Err("hard_timeout") }
     let vars: Map<str, str> = {}
-    let (rc, out, err) = exec_run_ex(cmd, args, dir, vars, "", 10000)?
+    let result = exec_run_ex(cmd, args, dir, vars, "", deadline_timeout(10000, deadline_ms))
+    if deadline_expired(deadline_ms) { return Err("hard_timeout") }
+    let (rc, out, err) = result?
     if rc != 0 or err != "" or out.len() >= 16 * 1024 * 1024 {
         return Err(f"{cmd} failed (rc={rc}): {err.trim()}")
     }
@@ -2555,191 +2558,122 @@ priv fn worker_cleanup_nul_fields(raw: str) -> Result<[str], str> {
     return Ok(fields)
 }
 
-priv fn worker_cleanup_status(path: str) -> Result<[str], str> needs { exec } {
-    let raw = worker_cleanup_command(path, "git", ["status", "--ignored", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"])?
+priv fn worker_cleanup_status(path: str, deadline_ms: i64) -> Result<[str], str> needs { exec, clock } {
+    let raw = worker_cleanup_command(path, "git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.filemode=true", "status", "--ignored", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"], deadline_ms)?
     return worker_cleanup_nul_fields(raw)
 }
 
-priv fn snapshot_worker_mage_files(path: str) -> Result<[str], str> needs { exec } {
+priv fn snapshot_worker_mage_files(path: str, deadline_ms: i64) -> Result<[str], str> needs { exec, clock } {
     let mut files: [str] = []
-    for entry in worker_cleanup_status(path)? {
+    for entry in worker_cleanup_status(path, deadline_ms)? {
         if entry.starts_with("?? .mage/") or entry.starts_with("!! .mage/") { files.push(entry[3..]) }
     }
     return Ok(files)
 }
 
-struct WorkerCleanupMove {
-    path: str
-    slot: str
-    stamp: str
-}
-
-priv fn worker_cleanup_real_parents(root: str, path: str, create: bool) -> Result<void, str> needs { exec } {
-    let parts = path.split("/")
-    let mut parent = root
-    for i in 0..parts.len() - 1 {
-        let component = parts[i]
-        if component == "" or component == "." or component == ".." { return Err("unsafe parent") }
-        parent = f"{parent}/{component}"
-        if create { let _ = worker_cleanup_command(root, "mkdir", ["--", parent]) }
-        let _ = worker_cleanup_command(root, "sh", ["-c", "[ -d \"$1\" ] && [ ! -L \"$1\" ]", "sh", parent])?
+priv fn cleanup_check_open_paths(repo: str, q: str, deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
+    let script = r#"
+set -o pipefail
+[ -d /proc/self/fd ] || exit 2
+IFS= read -r -d '' root < <(realpath -ez -- "$1") || exit 2
+printf '%s\0' "$root"
+printf '%s\0' /proc/[0-9]*/cwd /proc/[0-9]*/fd/[0-9]* |
+    { grep -zvE "^/proc/($$|$PPID)/"; [ "$?" -le 1 ]; } |
+    xargs -0 -r sh -c 'find "$@" -maxdepth 0 -type l -printf "%l\0" 2>/dev/null; [ "$?" -le 1 ]' sh |
+    { grep -zF -- "$root"; [ "$?" -le 1 ]; }
+"#
+    let raw = worker_cleanup_command(repo, "bash", ["-c", script, "bash", q], deadline_ms)?
+    let paths = worker_cleanup_nul_fields(raw)?
+    if paths.len() == 0 { return Err("missing canonical quarantine path") }
+    let root = paths[0]
+    for i in 1..paths.len() {
+        let path = paths[i]
+        if path == root or path == f"{root} (deleted)" or path.starts_with(f"{root}/") {
+            return Err("worktree has an open file descriptor or working directory")
+        }
     }
     return Ok()
 }
 
-priv fn worker_cleanup_stamp(repo: str, path: str, expected_mode: str, expected_sha: str) -> Result<str, str> needs { exec } {
-    let _ = worker_cleanup_command(repo, "sh", ["-c", "[ -f \"$1\" ] && [ ! -L \"$1\" ]", "sh", path])?
-    let stat = worker_cleanup_command(repo, "stat", ["-c", "%h %A %d %i", "--", path])?
-    if not stat.starts_with("1 -") or stat.len() < 12 { return Err("unexpected file type or link count") }
-    let mode = if stat[5..6] == "x" or stat[5..6] == "s" { "100755" } else { "100644" }
-    let sha = worker_cleanup_command(repo, "git", ["hash-object", "--no-filters", "--", path])?
-    if expected_mode != "" and (expected_mode != mode or expected_sha != sha.trim()) {
-        return Err(f"tracked file changed: {path}")
+priv fn cleanup_check_quarantine(repo: str, q: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
+    let index = worker_cleanup_command(q, "git", ["ls-files", "-v", "-z"], deadline_ms)?
+    for entry in worker_cleanup_nul_fields(index)? {
+        if not entry.starts_with("H ") { return Err("worktree has index entries that can hide changes") }
     }
-    return Ok(stat + sha)
-}
-
-priv fn worker_cleanup_stage(repo: str, q: str, trash: str, path: str, mode: str, sha: str, mut moved: [WorkerCleanupMove]) -> Result<void, str> needs { exec } {
-    worker_cleanup_real_parents(q, path, false)?
-    let from = f"{q}/{path}"
-    let stamp = worker_cleanup_stamp(repo, from, mode, sha)?
-    let slot = f"{trash}/{moved.len()}"
-    moved.push(WorkerCleanupMove(path: path, slot: slot, stamp: stamp))
-    let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "-nT", "--", from, slot])?
-    if worker_cleanup_stamp(repo, slot, mode, sha)? != stamp { return Err(f"file changed during move: {path}") }
-    return Ok()
-}
-
-priv fn worker_cleanup_empty_dirs(root: str, rel: str, mut removed: [str]) -> Result<void, str> needs { fs, exec } {
-    let current = if rel == "" { root } else { f"{root}/{rel}" }
-    for name in fs_list_dir(current)? {
-        if rel == "" and name == ".git" { continue }
-        let path = if rel == "" { name } else { f"{rel}/{name}" }
-        let _ = worker_cleanup_command(root, "sh", ["-c", "[ -d \"$1\" ] && [ ! -L \"$1\" ]", "sh", path])?
-        worker_cleanup_empty_dirs(root, path, mut removed)?
-        let _ = worker_cleanup_command(root, "rmdir", ["--", path])?
-        removed.push(path)
-    }
-    return Ok()
-}
-
-priv fn worker_cleanup_quarantine(repo: str, q: str, trash: str, pre_existing: [str], runtime_files: [str], mut moved: [WorkerCleanupMove], mut removed: [str]) -> Result<void, str> needs { fs, exec } {
-    let entries = worker_cleanup_status(q)?
-    for entry in entries {
-        if not (entry.starts_with("?? ") or entry.starts_with("!! ")) { return Err("worker checkout has tracked changes") }
+    cleanup_check_open_paths(repo, q, deadline_ms)?
+    for entry in worker_cleanup_status(q, deadline_ms)? {
+        if not (entry.starts_with("?? ") or entry.starts_with("!! ")) { return Err("worktree has tracked changes") }
         let p = entry[3..]
         let allowed = if entry.starts_with("!! ") { is_worker_mage_runtime_untracked(p) } else { is_worker_porcelain_runtime_path(p) }
         if not allowed or str_list_contains(pre_existing, p) or not str_list_contains(runtime_files, p) {
-            return Err(f"worker checkout contains additional data: {p}")
+            return Err(f"worktree contains additional data: {p}")
         }
     }
-    for entry in entries { worker_cleanup_stage(repo, q, trash, entry[3..], "", "", mut moved)? }
-    if worker_cleanup_status(q)?.len() != 0 { return Err("worker checkout changed during cleanup") }
-    let raw = worker_cleanup_command(q, "git", ["ls-tree", "-r", "-z", "HEAD"])?
-    for entry in worker_cleanup_nul_fields(raw)? {
-        let tab = entry.find("\t")
-        if tab < 0 { return Err("invalid HEAD tree entry") }
-        let header = entry[..tab].split(" ")
-        let path = entry[tab + 1..]
-        if header.len() != 3 or header[1] != "blob" or (header[0] != "100644" and header[0] != "100755") {
-            return Err("unsupported HEAD tree entry")
-        }
-        if path == ".git" or path.starts_with(".git/") { return Err("unexpected git pointer path") }
-        worker_cleanup_stage(repo, q, trash, path, header[0], header[2], mut moved)?
-    }
-    worker_cleanup_empty_dirs(q, "", mut removed)?
-    worker_cleanup_stage(repo, q, trash, ".git", "", "", mut moved)?
-    let _ = worker_cleanup_command(repo, "rmdir", ["--", q])?
-    for item in moved {
-        if worker_cleanup_stamp(repo, item.slot, "", "")? != item.stamp { return Err(f"file changed during cleanup: {item.path}") }
-    }
-    return Ok()
+    return cleanup_check_open_paths(repo, q, deadline_ms)
 }
 
-priv fn worker_preserved_path(note: str, fallback: str) -> str {
-    let marker = note.find(" worktree=")
-    if marker < 0 { return fallback }
-    let tail = note[marker + 10..]
-    let end = tail.find("]")
-    if end < 0 { return fallback }
-    return tail[..end].split(" trash=")[0]
+priv fn cleanup_preserved_note(label: str, path: str, reason: str) -> str {
+    return append_report_note(f"[preserved {label}={path}]", reason)
 }
 
-priv fn worker_cleanup_path_present(repo: str, path: str) -> bool needs { exec } {
-    let vars: Map<str, str> = {}
-    return match exec_run_ex("sh", ["-c", "[ ! -e \"$1\" ] && [ ! -L \"$1\" ]", "sh", path], repo, vars, "", 10000) {
-        Ok(t) => t.0 != 0
-        Err(_) => true
-    }
+priv fn cleanup_preserved_result(label: str, path: str, reason: str) -> (str, str) {
+    return (cleanup_preserved_note(label, path, reason), path)
 }
 
-priv fn worker_cleanup_restore(repo: str, wt_path: str, q: str, trash: str, moved: [WorkerCleanupMove], removed: [str]) -> str needs { exec } {
-    let _ = worker_cleanup_command(repo, "mkdir", ["--", q])
-    let mut i = removed.len()
-    while i > 0 {
-        i -= 1
-        let dir = removed[i]
-        if worker_cleanup_real_parents(q, dir, true).is_ok() { let _ = worker_cleanup_command(q, "mkdir", ["--", dir]) }
-    }
-    for item in moved {
-        if worker_cleanup_path_present(repo, item.slot) and worker_cleanup_real_parents(q, item.path, true).is_ok() {
-            let _ = worker_cleanup_command(q, "mv", ["--no-copy", "-nT", "--", item.slot, item.path])
-        }
-    }
-    let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "-nT", "--", q, wt_path])
-    let path = if worker_cleanup_path_present(repo, q) { q } else { wt_path }
-    if worker_cleanup_command(repo, "rmdir", ["--", trash]).is_ok() { return f"worktree={path}" }
-    return f"worktree={path} trash={trash}"
-}
-
-fn safe_cleanup_worker_worktree(repo_dir: str, wt_path: str, branch: str, owned: bool, resumed: bool, pre_existing_files: Result<[str], str>, runtime_files: [str]) -> Result<str, str> needs { fs, exec } {
-    let preserved = f"[preserved branch={branch} worktree={wt_path}]"
-    if not owned or resumed { return Ok(preserved) }
-    let pre_existing = match pre_existing_files {
-        Ok(files) => files
-        Err(_) => return Ok(preserved)
-    }
-    if not worker_cleanup_command(repo_dir, "git", ["worktree", "lock", "--reason", "mage cleanup", "--", wt_path]).is_ok() { return Ok(preserved) }
-    let note = cleanup_locked_worker_worktree(repo_dir, wt_path, branch, pre_existing, runtime_files)
-    let _ = worker_cleanup_command(repo_dir, "git", ["worktree", "unlock", "--", wt_path])
-    match note {
-        Ok(s) { if s != "" { return Ok(s) } }
-        Err(e) => return Ok(append_report_note(preserved, e))
-    }
-    if worker_cleanup_path_present(repo_dir, wt_path) { return Ok(preserved) }
-    let _ = worker_cleanup_command(repo_dir, "git", ["worktree", "prune", "--expire", "now"])?
-    let _ = worker_cleanup_command(repo_dir, "git", ["branch", "-D", "--", branch])?
-    return Ok("")
-}
-
-priv fn cleanup_locked_worker_worktree(repo: str, wt_path: str, branch: str, pre_existing: [str], runtime_files: [str]) -> Result<str, str> needs { fs, exec } {
-    let q_raw = worker_cleanup_command(repo, "mktemp", ["-d", "--", f"{wt_path}.cleanup_XXXXXXXXXX"])?
-    let q = q_raw[..q_raw.len() - 1]
-    let trash_raw = match worker_cleanup_command(repo, "mktemp", ["-d", "--", f"{wt_path}.trash_XXXXXXXXXX"]) {
-        Ok(s) => s
-        Err(e) {
-            let _ = worker_cleanup_command(repo, "rmdir", ["--", q])
-            return Err(e)
-        }
-    }
-    let trash = trash_raw[..trash_raw.len() - 1]
-    match worker_cleanup_command(repo, "mv", ["--no-copy", "-T", "--", wt_path, q]) {
+priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> (str, str) needs { fs, exec, clock, rand } {
+    if not fs_is_dir(path) { return ("", "") }
+    let locked = worker_cleanup_command(repo, "git", ["worktree", "lock", "--reason", "mage cleanup", "--", path], deadline_ms)
+    match locked {
+        Err(e) => return cleanup_preserved_result(label, path, e)
         Ok(_) {}
-        Err(e) {
-            let _ = worker_cleanup_command(repo, "rmdir", ["--", q, trash])
-            return Err(e)
+    }
+    let q = f"{path}.cleanup_{rand_u64()}"
+    let renamed = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", path, q], deadline_ms)
+    let outcome = match renamed {
+        Ok(_) => match cleanup_check_quarantine(repo, q, pre_existing, runtime_files, deadline_ms) {
+            Ok(_) => worker_cleanup_command(repo, "rm", ["-rf", "--one-file-system", "--", q], deadline_ms)
+            Err(e) => Err(e)
         }
+        Err(e) => Err(e)
     }
-    let mut moved: [WorkerCleanupMove] = []
-    let mut removed: [str] = []
-    let staged = worker_cleanup_quarantine(repo, q, trash, pre_existing, runtime_files, mut moved, mut removed)
-    if not staged.is_ok() or worker_cleanup_path_present(repo, wt_path) {
-        let paths = worker_cleanup_restore(repo, wt_path, q, trash, moved, removed)
-        return Ok(f"[preserved branch={branch} {paths}]")
+    let mut reason = match outcome {
+        Ok(_) => ""
+        Err(e) => e
     }
-    for item in moved { let _ = worker_cleanup_command(repo, "unlink", ["--", item.slot])? }
-    let _ = worker_cleanup_command(repo, "rmdir", ["--", trash])?
-    return Ok("")
+    if fs_is_dir(q) {
+        if reason == "" { reason = "quarantine removal incomplete" }
+        let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", q, path], deadline_ms)
+    }
+    if fs_is_dir(q) {
+        let _ = worker_cleanup_command(repo, "git", ["worktree", "repair", q], deadline_ms)
+        let _ = worker_cleanup_command(repo, "git", ["worktree", "unlock", "--", q], deadline_ms)
+        return cleanup_preserved_result(label, q, reason)
+    }
+    let _ = worker_cleanup_command(repo, "git", ["worktree", "unlock", "--", path], deadline_ms)
+    if fs_is_dir(path) { return cleanup_preserved_result(label, path, reason) }
+    match worker_cleanup_command(repo, "git", ["worktree", "remove", "--", path], deadline_ms) {
+        Err(e) => return (append_report_note(reason, f"cleanup retained branch={branch}: {e}"), "")
+        Ok(_) {}
+    }
+    return match worker_cleanup_command(repo, "git", ["branch", "-D", "--", branch], deadline_ms) {
+        Ok(_) => (reason, "")
+        Err(e) => (append_report_note(reason, f"cleanup retained branch={branch}: {e}"), "")
+    }
+}
+
+priv fn cleanup_worker_worktree_result(repo_dir: str, wt_path: str, branch: str, owned: bool, resumed: bool, pre_existing_files: Result<[str], str>, runtime_files: [str], deadline_ms: i64) -> (str, str) needs { fs, exec, clock, rand } {
+    let label = f"branch={branch} worktree"
+    if not fs_is_dir(wt_path) { return ("", "") }
+    if deadline_expired(deadline_ms) { return cleanup_preserved_result(label, wt_path, "hard_timeout") }
+    if not owned or resumed { return cleanup_preserved_result(label, wt_path, "") }
+    return match pre_existing_files {
+        Ok(files) => cleanup_registered_worktree(repo_dir, wt_path, branch, label, files, runtime_files, deadline_ms)
+        Err(e) => cleanup_preserved_result(label, wt_path, e)
+    }
+}
+
+fn safe_cleanup_worker_worktree(repo_dir: str, wt_path: str, branch: str, owned: bool, resumed: bool, pre_existing_files: Result<[str], str>, runtime_files: [str], deadline_ms: i64) -> str needs { fs, exec, clock, rand } {
+    return cleanup_worker_worktree_result(repo_dir, wt_path, branch, owned, resumed, pre_existing_files, runtime_files, deadline_ms).0
 }
 
 priv fn check_worker_workdir_clean(workdir: str) -> Result<void, str> needs { exec } {
@@ -5666,15 +5600,15 @@ priv fn configure_repo_magic_merge(repo_dir: str, deadline_ms: i64) -> Result<(s
     return Ok((base_branch, base_sha))
 }
 
-priv fn remove_empty_worktree_root(path: str) needs { exec } {
-    let _ = exec_run("rmdir", ["--", path], "/tmp", 15000)
+priv fn remove_empty_worktree_root(path: str, deadline_ms: i64) needs { exec, clock } {
+    let _ = worker_cleanup_command("/tmp", "rmdir", ["--", path], deadline_ms)
 }
 
-fn finish_worktree_root(path: str, preserved_count: i64) -> str needs { fs, exec } {
+fn finish_worktree_root(path: str, preserved_count: i64, deadline_ms: i64) -> str needs { fs, exec, clock } {
     if preserved_count > 0 {
         return path
     }
-    remove_empty_worktree_root(path)
+    remove_empty_worktree_root(path, deadline_ms)
     return match fs_exists(path) {
         Ok(exists) => if exists { path } else { "" }
         _ => path
@@ -6133,14 +6067,8 @@ priv fn run_oracle_cmd(repo_dir: str, oracle_cmd: str, coord: Mutex<Coordinator>
     }
 }
 
-priv fn integration_cleanup_note(iw: IntegrationWorktree) -> str needs { fs, exec } {
-    if fs_is_dir(iw.worktree_path) and not can_remove_worker_worktree(iw.worktree_path, true, false) {
-        return f"[preserved integration_worktree={iw.worktree_path}] worktree is not safe to remove"
-    }
-    return match cleanup_integration_worktree(iw) {
-        Ok(note) => note
-        Err(error) => error
-    }
+priv fn integration_cleanup_note(iw: IntegrationWorktree, deadline_ms: i64) -> str needs { fs, exec, clock, rand } {
+    return cleanup_registered_worktree(iw.repo_dir, iw.worktree_path, iw.temp_branch, "integration_worktree", [], [], deadline_ms).0
 }
 
 priv fn create_integration_worktree_before_deadline(repo_dir: str, base_branch: str, task_id: str, deadline_ms: i64) -> Result<IntegrationWorktree, str> needs { fs, exec, rand, clock } {
@@ -6160,24 +6088,78 @@ priv fn create_integration_worktree_before_deadline(repo_dir: str, base_branch: 
     match git_before_deadline(repo_dir, ["worktree", "add", "-b", iw.temp_branch, iw.worktree_path, base_sha], 30000, deadline_ms) {
         Ok(added) {
             if added.0 == 0 { return Ok(iw) }
-            return Err(append_report_note(f"refinery: git worktree add failed: {added.2.trim()}", integration_cleanup_note(iw)))
+            return Err(append_report_note(f"refinery: git worktree add failed: {added.2.trim()}", integration_cleanup_note(iw, deadline_ms)))
         }
-        Err(e) => return Err(append_report_note(e, integration_cleanup_note(iw)))
+        Err(e) => return Err(append_report_note(e, integration_cleanup_note(iw, deadline_ms)))
     }
 }
 
-priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
-    if deadline_expired(deadline_ms) { return Err("hard_timeout") }
-    let result = promote_integration_commit_deadline(iw, sha, tree, deadline_ms)
-    if deadline_expired(deadline_ms) and not result.is_ok() { return Err("hard_timeout") }
-    return result
+priv fn promotion_marker_path(iw: IntegrationWorktree) -> Result<str, str> needs { fs } {
+    let pointer = fs_read_text(f"{iw.worktree_path}/.git")?.trim()
+    if not pointer.starts_with("gitdir: ") { return Err("invalid worktree git directory") }
+    let gitdir = pointer[8..]
+    let common = fs_read_text(f"{gitdir}/commondir")?.trim()
+    if common == "" { return Err("invalid common git directory") }
+    let dir = if common.starts_with("/") { common } else { f"{gitdir}/{common}" }
+    return Ok(f"{dir}/mage-promotion-uncertain")
 }
 
-priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> Result<(str, str, i64), str> needs { exec, clock } {
+priv fn post_promotion_timeout(note: str) -> bool {
+    return note.contains("hard_timeout after promotion") or note.contains("post_promotion_verify_timed_out")
+}
+
+priv fn promotion_uncertain(note: str) -> bool {
+    return note.starts_with("promotion_uncertain:") or note.contains("uncertain_marker=present") or note.contains("uncertain_marker=unknown")
+}
+
+priv fn merge_timeout_note(merged: bool, detail: str) -> str {
+    let phase = if merged { "after promotion" } else if promotion_uncertain(detail) { "during promotion (outcome uncertain)" } else { "before promotion" }
+    return append_report_note(f"hard_timeout {phase}", detail)
+}
+
+priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, deadline_ms: i64) -> Result<void, str> needs { fs, exec, clock } {
+    if deadline_expired(deadline_ms) { return Err("hard_timeout before promotion") }
+    match promote_integration_commit_deadline(iw, sha, tree, deadline_ms) {
+        Ok(_) => return Ok()
+        Err(e) {
+            let timed_out = e.starts_with("hard_timeout") or e.contains("hard_timeout during promotion") or deadline_expired(deadline_ms)
+            if not (timed_out or promotion_uncertain(e)) { return Err(e) }
+            let marker = promotion_marker_path(iw)
+            let mut state = "unknown"
+            if marker.is_ok() {
+                let path = marker.unwrap_or("")
+                let present = fs_exists(path)
+                if present.is_ok() {
+                    state = if present.unwrap_or(false) { f"present marker={path}" } else { "absent" }
+                }
+            }
+            let mut advanced = false
+            if timed_out and marker.is_ok() {
+                let path = marker.unwrap_or("")
+                let suffix = "/mage-promotion-uncertain"
+                let common = path[..path.len() - suffix.len()]
+                let actual = fs_read_text(f"{common}/refs/heads/{iw.base_branch}")
+                advanced = actual.is_ok() and actual.unwrap_or("").trim() == sha
+            }
+            let detail = if advanced and not post_promotion_timeout(e) {
+                if e == "hard_timeout before promotion" { "hard_timeout after promotion" } else { f"hard_timeout after promotion: {e}" }
+            } else {
+                e
+            }
+            return Err(f"{detail} [uncertain_marker={state}]")
+        }
+    }
+}
+
+priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> Result<(str, str, i64), str> needs { fs, exec, clock } {
     let wp = iw.worktree_path
     let (m_rc, m_out, m_err) = git_before_deadline(wp, ["-c", "user.name=mage", "-c", "user.email=mage@local", "merge", "--no-ff", "--no-edit", branch], 30000, deadline_ms)?
     if m_rc != 0 {
-        return Ok(("merge_conflict", f"merge_conflict: {m_out.trim()} {m_err.trim()}", 1))
+        let (c_rc, c_out, _) = git_before_deadline(wp, ["diff", "--name-only", "--diff-filter=U"], 10000, deadline_ms)?
+        let conflicts = if c_rc == 0 { max(1, c_out.trim().lines().len()) } else { 1 }
+        let (a_rc, _, a_err) = git_before_deadline(wp, ["merge", "--abort"], 15000, deadline_ms)?
+        let detail = if a_rc != 0 { f"; merge abort failed: {a_err.trim()}" } else { "" }
+        return Ok(("merge_conflict", f"merge_conflict: {m_out.trim()} {m_err.trim()}{detail}", conflicts))
     }
     let (h_rc, h_out, h_err) = git_before_deadline(wp, ["rev-parse", "HEAD"], 10000, deadline_ms)?
     let (t_rc, t_out, t_err) = git_before_deadline(wp, ["rev-parse", "HEAD^{tree}"], 10000, deadline_ms)?
@@ -6186,9 +6168,9 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
     let tree = t_out.trim()
     if verify_cmd.trim() != "" {
         let env_map: Map<str, str> = {}
-        if deadline_expired(deadline_ms) { return Err("hard_timeout") }
+        if deadline_expired(deadline_ms) { return Err("hard_timeout before promotion") }
         let verified = exec_run_ex("/bin/sh", ["-c", verify_cmd], wp, env_map, "", deadline_timeout(60000, deadline_ms))
-        if deadline_expired(deadline_ms) { return Err("hard_timeout") }
+        if deadline_expired(deadline_ms) { return Err("hard_timeout before promotion") }
         match verified {
             Ok(v) {
                 if v.0 != 0 {
@@ -6200,16 +6182,24 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
             Err(e) => return Ok(("verify_failed", f"verify_failed: {e}", 0))
         }
     }
-    let (s_rc, s_out, s_err) = git_before_deadline(wp, ["-c", "core.quotePath=false", "diff", "--name-status", "-M", iw.base_sha, sha, "--"], 15000, deadline_ms)?
-    if s_rc != 0 { return Ok(("scope_violation", s_err.trim(), 0)) }
-    match verify_diff_name_status_ownership(s_out, owned_files, owned_files.len() == 0) {
+    match check_integration_worktree_clean_deadline(wp, deadline_ms) {
         Ok(_) {}
-        Err(e) => return Ok(("scope_violation", e, 0))
+        Err(e) => return Ok(("dirty_after_verify", e, 0))
+    }
+    match verify_branch_owned_files_deadline(wp, iw.base_sha, sha, owned_files, deadline_ms) {
+        Ok(_) {}
+        Err(e) {
+            if owned_files.len() != 0 or e.starts_with("hard_timeout") {
+                let phase = if e.starts_with("rename_ownership_violation") { "rename_ownership_violation" } else { "scope_violation" }
+                return Ok((phase, e, 0))
+            }
+        }
     }
     match promote_before_deadline(iw, sha, tree, deadline_ms) {
         Ok(_) => return Ok(("", "", 0))
         Err(e) {
-            let phase = if e == "hard_timeout" or e.starts_with("dirty_after_verify") or e.starts_with("base_dirty") or e.starts_with("base_moved") or e.starts_with("symlink_escape") or e.starts_with("rename_ownership_violation") {
+            if post_promotion_timeout(e) and not promotion_uncertain(e) { return Ok(("", e, 0)) }
+            let phase = if e.starts_with("hard_timeout") { "hard_timeout" } else if e.starts_with("dirty_after_verify") or e.starts_with("base_dirty") or e.starts_with("base_moved") or e.starts_with("symlink_escape") or e.starts_with("rename_ownership_violation") {
                 e.split(":")[0]
             } else if e.starts_with("promote_head_mismatch") or e.starts_with("promote_tree_mismatch") {
                 "evidence_mismatch"
@@ -6221,13 +6211,19 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
     }
 }
 
-priv fn integrate_without_oracle_deadline(repo_dir: str, base_branch: str, branch: str, task_id: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> Result<(str, str, i64), str> needs { fs, exec, clock, rand } {
-    if deadline_expired(deadline_ms) { return Err("hard_timeout") }
-    let result = integrate_branch_isolated_owned_deadline(repo_dir, base_branch, branch, task_id, verify_cmd, 60000, owned_files, owned_files.len() == 0, deadline_ms)?
-    if result.ok {
-        return Ok(("", result.error_msg, 0))
+priv fn integration_finish_note(iw: IntegrationWorktree, detail: str, deadline_ms: i64) -> str needs { fs, exec, clock, rand } {
+    if promotion_uncertain(detail) or post_promotion_timeout(detail) {
+        return cleanup_preserved_note("integration_worktree", iw.worktree_path, "")
     }
-    return Ok((result.failure_phase, result.error_msg, result.conflicts))
+    return integration_cleanup_note(iw, deadline_ms)
+}
+
+priv fn integrate_without_oracle_deadline(repo_dir: str, base_branch: str, branch: str, task_id: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> Result<(str, str, i64), str> needs { fs, exec, clock, rand } {
+    let iw = create_integration_worktree_before_deadline(repo_dir, base_branch, sanitize_id(task_id), deadline_ms)?
+    match integrate_before_deadline(iw, branch, verify_cmd, owned_files, deadline_ms) {
+        Ok(result) => return Ok((result.0, append_report_note(result.1, integration_finish_note(iw, result.1, deadline_ms)), result.2))
+        Err(e) => return Err(append_report_note(e, integration_finish_note(iw, e, deadline_ms)))
+    }
 }
 priv fn auto_detect_verify_cmd(repo_dir: str) -> str needs { fs, env } {
     let plan = discover_verify_plan(repo_dir, "")
@@ -6393,13 +6389,16 @@ priv fn team_worker_loop(
                     if rc == 0 {
                         wt_ok = true
                         wt_owned_by_mage = true
-                        pre_existing_mage_files = snapshot_worker_mage_files(wt_path)
-                        let _ = fs_mkdir_all(f"{wt_path}/.mage")
+                        pre_existing_mage_files = snapshot_worker_mage_files(wt_path, parent_deadline_ms)
+                        let owner_path = f"{wt_path}/.mage/worktree_owner.json"
                         let own_json = f"{{\"owner\":\"mage\",\"repo\":{json_escape(repo_dir)},\"task_id\":{json_escape(task.id)},\"branch\":{json_escape(branch)}}}"
-                        let _ = fs_write_text(f"{wt_path}/.mage/worktree_owner.json", own_json)
                         match pre_existing_mage_files {
                             Ok(files) {
-                                if not str_list_contains(files, ".mage/worktree_owner.json") and fs_write_text(f"{wt_path}/.mage/worktree_owner.json", own_json).is_ok() { runtime_files.push(".mage/worktree_owner.json") }
+                                if not str_list_contains(files, ".mage/worktree_owner.json") and fs_exists(owner_path) == Ok(false) {
+                                    if fs_mkdir_all(f"{wt_path}/.mage").is_ok() and fs_write_text(owner_path, own_json).is_ok() {
+                                        runtime_files.push(".mage/worktree_owner.json")
+                                    }
+                                }
                             }
                             Err(_) {}
                         }
@@ -7053,7 +7052,12 @@ priv fn team_worker_loop(
                                                                 merge_ok = true
                                                             }
                                                             Err(pe) {
-                                                                if pe.starts_with("dirty_after_verify") {
+                                                                if post_promotion_timeout(pe) {
+                                                                    merge_ok = true
+                                                                    lock oracle_mu as mut cur_or {
+                                                                        cur_or = new_or
+                                                                    }
+                                                                } else if pe.starts_with("dirty_after_verify") {
                                                                     failure_phase = "dirty_after_verify"
                                                                 } else if pe.starts_with("base_dirty") {
                                                                     failure_phase = "base_dirty"
@@ -7099,46 +7103,39 @@ priv fn team_worker_loop(
                                 }
                             }
                         }
-                        rep.error_msg = append_report_note(rep.error_msg, integration_cleanup_note(iw))
+                        rep.error_msg = append_report_note(rep.error_msg, integration_finish_note(iw, rep.error_msg, merge_deadline_ms))
                     }
                 }
             }
         }
 
-        if not merge_ok and (rep.status == "hard_timeout" or deadline_expired(merge_deadline_ms)) {
-            rep.status = "hard_timeout"
-            failure_phase = "hard_timeout"
-            rep.error_msg = if rep.error_msg == "" { "hard_timeout" } else { f"hard_timeout: {rep.error_msg}" }
-        }
         let mut preserved_branch = ""
         let mut preserved_worktree = ""
         if merge_ok {
             let cl_t0 = now_ms()
-            let cleanup = safe_cleanup_worker_worktree(repo_dir, wt_path, branch, wt_owned_by_mage, resumed_from != "", pre_existing_mage_files, runtime_files)
-            let cleanup_note = match cleanup {
-                Ok(note) => note
-                Err(e) => f"[preserved branch={branch} worktree={wt_path}] {e}"
+            let (cleanup_note, surviving_path) = if post_promotion_timeout(rep.error_msg) {
+                if fs_is_dir(wt_path) { cleanup_preserved_result(f"branch={branch} worktree", wt_path, "") } else { ("", "") }
+            } else {
+                cleanup_worker_worktree_result(repo_dir, wt_path, branch, wt_owned_by_mage, resumed_from != "", pre_existing_mage_files, runtime_files, merge_deadline_ms)
             }
             if cleanup_note != "" {
                 preserved_branch = branch
-                preserved_worktree = worker_preserved_path(cleanup_note, wt_path)
+                preserved_worktree = surviving_path
                 rep.error_msg = append_report_note(rep.error_msg, cleanup_note)
             }
             let cl_t1 = now_ms()
             trace_emit_worktree_op(trace_handle, task.id, worker_id, "cleanup", cl_t0, cl_t1, max(cl_t1 - cl_t0, 0), cleanup_note == "", cleanup_note)
-        } else {
+        }
+        if rep.status == "hard_timeout" or deadline_expired(merge_deadline_ms) or post_promotion_timeout(rep.error_msg) {
+            rep.status = "hard_timeout"
+            failure_phase = "hard_timeout"
+            rep.error_msg = merge_timeout_note(merge_ok, rep.error_msg)
+        }
+        if not merge_ok and fs_is_dir(wt_path) {
             preserved_branch = branch
             preserved_worktree = wt_path
-            write_preserved_error_summary(
-                wt_path,
-                task.id,
-                worker_id,
-                branch,
-                rep.status,
-                failure_phase,
-                rep.error_msg
-            )
-            rep.error_msg = f"{rep.error_msg} [preserved branch={branch} worktree={wt_path}]"
+            write_preserved_error_summary(wt_path, task.id, worker_id, branch, rep.status, failure_phase, rep.error_msg)
+            rep.error_msg = append_report_note(rep.error_msg, cleanup_preserved_note(f"branch={branch} worktree", wt_path, ""))
         }
 
         let ref_t1 = now_ms()
@@ -7417,9 +7414,11 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     let mut merged: i64 = 0
     let mut failed: i64 = 0
     let mut preserved_count: i64 = 0
+    let mut had_timeout = false
     let mut r_i: i64 = 0
     while r_i < total_tasks {
         let rep = recv(report_ch)
+        if rep.failure_phase == "hard_timeout" { had_timeout = true }
         if rep.merge_ok {
             merged += 1
         } else {
@@ -7432,15 +7431,16 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
         r_i += 1
     }
 
-    let preserved_root = finish_worktree_root(wt_root, preserved_count)
+    let preserved_root = finish_worktree_root(wt_root, preserved_count, run_deadline_ms)
 
     let run_sum = trace_emit_summary(trace_handle, num_workers)
     let team_flush_rc = trace_flush(trace_handle)
     let team_trace_ok = team_flush_rc >= 0
     let snap = coord_snapshot(coord)
     let wd_snap = watchdog_tick_scan(wd, now_ms(), run_sum.total_cost_micro_usd)
+    let timed_out = had_timeout or deadline_expired(run_deadline_ms)
     let summary = TeamRunSummary(
-        ok: failed == 0 and merged == total_tasks and not snap.refinery_poisoned and team_trace_ok,
+        ok: failed == 0 and merged == total_tasks and not timed_out and not snap.refinery_poisoned and team_trace_ok,
         run_id: run_id,
         repo_dir: recipe.repo_dir,
         base_branch: base_branch,
@@ -7470,6 +7470,7 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     )
     print(json_encode(summary))
     if not summary.ok {
+        if timed_out { return Err("hard_timeout: team run did not finish within the run-wide deadline") }
         if not team_trace_ok {
             return Err("trace_flush_failed: failed to persist team summary trace")
         }
@@ -7703,9 +7704,11 @@ priv fn run_repair_core_with_routes_deadline(
         let mut wave_reports: [WorkerTaskReport] = []
         let mut wave_merged: i64 = 0
         let mut wave_failed: i64 = 0
+        let mut wave_timed_out = false
         let mut ri: i64 = 0
         while ri < n_clusters {
             let rep = recv(report_ch)
+            if rep.failure_phase == "hard_timeout" { wave_timed_out = true }
             if not rep.pricing_known {
                 all_pricing_known = false
             }
@@ -7726,7 +7729,7 @@ priv fn run_repair_core_with_routes_deadline(
             current_oracle = cur_or
         }
 
-        remove_empty_worktree_root(wave_wt_root)
+        remove_empty_worktree_root(wave_wt_root, run_deadline_ms)
         waves_summaries.push(RepairWaveSummary(
             wave: wave,
             start_score: start_score,
@@ -7741,6 +7744,10 @@ priv fn run_repair_core_with_routes_deadline(
             reports: wave_reports
         ))
 
+        if wave_timed_out or deadline_expired(run_deadline_ms) {
+            stop_reason = "hard_timeout"
+            break
+        }
         if oracle_is_complete(max(current_oracle.score, 0), max(current_oracle.total, 0), max(current_oracle.holdout_score, 0), max(current_oracle.holdout_total, 0)) {
             stop_reason = "oracle_100_pct"
             break
@@ -7753,10 +7760,6 @@ priv fn run_repair_core_with_routes_deadline(
             }
             break
         }
-        if deadline_expired(run_deadline_ms) {
-            stop_reason = "hard_timeout"
-            break
-        }
         if wave_merged == 0 {
             stop_reason = "zero_progress_wave"
             break
@@ -7764,7 +7767,7 @@ priv fn run_repair_core_with_routes_deadline(
         wave += 1
     }
 
-    let preserved_root = finish_worktree_root(wt_root, total_preserved)
+    let preserved_root = finish_worktree_root(wt_root, total_preserved, run_deadline_ms)
 
     let run_sum = trace_emit_summary(trace_handle, max_workers)
     if trace_flush(trace_handle) < 0 {
@@ -7779,8 +7782,9 @@ priv fn run_repair_core_with_routes_deadline(
         max(current_oracle.holdout_total, 0)
     )
 
+    if deadline_expired(run_deadline_ms) { stop_reason = "hard_timeout" }
     return Ok(RepairRunSummary(
-        ok: is_complete and not snap.refinery_poisoned,
+        ok: is_complete and stop_reason != "hard_timeout" and not snap.refinery_poisoned,
         run_id: run_id,
         repo_dir: repo_dir,
         base_branch: base_branch,
@@ -8616,7 +8620,7 @@ priv fn run_delegate_pool_worker(
             ))
             continue
         }
-        let pre_existing_mage_files = snapshot_worker_mage_files(wt_path)
+        let pre_existing_mage_files = snapshot_worker_mage_files(wt_path, parent_deadline_ms)
         let empty_hist: [CanonicalMessage] = []
         let mut child_jobs = job_registry_new(f"{wt_path}/.mage/jobs")
         let sub_res = run_agent_worker_route_with_jobs_deadline(
@@ -8815,6 +8819,7 @@ fn execute_delegate_tool(
     let mut total_unk: i64 = 0
     let mut preserved_notes: [str] = []
     let sb = StrBuf.new(256)
+    let mut had_timeout = false
     for oc in outcomes {
         let mut ok_merge = false
         let mut note = oc.note
@@ -8850,29 +8855,31 @@ fn execute_delegate_tool(
                         coord_release_refinery(coord, ok_merge)
                     }
                 }
-                if ok_merge and not deadline_expired(eff_deadline_ms) {
-                    let cleanup = safe_cleanup_worker_worktree(repo_dir, prepared.worktree_path, prepared.branch, true, false, prepared.pre_existing_mage_files, prepared.runtime_files)
-                    match cleanup {
-                        Ok(s) => note = append_report_note(note, s)
-                        Err(e) => note = append_report_note(note, f"[preserved branch={prepared.branch} worktree={prepared.worktree_path}] {e}")
-                    }
-                } else {
-                    note = f"{note} [preserved branch={prepared.branch} worktree={prepared.worktree_path}]"
+                let merge_timed_out = deadline_expired(eff_deadline_ms) or note.contains("hard_timeout") or post_promotion_timeout(note) or promotion_uncertain(note)
+                if ok_merge and not merge_timed_out {
+                    note = append_report_note(note, safe_cleanup_worker_worktree(repo_dir, prepared.worktree_path, prepared.branch, true, false, prepared.pre_existing_mage_files, prepared.runtime_files, eff_deadline_ms))
+                } else if fs_is_dir(prepared.worktree_path) {
+                    note = append_report_note(note, cleanup_preserved_note(f"branch={prepared.branch} worktree", prepared.worktree_path, ""))
+                }
+                if merge_timed_out {
+                    note = merge_timeout_note(ok_merge, note)
                 }
             }
         }
         if ok_merge { merged += 1 }
+        if note.starts_with("hard_timeout") or post_promotion_timeout(note) or promotion_uncertain(note) { had_timeout = true }
         total_turns += oc.turns
         total_cost += oc.cost_micro_usd
         total_unk += oc.unknown_cost_turns
         append_preserved_notes(note, mut preserved_notes)
         sb.push(f"\n- {oc.task_id}: merged={ok_merge} {note}")
     }
-    remove_empty_worktree_root(wt_root)
-    let timeout_note = if deadline_expired(parent_deadline_ms) { " hard_timeout" } else { "" }
+    remove_empty_worktree_root(wt_root, parent_deadline_ms)
+    let timed_out = deadline_expired(parent_deadline_ms) or had_timeout
+    let timeout_note = if timed_out { " hard_timeout" } else { "" }
     let header = f"delegate_result merged={merged}/{specs.len()} pool={pool_size}{timeout_note}"
     return Ok(DelegateExecSummary(
-        ok: merged == specs.len(),
+        ok: merged == specs.len() and not timed_out,
         output: f"{header}{sb.to_str()}",
         preserved_notes: preserved_notes,
         tasks_total: specs.len(),
@@ -9860,6 +9867,10 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                             check_ms: 0,
                             check_queue_wait_ms: 0
                         ))
+                        if not ds.ok and (ds.output.contains("hard_timeout") or promotion_uncertain(ds.output)) {
+                            hard_expired_in_batch = true
+                            break
+                        }
                     }
                     Err(e) {
                         append_preserved_notes(e, mut preserved_notes)
@@ -9885,6 +9896,10 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                         check_ms: 0,
                         check_queue_wait_ms: 0
                     ))
+                        if e.contains("hard_timeout") or promotion_uncertain(e) {
+                            hard_expired_in_batch = true
+                            break
+                        }
                     }
                 }
                 ci += 1
@@ -11164,7 +11179,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.9 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.14 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11277,7 +11292,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.0 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.14 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

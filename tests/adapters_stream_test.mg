@@ -81,6 +81,14 @@ priv fn mock_sse_server(srv: i64, mode: str, report_ch: chan<str>) needs { net, 
         let _ = http_stream_write(conn, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n")
         let _ = http_stream_write(conn, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
         http_stream_end(conn)
+    } else if mode.starts_with("responses_wire:") {
+        let _ = http_stream_start(conn, 200, "text/event-stream")
+        for event in mode[15..].split("\n\n") {
+            if event != "" {
+                let _ = http_stream_write(conn, event + "\n\n")
+            }
+        }
+        http_stream_end(conn)
     } else if mode.starts_with("responses_item_") {
         let status = mode[15..]
         let body = r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"CANARY_TEXT"}]},{"type":"function_call","call_id":"call_1","name":"write","arguments":"{}","status":""# + status + "\"}]}}"
@@ -117,8 +125,8 @@ priv fn ka_c_server_source() -> str {
     return "#include <arpa/inet.h>\n#include <netinet/in.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/socket.h>\n#include <sys/time.h>\n#include <unistd.h>\nstatic int rd_req(int c, char *buf, int cap, int *have) {\n  for (;;) {\n    buf[*have] = 0;\n    char *sep = strstr(buf, \"\\r\\n\\r\\n\");\n    if (sep) {\n      int hlen = (int)(sep - buf) + 4;\n      int cl = 0;\n      char *p = buf;\n      while (p < sep) {\n        if (strncasecmp(p, \"content-length:\", 15) == 0) cl = atoi(p + 15);\n        char *nl = strstr(p, \"\\r\\n\");\n        if (!nl || nl >= sep) break;\n        p = nl + 2;\n      }\n      while (*have < hlen + cl && *have < cap - 1) {\n        ssize_t n = recv(c, buf + *have, (size_t)(cap - 1 - *have), 0);\n        if (n <= 0) return 0;\n        *have += (int)n;\n      }\n      int rem = *have - (hlen + cl);\n      if (rem > 0) memmove(buf, buf + hlen + cl, (size_t)rem);\n      *have = rem > 0 ? rem : 0;\n      return 1;\n    }\n    if (*have >= cap - 1) return 0;\n    ssize_t n = recv(c, buf + *have, (size_t)(cap - 1 - *have), 0);\n    if (n <= 0) return 0;\n    *have += (int)n;\n  }\n}\nint main(int argc, char **argv) {\n  if (argc < 3) return 1;\n  int s = socket(AF_INET, SOCK_STREAM, 0);\n  int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));\n  struct sockaddr_in a; memset(&a, 0, sizeof(a));\n  a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;\n  if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) return 2;\n  socklen_t al = sizeof(a); getsockname(s, (struct sockaddr *)&a, &al);\n  if (listen(s, 4) != 0) return 3;\n  struct timeval tv; tv.tv_sec = 10; tv.tv_usec = 0;\n  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));\n  FILE *pf = fopen(argv[1], \"w\"); fprintf(pf, \"%d\", ntohs(a.sin_port)); fclose(pf);\n  const char *ev1 = \"data: {\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"role\\\":\\\"assistant\\\",\\\"content\\\":\\\"reuse\\\"}}]}\\n\\n\";\n  const char *ev2 = \"data: {\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"content\\\":\\\"d\\\"},\\\"finish_reason\\\":\\\"stop\\\"}],\\\"usage\\\":{\\\"prompt_tokens\\\":11,\\\"completion_tokens\\\":4}}\\n\\n\";\n  const char *evd = \"data: [DONE]\\n\\n\";\n  char resp[2048];\n  int rlen = snprintf(resp, sizeof(resp), \"HTTP/1.1 200 OK\\r\\nContent-Type: text/event-stream\\r\\nTransfer-Encoding: chunked\\r\\nConnection: keep-alive\\r\\n\\r\\n%zx\\r\\n%s\\r\\n%zx\\r\\n%s\\r\\n%zx\\r\\n%s\\r\\n0\\r\\n\\r\\n\", strlen(ev1), ev1, strlen(ev2), ev2, strlen(evd), evd);\n  int accepts = 0, reqs = 0;\n  char buf[16384];\n  while (reqs < 2 && accepts < 4) {\n    int c = accept(s, NULL, NULL);\n    if (c < 0) break;\n    accepts++;\n    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));\n    int have = 0;\n    while (reqs < 2 && rd_req(c, buf, (int)sizeof(buf), &have)) {\n      reqs++;\n      if (send(c, resp, (size_t)rlen, 0) != rlen) break;\n    }\n    close(c);\n  }\n  close(s);\n  FILE *rf = fopen(argv[2], \"w\"); fprintf(rf, \"accepts=%d requests=%d\", accepts, reqs); fclose(rf);\n  return 0;\n}\n"
 }
 
-priv fn ka_client_probe_mg(port: i64, mage_src_dir: str) -> str {
-    return f"import {mage_src_dir}/config\nimport {mage_src_dir}/provider\nimport {mage_src_dir}/adapters\nfn main() needs {{ net, clock, io }} {{\n    let route = ModelRoute(name: \"r\", protocol: \"openai_chat\", provider: \"openai\", model: \"gpt-4.1\", base_url: \"http://127.0.0.1:{port}/v1/chat/completions\", api_key_env: \"\", billing_mode: \"api_metered\", cli_bin: \"\", max_tokens: 4096, timeout_ms: 10000)\n    let req = TurnRequest(system_prompt: \"hi\", messages: [CanonicalMessage(role: \"user\", content: \"hi\", tool_call_id: \"\", tool_calls: [], continuation: [])], tools: [], max_tokens: 256, timeout_ms: 10000, stream: true, provider_ignore: [], workdir: \".\")\n    let payload = build_adapter_request_body(route, req).unwrap_or(\"{{}}\")\n    let r1 = call_http_adapter(route, req, \"\", payload, 10000, now_ms())\n    let r2 = call_http_adapter(route, req, \"\", payload, 10000, now_ms())\n    match r1 {{\n        Ok(a) => match r2 {{\n            Ok(b) => print(f\"OK:{{a.was_streamed}}:{{a.assistant_text}}:{{b.was_streamed}}:{{b.assistant_text}}\")\n            Err(e) => print(f\"ERR2:{{e.message}}\")\n        }}\n        Err(e) => print(f\"ERR1:{{e.message}}\")\n    }}\n}}\n"
+priv fn ka_client_probe_mg(port: i64) -> str {
+    return f"import ./src/config\nimport ./src/provider\nimport ./src/adapters\nfn main() needs {{ net, clock, io }} {{\n    let route = ModelRoute(name: \"r\", protocol: \"openai_chat\", provider: \"openai\", model: \"gpt-4.1\", base_url: \"http://127.0.0.1:{port}/v1/chat/completions\", api_key_env: \"\", billing_mode: \"api_metered\", cli_bin: \"\", max_tokens: 4096, timeout_ms: 10000)\n    let req = TurnRequest(system_prompt: \"hi\", messages: [CanonicalMessage(role: \"user\", content: \"hi\", tool_call_id: \"\", tool_calls: [], continuation: [])], tools: [], max_tokens: 256, timeout_ms: 10000, stream: true, provider_ignore: [], workdir: \".\")\n    let payload = build_adapter_request_body(route, req).unwrap_or(\"{{}}\")\n    let r1 = call_http_adapter(route, req, \"\", payload, 10000, now_ms())\n    let r2 = call_http_adapter(route, req, \"\", payload, 10000, now_ms())\n    match r1 {{\n        Ok(a) => match r2 {{\n            Ok(b) => print(f\"OK:{{a.was_streamed}}:{{a.assistant_text}}:{{b.was_streamed}}:{{b.assistant_text}}\")\n            Err(e) => print(f\"ERR2:{{e.message}}\")\n        }}\n        Err(e) => print(f\"ERR1:{{e.message}}\")\n    }}\n}}\n"
 }
 test "adapters stream payloads emit stream true for chat openrouter anthropic and responses" {
     let chat_body = build_adapter_request_body(stream_route("openai_chat", "openai", "http://127.0.0.1:9/v1/chat/completions"), stream_request(true))?
@@ -212,18 +220,28 @@ test "adapters call_http_adapter streams anthropic SSE with real ttft and was_st
 
 test "adapters call_http_adapter reuses keep-alive TCP socket across consecutive SSE turns" with net, fs, exec, env, rand, fake_clock(2500) {
     let tag = f"{rand_u64()}"
-    let srv_c = f"/tmp/mage_ka_srv_{tag}.c"
-    let srv_bin = f"/tmp/mage_ka_srv_{tag}"
-    let port_file = f"/tmp/mage_ka_port_{tag}.txt"
-    let rep_file = f"/tmp/mage_ka_rep_{tag}.txt"
-    let cli_mg = f"/tmp/mage_ka_cli_{tag}.mg"
-    let cli_bin = f"/tmp/mage_ka_cli_{tag}"
+    let scratch = f"/tmp/mage_ka_work_{tag}"
+    fs_mkdir_all(scratch)?
+    defer {
+        let _ = exec_run("rm", ["-rf", scratch], "", 5000)
+    }
+    let (copy_rc, _, _) = exec_run("cp", ["-R", "src", scratch + "/src"], "", 5000)?
+    assert copy_rc == 0
+    let srv_c = scratch + "/server.c"
+    let srv_bin = scratch + "/server"
+    let port_file = scratch + "/port.txt"
+    let rep_file = scratch + "/report.txt"
+    let cli_mg = scratch + "/client.mg"
+    let cli_bin = scratch + "/client"
     fs_write_text(srv_c, ka_c_server_source())?
-    let (cc_rc, _cc_out, cc_err) = exec_run_ex("clang", ["-O1", srv_c, "-o", srv_bin], "/tmp", {}, "", 15000)?
+    let (cc_rc, _, _) = exec_run_ex("clang", ["-O1", srv_c, "-o", srv_bin], scratch, {}, "", 15000)?
     assert cc_rc == 0
-    let _ = cc_err
     let env: Map<str, str> = {}
-    let h = exec_spawn(srv_bin, [port_file, rep_file], "/tmp", env, false, "")?
+    let h = exec_spawn(srv_bin, [port_file, rep_file], scratch, env, false, "")?
+    defer {
+        let _ = exec_kill(h)
+        let _ = exec_wait(h, 2000, 4096)
+    }
     let mut port: i64 = 0
     let mut tries: i64 = 0
     while port == 0 and tries < 50 {
@@ -242,14 +260,11 @@ test "adapters call_http_adapter reuses keep-alive TCP socket across consecutive
         tries += 1
     }
     assert port > 0
-    let (pwd_rc, pwd_out, _) = exec_run("pwd", [], "", 5000)?
-    assert pwd_rc == 0
-    let repo_root = pwd_out.trim()
-    fs_write_text(cli_mg, ka_client_probe_mg(port, f"{repo_root}/src"))?
+    fs_write_text(cli_mg, ka_client_probe_mg(port))?
     let magic_bin = resolve_magic_bin()
-    let (mb_rc, _mb_out, _mb_err) = exec_run_ex(magic_bin, ["build", "--release", cli_mg, "-o", cli_bin], "/tmp", {}, "", 30000)?
+    let (mb_rc, _, _) = exec_run_ex(magic_bin, ["build", "--release", "client.mg", "-o", cli_bin], scratch, {}, "", 30000)?
     assert mb_rc == 0
-    let (run_rc, run_out, _run_err) = exec_run_ex(cli_bin, [], "/tmp", {}, "", 15000)?
+    let (run_rc, run_out, _) = exec_run_ex(cli_bin, [], scratch, {}, "", 15000)?
     assert run_rc == 0
     assert run_out.contains("OK:true:reused:true:reused")
     let mut rep = ""
@@ -263,14 +278,6 @@ test "adapters call_http_adapter reuses keep-alive TCP socket across consecutive
         }
         waited += 1
     }
-    let _ = exec_kill(h)
-    let _ = exec_wait(h, 2000, 4096)
-    let _ = fs_remove(srv_c)
-    let _ = fs_remove(srv_bin)
-    let _ = fs_remove(port_file)
-    let _ = fs_remove(rep_file)
-    let _ = fs_remove(cli_mg)
-    let _ = fs_remove(cli_bin)
     assert rep == "accepts=1 requests=2"
 }
 test "adapters call_http_adapter falls back to json body when content type is not sse" with net, fake_clock(3000), async {
@@ -357,6 +364,71 @@ test "Responses HTTP SSE requires completed output items before returning text o
                 assert e.http_status == 200
                 assert e.message.contains("status")
                 assert not e.message.contains("CANARY_TEXT")
+            }
+        }
+    }
+}
+
+priv fn responses_wire_event(kind: str, body: str) -> str {
+    return "event: " + kind + "\ndata: " + body + "\n\n"
+}
+
+priv fn call_responses_wire(wire: str) -> Result<TurnResult, ProviderError> needs { net, async, clock } {
+    let srv = match http_listen("127.0.0.1:0") {
+        Ok(s) => s
+        Err(_) => return uninit_result()
+    }
+    defer http_close(srv)
+    let port = http_local_port(srv).unwrap_or(0)
+    let route = stream_route("openai_responses", "test", f"http://127.0.0.1:{port}")
+    let req = stream_request(true)
+    let payload = build_adapter_request_body(route, req).unwrap_or("")
+    let ch: chan<str> = chan(1)
+    let mut result = uninit_result()
+    scope {
+        spawn mock_sse_server(srv, "responses_wire:" + wire, ch)
+        result = call_http_adapter(route, req, "", payload, 15000, now_ms())
+    }
+    let _ = recv(ch)
+    return result
+}
+
+test "Responses SSE rejects contradictory output item events before a matching completion" with net, fake_clock(3800), async {
+    let item = r#"{"type":"function_call","id":"item_1","call_id":"call_1","name":"write","arguments":"{}","status":"completed"}"#
+    let completed = responses_wire_event("response.completed", r#"{"type":"response.completed","response":{"status":"completed","output":["# + item + "]}}")
+    let added = responses_wire_event("response.output_item.added", r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"item_1","call_id":"call_1","status":"in_progress"}}"#)
+    let done = responses_wire_event("response.output_item.done", r#"{"type":"response.output_item.done","item":"# + item + "}")
+    let valid = call_responses_wire(added + done + completed)?
+    assert valid.was_streamed
+    assert valid.tool_calls.len() == 1
+    assert valid.tool_calls[0].id == "call_1"
+    for marker in [r#""status":"failed""#, r#""status":"incomplete""#, r#""status":"in_progress""#, r#""status":"cancelled""#, r#""status":"canceled""#, r#""status":"completed","error":false"#] {
+        let bad = responses_wire_event("response.output_item.done", r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"item_1","call_id":"call_1","name":"write","arguments":"{}","# + marker + "}}")
+        match call_responses_wire(added + bad + done + completed) {
+            Ok(_) => assert false
+            Err(e) {
+                assert e.http_status == 200
+                assert e.message.contains("status") or e.message.contains("json envelope contains an error")
+            }
+        }
+    }
+    for bad in [responses_wire_event("response.output_item.added", r#"{"item":{"id":"item_1","error":{}}}"#), responses_wire_event("response.output_item.failed", r#"{"item":{"id":"item_1"}}"#), responses_wire_event("error", r#"{}"#)] {
+        match call_responses_wire(bad + done + completed) {
+            Ok(_) => assert false
+            Err(e) => assert e.http_status == 200
+        }
+    }
+}
+
+test "Responses SSE rejects outer and inner failure flags" with net, fake_clock(3850), async {
+    for marker in [r#""is_error":true"#, r#""success":false"#, r#""ok":false"#] {
+        for body in [r#"{"type":"response.completed","response":{"status":"completed","output":[]},"# + marker + "}", r#"{"type":"response.completed","response":{"status":"completed","output":[],"# + marker + "}}"] {
+            match call_responses_wire(responses_wire_event("response.completed", body)) {
+                Ok(_) => assert false
+                Err(e) {
+                    assert e.http_status == 200
+                    assert e.message.contains("failure flag")
+                }
             }
         }
     }
