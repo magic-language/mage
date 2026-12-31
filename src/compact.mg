@@ -71,18 +71,240 @@ fn needs_compaction(messages_json: [str], cfg: CompactConfig) -> bool {
     return estimate_messages_tokens(messages_json) >= compaction_threshold_tokens(cfg)
 }
 
+priv fn cmp_slice(t: str, start: i64, stop: i64) -> str {
+    let n = t.len()
+    let a = if start < 0 { 0 } else { start }
+    let b = if stop > n { n } else { stop }
+    if a >= b {
+        return ""
+    }
+    return t.slice(a, b)
+}
+
+priv fn cmp_clip(t: str, max_chars: i64) -> str {
+    let n = t.len()
+    if max_chars <= 0 {
+        return ""
+    }
+    if n <= max_chars {
+        return t
+    }
+    if max_chars <= 3 {
+        return cmp_slice(t, 0, max_chars)
+    }
+    return cmp_slice(t, 0, max_chars - 3) + "..."
+}
+
+priv fn cmp_find(t: str, needle: str) -> i64 {
+    return t.find(needle)
+}
+
+priv fn cmp_role_of(msg_json: str) -> str {
+    let raw = msg_json.trim()
+    if json_valid(raw) {
+        match json_get_str(raw, "role") {
+            Ok(r) {
+                if r != "" {
+                    return r
+                }
+            }
+            Err(_) {}
+        }
+    }
+    if raw.contains("\"role\":\"tool\"") {
+        return "tool"
+    }
+    if raw.contains("\"role\":\"assistant\"") {
+        return "assistant"
+    }
+    if raw.contains("\"role\":\"system\"") {
+        return "system"
+    }
+    return "user"
+}
+
+priv fn cmp_has_tool_call(msg_json: str) -> bool {
+    if msg_json.contains("\"tool_calls\"") {
+        return true
+    }
+    if msg_json.contains("\"type\":\"tool_use\"") {
+        return true
+    }
+    return false
+}
+
+priv fn cmp_has_tool_result(msg_json: str) -> bool {
+    if msg_json.contains("\"type\":\"tool_result\"") {
+        return true
+    }
+    if msg_json.contains("\"role\":\"tool\"") {
+        return true
+    }
+    if msg_json.contains("\"tool_call_id\"") {
+        return true
+    }
+    return false
+}
+
+priv fn cmp_needs_backstep(msg_json: str) -> bool {
+    if cmp_has_tool_result(msg_json) {
+        return true
+    }
+    if cmp_role_of(msg_json) == "tool" {
+        return true
+    }
+    return false
+}
+
+priv fn cmp_extract_names(raw: str) -> str {
+    let mut out = ""
+    let mut rest = raw
+    let mut count = 0
+    while count < 4 {
+        let idx = cmp_find(rest, "\"name\":\"")
+        if idx < 0 {
+            count = 4
+        } else {
+            let tail = cmp_slice(rest, idx + 8, rest.len())
+            let endq = cmp_find(tail, "\"")
+            let nm = if endq < 0 {
+                cmp_clip(tail, 24)
+            } else {
+                cmp_slice(tail, 0, endq)
+            }
+            if nm != "" {
+                if out == "" {
+                    out = nm
+                } else {
+                    out = out + "," + nm
+                }
+            }
+            if endq < 0 {
+                count = 4
+            } else {
+                rest = cmp_slice(tail, endq + 1, tail.len())
+                count += 1
+            }
+        }
+    }
+    return out
+}
+
+priv fn cmp_snippet(msg_json: str, budget: i64) -> str {
+    let raw = msg_json.trim()
+    let mut content = ""
+    if json_valid(raw) {
+        match json_get_str(raw, "content") {
+            Ok(c) => content = c
+            Err(_) {}
+        }
+    }
+    let is_tool = cmp_has_tool_call(raw) or cmp_has_tool_result(raw)
+    if content == "" {
+        return cmp_clip(raw, budget)
+    }
+    if not is_tool {
+        return cmp_clip(content, budget)
+    }
+    let head_budget = if budget / 2 < 16 { 16 } else { budget / 2 }
+    let tail_budget = if budget - head_budget < 16 { 16 } else { budget - head_budget }
+    return cmp_clip(content, head_budget) + " | " + cmp_clip(raw, tail_budget)
+}
+
+priv fn cmp_tool_note(msg_json: str) -> str {
+    let raw = msg_json.trim()
+    let is_call = cmp_has_tool_call(raw)
+    let is_res = cmp_has_tool_result(raw)
+    if not is_call and not is_res {
+        return ""
+    }
+    let names = cmp_extract_names(raw)
+    if is_call {
+        if names != "" {
+            return f" tool_call[{names}]"
+        }
+        return " tool_call"
+    }
+    return " tool_result"
+}
+
+priv fn cmp_build_summary(messages_json: [str], split_idx: i64, max_chars: i64) -> str {
+    let n = messages_json.len()
+    let dropped = split_idx - 1
+    let mut body = f"[compacted_history]\nCompacted {dropped} earlier message(s) from a {n}-message history.\n"
+    let raw_budget = max_chars / 4
+    let bounded = if raw_budget < 24 { 24 } else { raw_budget }
+    let per_budget = if bounded > 160 { 160 } else { bounded }
+    let mut i = 1
+    while i < split_idx {
+        let m = messages_json[i]
+        let role = cmp_role_of(m)
+        let note = cmp_tool_note(m)
+        let snip = cmp_snippet(m, per_budget)
+        body = body + f"{i}. [{role}]{note}: {snip}\n"
+        i += 1
+    }
+    if body.len() <= max_chars {
+        return body
+    }
+    return cmp_clip(body, max_chars)
+}
+
 fn compact_messages(messages_json: [str], cfg: CompactConfig) -> CompactResult {
     let tok_before = estimate_messages_tokens(messages_json)
     let orig_len = messages_json.len()
-    let _ = cfg.max_summary_chars
+    if not needs_compaction(messages_json, cfg) {
+        return CompactResult(
+            compacted: false,
+            messages_json: messages_json,
+            original_count: orig_len,
+            compacted_count: orig_len,
+            dropped_count: 0,
+            tokens_before: tok_before,
+            tokens_after: tok_before,
+            summary_text: ""
+        )
+    }
+    let keep = if cfg.keep_recent_messages < 1 { 1 } else { cfg.keep_recent_messages }
+    let mut split_idx = orig_len - keep
+    if split_idx < 1 {
+        split_idx = 1
+    }
+    while split_idx > 1 and cmp_needs_backstep(messages_json[split_idx]) {
+        split_idx -= 1
+    }
+    let dropped = split_idx - 1
+    if dropped <= 0 {
+        return CompactResult(
+            compacted: false,
+            messages_json: messages_json,
+            original_count: orig_len,
+            compacted_count: orig_len,
+            dropped_count: 0,
+            tokens_before: tok_before,
+            tokens_after: tok_before,
+            summary_text: ""
+        )
+    }
+    let summary_text = cmp_build_summary(messages_json, split_idx, cfg.max_summary_chars)
+    let summary_msg = f"{{\"role\":\"user\",\"content\":{json_escape(summary_text)}}}"
+    let mut out: [str] = []
+    out.push(messages_json[0])
+    out.push(summary_msg)
+    let mut j = split_idx
+    while j < orig_len {
+        out.push(messages_json[j])
+        j += 1
+    }
+    let tok_after = estimate_messages_tokens(out)
     return CompactResult(
-        compacted: false,
-        messages_json: messages_json,
+        compacted: true,
+        messages_json: out,
         original_count: orig_len,
-        compacted_count: orig_len,
-        dropped_count: 0,
+        compacted_count: out.len(),
+        dropped_count: dropped,
         tokens_before: tok_before,
-        tokens_after: tok_before,
-        summary_text: ""
+        tokens_after: tok_after,
+        summary_text: summary_text
     )
 }
