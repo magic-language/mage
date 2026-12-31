@@ -390,7 +390,48 @@ fn mcp_parse_call_result(resp_json: str, elapsed_ms: i64) -> Result<McpCallResul
     return Ok(McpCallResult(ok: not is_error, is_error: is_error, text: text, raw_json: resp_json, elapsed_ms: elapsed_ms))
 }
 
-fn mcp_stdio_exchange(cfg: McpServerConfig, stdin_text: str, want_id: i64) -> Result<str, str> needs { exec } {
+fn mcp_build_initialized_notif() -> str {
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+}
+
+fn mcp_validate_initialize_json(server_name: str, init_json: str) -> Result<str, str> {
+    let t = init_json.trim()
+    if not json_valid(t) {
+        return Err(f"mcp: server `{server_name}` returned invalid initialize JSON")
+    }
+    if mcp_has_rpc_error(t) {
+        let raw = json_get_raw(t, "error").unwrap_or("{}")
+        return Err(f"mcp: server `{server_name}` initialize returned JSON-RPC error: {raw}")
+    }
+    let result = match json_get_raw(t, "result") {
+        Ok(r) => r
+        Err(_) => {
+            return Err(f"mcp: server `{server_name}` initialize response missing result")
+        }
+    }
+    if not result.trim().starts_with("{") {
+        return Err(f"mcp: server `{server_name}` initialize response has non-object result")
+    }
+    return Ok(t)
+}
+
+priv fn mcp_extract_session_header(hdrs: Map<str, str>) -> str {
+    let direct = hdrs.get("mcp-session-id").unwrap_or("")
+    if direct.len() > 0 {
+        return direct
+    }
+    let alt = hdrs.get("Mcp-Session-Id").unwrap_or("")
+    if alt.len() > 0 {
+        return alt
+    }
+    let lower_alt = hdrs.get("mcp-session-id ").unwrap_or("")
+    if lower_alt.len() > 0 {
+        return lower_alt
+    }
+    return ""
+}
+
+fn mcp_stdio_collect(cfg: McpServerConfig, stdin_text: str, want_id: i64) -> Result<(str, str), str> needs { exec } {
     let tmo = mcp_clamp_timeout(cfg.timeout_ms)
     let res = exec_run_ex(cfg.cmd, cfg.args, "", cfg.env, stdin_text, tmo)?
     let code = res.0
@@ -401,55 +442,101 @@ fn mcp_stdio_exchange(cfg: McpServerConfig, stdin_text: str, want_id: i64) -> Re
         return Err(f"mcp: stdio server `{cfg.name}` exited with code {code}: {detail}")
     }
     let lines = out.split("\n")
-    let mut found = ""
+    let mut init_raw = ""
+    let mut want_raw = ""
     let mut i = 0
     while i < lines.len() {
         let l = lines[i].trim()
         if l.len() > 0 and json_valid(l) {
             let rid = json_get_i64(l, "id").unwrap_or(-1)
             if rid == want_id {
-                found = l
+                want_raw = l
+            } else if rid == 1 and init_raw == "" {
+                init_raw = l
             }
         }
         i = i + 1
     }
-    if found.len() == 0 {
+    if init_raw.len() > 0 {
+        match mcp_validate_initialize_json(cfg.name, init_raw) {
+            Ok(_v) => {}
+            Err(e) => {
+                return Err(e)
+            }
+        }
+    }
+    if want_raw.len() == 0 {
         return Err(f"mcp: stdio server `{cfg.name}` returned no JSON-RPC response with id {want_id}")
     }
-    return Ok(found)
+    return Ok((init_raw, want_raw))
 }
 
-fn mcp_http_post(cfg: McpServerConfig, body: str) -> Result<(i64, str), str> needs { net } {
+fn mcp_stdio_exchange(cfg: McpServerConfig, stdin_text: str, want_id: i64) -> Result<str, str> needs { exec } {
+    let pair = mcp_stdio_collect(cfg, stdin_text, want_id)?
+    return Ok(pair.1)
+}
+
+fn mcp_http_post_ext(cfg: McpServerConfig, body: str, session_id: str) -> Result<(i64, str, str), str> needs { net } {
     let tmo = mcp_clamp_timeout(cfg.timeout_ms)
     let mut hdrs: Map<str, str> = {}
     hdrs.set("Content-Type", "application/json")
     hdrs.set("Accept", "application/json")
+    if session_id.len() > 0 {
+        hdrs.set("Mcp-Session-Id", session_id)
+    }
     let res = http_request_timeout("POST", cfg.url, hdrs, body, tmo)?
     let status = res.0
+    let resp_hdrs = res.1
     let text = res.2
-    return Ok((status, text))
+    let mut sid = mcp_extract_session_header(resp_hdrs)
+    if sid.len() == 0 {
+        sid = session_id
+    }
+    return Ok((status, sid, text))
+}
+
+fn mcp_http_post(cfg: McpServerConfig, body: str) -> Result<(i64, str), str> needs { net } {
+    let res = mcp_http_post_ext(cfg, body, "")?
+    return Ok((res.0, res.2))
+}
+
+fn mcp_http_handshake(cfg: McpServerConfig) -> Result<str, str> needs { net } {
+    let init_res = mcp_http_post_ext(cfg, mcp_build_initialize_req(1), "")?
+    let init_status = init_res.0
+    let session_id = init_res.1
+    let init_text = init_res.2
+    if init_status < 200 or init_status >= 300 {
+        return Err(f"mcp: http server `{cfg.name}` initialize failed with status {init_status}")
+    }
+    match mcp_validate_initialize_json(cfg.name, init_text) {
+        Ok(_v) => {}
+        Err(e) => {
+            return Err(e)
+        }
+    }
+    let notif_res = mcp_http_post_ext(cfg, mcp_build_initialized_notif(), session_id)
+    match notif_res {
+        Ok(_v) => {}
+        Err(_) => {}
+    }
+    return Ok(session_id)
 }
 
 fn mcp_discover_tools(cfg: McpServerConfig) -> Result<[McpToolSpec], str> needs { exec, net, clock } {
     if cfg.transport == "stdio" {
         let mut stdin_text = mcp_build_initialize_req(1)
         stdin_text = stdin_text + "\n"
-        stdin_text = stdin_text + "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" + "\n"
+        stdin_text = stdin_text + mcp_build_initialized_notif() + "\n"
         stdin_text = stdin_text + mcp_build_list_tools_req(2) + "\n"
         let resp = mcp_stdio_exchange(cfg, stdin_text, 2)?
         return mcp_parse_tools_list(cfg.name, resp)
     }
     if cfg.transport == "http" {
-        let init_body = mcp_build_initialize_req(1)
-        let init_res = mcp_http_post(cfg, init_body)?
-        let init_status = init_res.0
-        if init_status < 200 or init_status >= 300 {
-            return Err(f"mcp: http server `{cfg.name}` initialize failed with status {init_status}")
-        }
+        let session_id = mcp_http_handshake(cfg)?
         let list_body = mcp_build_list_tools_req(2)
-        let list_res = mcp_http_post(cfg, list_body)?
+        let list_res = mcp_http_post_ext(cfg, list_body, session_id)?
         let list_status = list_res.0
-        let list_text = list_res.1
+        let list_text = list_res.2
         if list_status < 200 or list_status >= 300 {
             return Err(f"mcp: http server `{cfg.name}` tools/list failed with status {list_status}")
         }
@@ -463,17 +550,18 @@ fn mcp_call_tool(cfg: McpServerConfig, tool_name: str, args_json: str) -> Result
     if cfg.transport == "stdio" {
         let mut stdin_text = mcp_build_initialize_req(1)
         stdin_text = stdin_text + "\n"
-        stdin_text = stdin_text + "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" + "\n"
+        stdin_text = stdin_text + mcp_build_initialized_notif() + "\n"
         stdin_text = stdin_text + mcp_build_call_tool_req(3, tool_name, args_json) + "\n"
         let resp = mcp_stdio_exchange(cfg, stdin_text, 3)?
         let elapsed = (clock_us() - started) / 1000
         return mcp_parse_call_result(resp, elapsed)
     }
     if cfg.transport == "http" {
+        let session_id = mcp_http_handshake(cfg)?
         let body = mcp_build_call_tool_req(3, tool_name, args_json)
-        let res = mcp_http_post(cfg, body)?
+        let res = mcp_http_post_ext(cfg, body, session_id)?
         let status = res.0
-        let text = res.1
+        let text = res.2
         if status < 200 or status >= 300 {
             return Err(f"mcp: http server `{cfg.name}` tools/call failed with status {status}")
         }

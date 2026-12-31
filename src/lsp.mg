@@ -274,6 +274,10 @@ fn lsp_build_did_open_notif(uri: str, lang_id: str, text: str) -> str {
     return f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{uri_json},\"languageId\":{lang_json},\"version\":1,\"text\":{text_json}}}}}}}"
 }
 
+fn lsp_send_initialized_notif() -> str {
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"
+}
+
 fn lsp_build_hover_req(id: i64, uri: str, line: i64, col: i64) -> str {
     let uri_json = json_escape(uri)
     return f"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/hover\",\"params\":{{\"textDocument\":{{\"uri\":{uri_json}}},\"position\":{{\"line\":{line},\"character\":{col}}}}}}}"
@@ -403,6 +407,101 @@ priv fn lsp_rpc_error_message(msg: str) -> str {
     }
 }
 
+priv fn lsp_resp_id(msg_json: str) -> i64 {
+    let t = msg_json.trim()
+    if not json_valid(t) {
+        return -1
+    }
+    let raw = match json_get_raw(t, "id") {
+        Ok(v) => v
+        Err(_) => {
+            return -1
+        }
+    }
+    let rt = raw.trim()
+    if rt == "" or rt == "null" {
+        return -1
+    }
+    match rt.parse_i64() {
+        Some(v) => {
+            return v
+        }
+        None => {
+            return -1
+        }
+    }
+}
+
+fn lsp_correlate(frames: [str], want_id: i64) -> Result<str, str> {
+    let mut matched = ""
+    let mut skipped = 0
+    let mut i = 0
+    while i < frames.len() {
+        let t = frames[i].trim()
+        if t != "" and json_valid(t) {
+            if lsp_resp_id(t) == want_id {
+                matched = t
+            } else {
+                skipped += 1
+            }
+        } else {
+            skipped += 1
+        }
+        i += 1
+    }
+    if matched == "" {
+        if skipped > 0 {
+            return Err(f"lsp: no response matching id {want_id} ({skipped} skipped frames)")
+        }
+        return Err(f"lsp: no response matching id {want_id}")
+    }
+    let em = lsp_rpc_error_message(matched)
+    if em != "" {
+        return Err(f"lsp: rpc error: {em}")
+    }
+    return Ok(matched)
+}
+
+priv fn lsp_notif_doc_uri(msg_json: str) -> str {
+    let t = msg_json.trim()
+    if not json_valid(t) {
+        return ""
+    }
+    let params = lsp_j_raw_or(t, "params", "")
+    if params == "" {
+        return ""
+    }
+    return lsp_j_str_or(params, "uri", "")
+}
+
+fn lsp_correlate_diagnostics(frames: [str], doc_uri: str) -> Result<[LspDiagnostic], str> {
+    let mut out: [LspDiagnostic] = []
+    let want_path = lsp_uri_to_path(doc_uri)
+    let mut seen = false
+    let mut i = 0
+    while i < frames.len() {
+        let t = frames[i].trim()
+        let uri = lsp_notif_doc_uri(t)
+        if uri != "" and lsp_uri_to_path(uri) == want_path {
+            match lsp_parse_diagnostics_notif(t) {
+                Ok(diags) => {
+                    seen = true
+                    for d in diags {
+                        out.push(d)
+                    }
+                }
+                Err(e) => {
+                    return Err(e)
+                }
+            }
+        }
+        i += 1
+    }
+    if not seen {
+        return Err(f"lsp: no publishDiagnostics notification for `{want_path}`")
+    }
+    return Ok(out)
+}
 priv fn lsp_parse_location_obj(obj: str) -> LspLocation {
     let mut uri = lsp_j_str_or(obj, "uri", "")
     if uri == "" {
@@ -530,6 +629,20 @@ fn lsp_parse_locations_resp(msg_json: str) -> Result<[LspLocation], str> {
         return Ok(out)
     }
     return Err("lsp: unsupported locations result shape")
+}
+
+fn lsp_validate_initialize(frames: [str], want_id: i64) -> Result<str, str> {
+    let t = lsp_correlate(frames, want_id)?
+    let res = match json_get_raw(t, "result") {
+        Ok(r) => r
+        Err(_) => {
+            return Err("lsp: missing result in initialize response")
+        }
+    }
+    if not res.trim().starts_with("{") {
+        return Err("lsp: invalid initialize response result")
+    }
+    return Ok(t)
 }
 
 priv fn lsp_hover_piece(piece_json: str) -> str {
@@ -665,4 +778,41 @@ fn lsp_run_stdio_exchange(bin: str, args: [str], cwd: str, frames_stdin: str, ti
             }
         }
     }
+}
+
+priv fn lsp_signature_bits(sig: str) -> (bool, bool) {
+    let mut want_init = false
+    let mut need_id = false
+    let mut i = 0
+    while i < sig.len() {
+        let ch = sig.slice(i, i + 1)
+        if ch == "i" {
+            want_init = true
+        } else if ch == "r" {
+            need_id = true
+        }
+        i += 1
+    }
+    return (want_init, need_id)
+}
+
+fn lsp_run_protocol_exchange(bin: str, args: [str], cwd: str, frames_stdin: str, timeout_ms: i64, sig: str) -> Result<[str], str> needs { exec } {
+    let bits = lsp_signature_bits(sig)
+    let want_init = bits.0
+    let need_id = bits.1
+    let frames = lsp_run_stdio_exchange(bin, args, cwd, frames_stdin, timeout_ms)?
+    if want_init {
+        let init_ok = if need_id {
+            lsp_validate_initialize(frames, 1)
+        } else {
+            lsp_validate_initialize(frames, 0)
+        }
+        match init_ok {
+            Ok(_v) => {}
+            Err(e) => {
+                return Err(e)
+            }
+        }
+    }
+    return Ok(frames)
 }
