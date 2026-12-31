@@ -13,6 +13,7 @@ import compact
 import verify
 import config
 import adapters
+import oauth
 import billing
 import refinery
 import planner
@@ -2721,43 +2722,7 @@ fn complete_route_with_payload(
     req: TurnRequest,
     payload: str
 ) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
-    let proto = normalize_protocol(route.protocol, route.base_url)
-    if proto == "cli_bridge" {
-        return run_cli_bridge(route, req)
-    }
-    let t0 = now_ms()
-    let mut api_key = api_key_override.trim()
-    if api_key == "" and route.api_key_env.trim() != "" {
-        match env_get(route.api_key_env.trim()) {
-            Some(v) => api_key = v.trim()
-            None {}
-        }
-    }
-    let low_base = route.base_url.trim().to_lower()
-    let is_local_url = low_base.contains("127.0.0.1") or low_base.contains("localhost")
-    if api_key == "" and proto != "local" and not (is_local_url and route.api_key_env.trim() == "") {
-        return Err(ProviderError(
-            kind: "auth_fatal",
-            http_status: 0,
-            retry_after_ms: 0,
-            confirmed_pre_gen: true,
-            request_bytes: payload.len(),
-            start_ms: t0,
-            end_ms: now_ms(),
-            provider_name: route.provider,
-            message: f"missing_api_key_env: {route.api_key_env}"
-        ))
-    }
-    let eff_timeout = if req.timeout_ms > 0 {
-        req.timeout_ms
-    } else if route.timeout_ms > 0 {
-        route.timeout_ms
-    } else {
-        60000
-    }
-    let eff_timeout = clamp(eff_timeout, 100, 600000)
-    let _ = fs_exists(".")
-    return call_http_adapter(route, req, api_key, payload, eff_timeout, t0)
+    return complete_route_with_precomputed_payload(route, api_key_override, req, payload)
 }
 
 fn coord_turn_limit_for_max_turns(max_turns: i64, multiplier: i64) -> i64 {
@@ -5707,7 +5672,7 @@ priv fn team_worker_loop(
         }
         let task_proto = normalize_protocol(eff_worker_route.protocol, eff_worker_route.base_url)
         let eff_worker_key = resolve_route_api_key_override(eff_worker_route, api_key)
-        let run_via_route = use_route_adapters or task_proto == "openai_responses" or task_proto == "gemini" or task_proto == "cli_bridge"
+        let run_via_route = use_route_adapters or task_proto == "openai_responses" or task_proto == "openai_codex" or task_proto == "anthropic_messages" or task_proto == "github_copilot" or task_proto == "gemini" or task_proto == "cli_bridge"
         let mut run_res: Result<RunResult, str> = Err("uninit")
         if run_via_route {
             let empty_h: [CanonicalMessage] = []
@@ -9298,9 +9263,65 @@ priv fn resolve_session_route(
     route_name: str,
     model_override: str,
     api_url_override: str
-) -> ModelRoute {
+) -> ModelRoute needs { fs, env, clock } {
     let cli_ov = if route_name.trim() != "" { route_name.trim() } else { model_override.trim() }
+    let has_cfg_route = match cfg.routes.get(cfg.roles.worker.trim()) {
+        Some(_) => true
+        None => match cfg.routes.get(cfg.roles.default_route.trim()) {
+            Some(_) => true
+            None => false
+        }
+    }
     let mut route = resolve_role_route(cfg, "worker", cli_ov)
+    if cli_ov == "" and api_url_override.trim() == "" and not has_cfg_route {
+        let has_openai_key = match env_get("OPENAI_API_KEY") {
+            Some(v) => v.trim() != ""
+            None => false
+        }
+        if not has_openai_key {
+            let sub_proto = discover_default_subscription()
+            if sub_proto == "openai_codex" {
+                route = ModelRoute(
+                    name: "auto_openai_codex",
+                    protocol: "openai_codex",
+                    provider: "openai-codex",
+                    model: "gpt-6.2-sol",
+                    base_url: "https://chatgpt.com/backend-api/codex/responses",
+                    api_key_env: "OPENAI_CODEX_ACCESS_TOKEN",
+                    billing_mode: "subscription",
+                    cli_bin: "",
+                    max_tokens: 16384,
+                    timeout_ms: 120000
+                )
+            } else if sub_proto == "anthropic_messages" {
+                route = ModelRoute(
+                    name: "auto_anthropic_oauth",
+                    protocol: "anthropic_messages",
+                    provider: "anthropic",
+                    model: "claude-sonnet-4-6",
+                    base_url: "https://api.anthropic.com/v1/messages",
+                    api_key_env: "ANTHROPIC_API_KEY",
+                    billing_mode: "subscription",
+                    cli_bin: "",
+                    max_tokens: 16384,
+                    timeout_ms: 120000
+                )
+            } else if sub_proto == "github_copilot" {
+                route = ModelRoute(
+                    name: "auto_github_copilot",
+                    protocol: "github_copilot",
+                    provider: "github-copilot",
+                    model: "gpt-4.1",
+                    base_url: "https://api.githubcopilot.com/chat/completions",
+                    api_key_env: "COPILOT_GITHUB_TOKEN",
+                    billing_mode: "subscription",
+                    cli_bin: "",
+                    max_tokens: 16384,
+                    timeout_ms: 120000
+                )
+            }
+        }
+    }
     if api_url_override.trim() != "" {
         let inferred = default_single_route(api_url_override.trim(), route.api_key_env, route.model)
         let eff_proto = if route_name.trim() != "" and route.protocol != "" { route.protocol } else { inferred.protocol }
@@ -9331,6 +9352,36 @@ priv fn resolve_session_route(
             max_tokens: route.max_tokens,
             timeout_ms: route.timeout_ms
         )
+    }
+    let final_proto = normalize_protocol(route.protocol, route.base_url)
+    if final_proto == "anthropic_messages" and route.billing_mode == "api_metered" {
+        let env_k = if route.api_key_env.trim() != "" {
+            match env_get(route.api_key_env.trim()) {
+                Some(v) => v.trim()
+                None => ""
+            }
+        } else {
+            ""
+        }
+        let use_sub = if env_k != "" {
+            is_anthropic_oauth_token(env_k)
+        } else {
+            discover_oauth_for_protocol("anthropic_messages").token != ""
+        }
+        if use_sub {
+            route = ModelRoute(
+                name: route.name,
+                protocol: route.protocol,
+                provider: route.provider,
+                model: route.model,
+                base_url: route.base_url,
+                api_key_env: route.api_key_env,
+                billing_mode: "subscription",
+                cli_bin: route.cli_bin,
+                max_tokens: route.max_tokens,
+                timeout_ms: route.timeout_ms
+            )
+        }
     }
     return route
 }
@@ -9892,7 +9943,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.0 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.7 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")

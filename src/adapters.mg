@@ -1,6 +1,7 @@
 import std/http as http
 import config
 import provider
+import oauth
 
 struct CanonicalMessage {
     role: str
@@ -135,6 +136,12 @@ fn normalize_protocol(protocol: str, base_url: str) -> str {
         return p
     }
     let u = base_url.trim().to_lower()
+    if u.contains("chatgpt.com/backend-api/codex") {
+        return "openai_codex"
+    }
+    if u.contains("githubcopilot.com") {
+        return "github_copilot"
+    }
     if u.contains("anthropic") or u.ends_with("/messages") {
         return "anthropic_messages"
     }
@@ -481,27 +488,32 @@ priv fn adapter_eff_max_tokens(route: ModelRoute, req: TurnRequest) -> i64 {
     return 4096
 }
 
-priv fn build_responses_body(route: ModelRoute, req: TurnRequest, reasoning_effort: str) -> str {
+priv fn build_responses_body(route: ModelRoute, req: TurnRequest, reasoning_effort: str, is_codex: bool) -> str {
     let sb = StrBuf.new(1024)
     sb.push("{\"model\":")
     sb.push(json_escape(route.model))
     sb.push(",\"instructions\":")
-    sb.push(json_escape(req.system_prompt))
+    let inst = if req.system_prompt.trim() != "" { req.system_prompt } else if is_codex { "You are a helpful coding assistant." } else { "" }
+    sb.push(json_escape(inst))
     sb.push(",\"input\":")
     sb.push(responses_input_json(req.messages))
     if adapter_has_tools(req) {
         sb.push(",\"tools\":")
         sb.push(responses_tools_json(req.tools))
     }
-    sb.push(",\"max_output_tokens\":")
-    sb.push_i64(adapter_eff_max_tokens(route, req))
+    if is_codex {
+        sb.push(",\"store\":false")
+    } else {
+        sb.push(",\"max_output_tokens\":")
+        sb.push_i64(adapter_eff_max_tokens(route, req))
+    }
     let eff = reasoning_effort.trim()
     if eff != "" {
         sb.push(",\"reasoning\":{\"effort\":")
         sb.push(json_escape(eff))
         sb.push("}")
     }
-    if req.stream {
+    if is_codex or req.stream {
         sb.push(",\"stream\":true")
     }
     sb.push("}")
@@ -584,7 +596,10 @@ fn build_adapter_request_body_with_reasoning(route: ModelRoute, req: TurnRequest
     let proto = normalize_protocol(route.protocol, route.base_url)
     let is_or = proto == "openrouter" or route.base_url.to_lower().contains("openrouter.ai")
     if proto == "openai_responses" {
-        return Ok(build_responses_body(route, req, reasoning_effort))
+        return Ok(build_responses_body(route, req, reasoning_effort, false))
+    }
+    if proto == "openai_codex" {
+        return Ok(build_responses_body(route, req, reasoning_effort, true))
     }
     if proto == "anthropic_messages" {
         return Ok(build_anthropic_body(route, req))
@@ -592,7 +607,7 @@ fn build_adapter_request_body_with_reasoning(route: ModelRoute, req: TurnRequest
     if proto == "gemini" {
         return Ok(build_gemini_body(route, req))
     }
-    if proto == "openrouter" or proto == "openai_chat" or proto == "local" {
+    if proto == "openrouter" or proto == "openai_chat" or proto == "local" or proto == "github_copilot" {
         return Ok(build_chat_body(route, req, is_or, reasoning_effort))
     }
     if proto == "cli_bridge" {
@@ -1054,8 +1069,10 @@ fn parse_adapter_response_body(
     if trimmed == "" {
         return Err("adapters: empty response body")
     }
-    if proto == "openai_responses" and (trimmed.starts_with("event:") or trimmed.starts_with("data:")) {
-        return parse_responses_sse_result(provider_name, model, trimmed, elapsed_ms)
+    if (proto == "openai_responses" or proto == "openai_codex") and (trimmed.starts_with("event:") or trimmed.starts_with("data:")) {
+        let mut r = parse_responses_sse_result(provider_name, model, trimmed, elapsed_ms)?
+        r.protocol = proto
+        return Ok(r)
     }
     if proto == "cli_bridge" {
         return parse_cli_result_ex("cli_bridge", provider_name, model, trimmed, elapsed_ms, true)
@@ -1072,8 +1089,10 @@ fn parse_adapter_response_body(
         }
         Err(_) {}
     }
-    if proto == "openai_responses" {
-        return parse_responses_result(provider_name, model, trimmed, elapsed_ms)
+    if proto == "openai_responses" or proto == "openai_codex" {
+        let mut r = parse_responses_result(provider_name, model, trimmed, elapsed_ms)?
+        r.protocol = proto
+        return Ok(r)
     }
     if proto == "anthropic_messages" {
         return parse_anthropic_result(provider_name, model, trimmed, elapsed_ms)
@@ -1081,7 +1100,7 @@ fn parse_adapter_response_body(
     if proto == "gemini" {
         return parse_gemini_result(provider_name, model, trimmed, elapsed_ms)
     }
-    if proto == "openai_chat" or proto == "openrouter" or proto == "local" {
+    if proto == "openai_chat" or proto == "openrouter" or proto == "local" or proto == "github_copilot" {
         return parse_chat_result(proto, provider_name, model, trimmed, elapsed_ms)
     }
     return Err(f"adapters: unknown protocol `{proto}`")
@@ -1568,10 +1587,11 @@ priv fn drain_sse_trailer(stream: http.StreamResponse, deadline_ms: i64) needs {
     }
 }
 
-fn call_http_adapter(
+fn call_http_adapter_with_account(
     route: ModelRoute,
     req: TurnRequest,
     api_key: str,
+    account_id: str,
     payload: str,
     eff_timeout: i64,
     t0: i64
@@ -1580,20 +1600,27 @@ fn call_http_adapter(
     let url = adapter_endpoint(proto, route.base_url, route.model)
     let req_bytes = payload.len()
     let deadline_ms = t0 + eff_timeout
-    let want_sse = req.stream and (proto == "openrouter" or proto == "openai_chat" or proto == "anthropic_messages")
+    let want_sse = proto == "openai_codex" or (req.stream and (proto == "openrouter" or proto == "openai_chat" or proto == "anthropic_messages" or proto == "openai_responses" or proto == "github_copilot"))
     let headers: Map<str, str> = {}
     headers.set("content-type", "application/json")
     if want_sse {
         headers.set("accept", "text/event-stream, application/json")
     }
     if proto == "anthropic_messages" {
-        if api_key.starts_with("sk-ant-oat") {
+        if is_anthropic_oauth_token(api_key) {
             headers.set("authorization", f"Bearer {api_key}")
-            headers.set("anthropic-beta", "oauth-2025-04-20,claude-code-20250219")
+            headers.set("anthropic-beta", "oauth-2025-04-20")
         } else {
             headers.set("x-api-key", api_key)
         }
         headers.set("anthropic-version", "2023-06-01")
+    } else if proto == "openai_codex" {
+        if api_key != "" {
+            headers.set("authorization", f"Bearer {api_key}")
+        }
+        if account_id.trim() != "" {
+            headers.set("chatgpt-account-id", account_id.trim())
+        }
     } else if proto == "gemini" {
         headers.set("x-goog-api-key", api_key)
     } else if api_key != "" {
@@ -1631,6 +1658,101 @@ fn call_http_adapter(
     }
     let ctype = stream.header("content-type").to_lower()
     if want_sse and ctype.contains("text/event-stream") {
+        if proto == "openai_responses" or proto == "openai_codex" {
+            let sse_buf = StrBuf.new(2048)
+            let mut r_first_ms: i64 = -1
+            let mut r_done = false
+            while true {
+                let rem = deadline_ms - now_ms()
+                if rem <= 0 {
+                    return Err(ProviderError(
+                        kind: "ambiguous_transport",
+                        http_status: http_status,
+                        retry_after_ms: 0,
+                        confirmed_pre_gen: false,
+                        request_bytes: req_bytes,
+                        start_ms: t0,
+                        end_ms: now_ms(),
+                        provider_name: route.provider,
+                        message: "request_deadline_exceeded"
+                    ))
+                }
+                let maybe_ev = match stream.next_sse(min(rem, 45000)) {
+                    Ok(ev) => ev
+                    Err(e) => return Err(ProviderError(
+                        kind: midstream_error_kind(r_first_ms >= 0),
+                        http_status: http_status,
+                        retry_after_ms: 0,
+                        confirmed_pre_gen: false,
+                        request_bytes: req_bytes,
+                        start_ms: t0,
+                        end_ms: now_ms(),
+                        provider_name: route.provider,
+                        message: f"sse_read_error: {e}"
+                    ))
+                }
+                match maybe_ev {
+                    None => break
+                    Some(ev) {
+                        let d = ev.data.trim()
+                        if d == "" or d == "[DONE]" {
+                            if d == "[DONE]" {
+                                r_done = true
+                                break
+                            }
+                            continue
+                        }
+                        if ev.event.trim() != "" {
+                            sse_buf.push("event: ")
+                            sse_buf.push(ev.event.trim())
+                            sse_buf.push("\n")
+                        }
+                        sse_buf.push("data: ")
+                        sse_buf.push(d)
+                        sse_buf.push("\n\n")
+                        if json_valid(d) {
+                            let ev_t = j_str_or(d, "type", "")
+                            if r_first_ms < 0 and (ev_t == "response.output_text.delta" or ev_t == "response.function_call_arguments.delta" or ev_t == "response.output_item.added" or ev_t == "response.output_item.done") {
+                                r_first_ms = now_ms()
+                            }
+                            if ev_t == "response.completed" or ev_t == "response.failed" or ev_t == "response.incomplete" or ev_t == "error" {
+                                r_done = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = r_done
+            let r_end = now_ms()
+            drain_sse_trailer(stream, deadline_ms)
+            let r_total = max(r_end - t0, 1)
+            let r_ttft = if r_first_ms >= 0 { max(r_first_ms - t0, 0) } else { r_total }
+            let r_decode = if r_first_ms >= 0 { max(r_total - r_ttft, 1) } else { 1 }
+            match parse_responses_sse_result(route.provider, route.model, sse_buf.to_str(), r_total) {
+                Ok(r0) {
+                    let mut r = r0
+                    r.protocol = proto
+                    r.ttft_ms = clamp(r_ttft, 0, r_total)
+                    r.total_ms = r_total
+                    r.decode_tps = compute_decode_tps(r.usage.output_tokens, r_decode)
+                    r.http_status = http_status
+                    r.was_streamed = true
+                    return Ok(r)
+                }
+                Err(pe) => return Err(ProviderError(
+                    kind: midstream_error_kind(r_first_ms >= 0),
+                    http_status: http_status,
+                    retry_after_ms: 0,
+                    confirmed_pre_gen: false,
+                    request_bytes: req_bytes,
+                    start_ms: t0,
+                    end_ms: r_end,
+                    provider_name: route.provider,
+                    message: pe
+                ))
+            }
+        }
         if proto == "anthropic_messages" {
             let mut aacc = anthropic_stream_acc_new()
             let mut a_first_ms: i64 = -1
@@ -1836,6 +1958,17 @@ fn call_http_adapter(
     }
 }
 
+fn call_http_adapter(
+    route: ModelRoute,
+    req: TurnRequest,
+    api_key: str,
+    payload: str,
+    eff_timeout: i64,
+    t0: i64
+) -> Result<TurnResult, ProviderError> needs { net, clock } {
+    return call_http_adapter_with_account(route, req, api_key, "", payload, eff_timeout, t0)
+}
+
 fn adapter_endpoint(proto: str, base_url: str, model: str) -> str {
     let b = base_url.trim()
     let mut end = b.len()
@@ -1843,6 +1976,18 @@ fn adapter_endpoint(proto: str, base_url: str, model: str) -> str {
         end -= 1
     }
     let base = if end < b.len() { b[..end] } else { b }
+    if proto == "openai_codex" {
+        if base.ends_with("/responses") {
+            return base
+        }
+        return f"{base}/responses"
+    }
+    if proto == "github_copilot" {
+        if base.ends_with("/chat/completions") {
+            return base
+        }
+        return f"{base}/chat/completions"
+    }
     if proto == "openai_responses" {
         if base.ends_with("/responses") {
             return base
@@ -1880,6 +2025,76 @@ fn adapter_endpoint(proto: str, base_url: str, model: str) -> str {
     return f"{base}/v1/chat/completions"
 }
 
+fn complete_route_with_precomputed_payload(
+    route: ModelRoute,
+    api_key_override: str,
+    req: TurnRequest,
+    payload: str
+) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
+    let proto = normalize_protocol(route.protocol, route.base_url)
+    if proto == "cli_bridge" {
+        return run_cli_bridge(route, req)
+    }
+    let t0 = now_ms()
+    let mut api_key = api_key_override.trim()
+    let mut account_id = ""
+    if api_key == "" and route.api_key_env.trim() != "" {
+        match env_get(route.api_key_env.trim()) {
+            Some(v) => api_key = v.trim()
+            None {}
+        }
+    }
+    let mut oauth_expired_src = ""
+    if api_key == "" and (proto == "anthropic_messages" or proto == "openai_codex" or proto == "github_copilot") {
+        let cred = discover_oauth_for_protocol(proto)
+        if cred.token != "" {
+            api_key = cred.token
+            account_id = cred.account_id
+        } else if cred.expired {
+            oauth_expired_src = cred.source
+        }
+    } else if proto == "openai_codex" {
+        match env_get("OPENAI_CODEX_ACCOUNT_ID") {
+            Some(v) => account_id = v.trim()
+            None {}
+        }
+        if account_id == "" {
+            let cred = discover_oauth_for_protocol("openai_codex")
+            account_id = cred.account_id
+        }
+    }
+    let low_base = route.base_url.trim().to_lower()
+    let is_local_url = low_base.contains("127.0.0.1") or low_base.contains("localhost")
+    if api_key == "" and proto != "local" and not (is_local_url and route.api_key_env.trim() == "") {
+        let err_msg = if oauth_expired_src != "" {
+            f"oauth_token_expired ({oauth_expired_src}): re-authenticate via CLI login or set {route.api_key_env}"
+        } else {
+            f"missing_api_key_env: {route.api_key_env}"
+        }
+        return Err(ProviderError(
+            kind: "auth_fatal",
+            http_status: 0,
+            retry_after_ms: 0,
+            confirmed_pre_gen: true,
+            request_bytes: payload.len(),
+            start_ms: t0,
+            end_ms: now_ms(),
+            provider_name: route.provider,
+            message: err_msg
+        ))
+    }
+    let eff_timeout = if req.timeout_ms > 0 {
+        req.timeout_ms
+    } else if route.timeout_ms > 0 {
+        route.timeout_ms
+    } else {
+        60000
+    }
+    let eff_timeout = clamp(eff_timeout, 100, 600000)
+    let _ = fs_exists(".")
+    return call_http_adapter_with_account(route, req, api_key, account_id, payload, eff_timeout, t0)
+}
+
 fn complete_route_with_key_and_reasoning(route: ModelRoute, api_key_override: str, req: TurnRequest, reasoning_effort: str) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {
     let proto = normalize_protocol(route.protocol, route.base_url)
     if proto == "cli_bridge" {
@@ -1900,38 +2115,7 @@ fn complete_route_with_key_and_reasoning(route: ModelRoute, api_key_override: st
             message: e
         ))
     }
-    let mut api_key = api_key_override.trim()
-    if api_key == "" and route.api_key_env.trim() != "" {
-        match env_get(route.api_key_env.trim()) {
-            Some(v) => api_key = v.trim()
-            None {}
-        }
-    }
-    let low_base = route.base_url.trim().to_lower()
-    let is_local_url = low_base.contains("127.0.0.1") or low_base.contains("localhost")
-    if api_key == "" and proto != "local" and not (is_local_url and route.api_key_env.trim() == "") {
-        return Err(ProviderError(
-            kind: "auth_fatal",
-            http_status: 0,
-            retry_after_ms: 0,
-            confirmed_pre_gen: true,
-            request_bytes: payload.len(),
-            start_ms: t0,
-            end_ms: now_ms(),
-            provider_name: route.provider,
-            message: f"missing_api_key_env: {route.api_key_env}"
-        ))
-    }
-    let eff_timeout = if req.timeout_ms > 0 {
-        req.timeout_ms
-    } else if route.timeout_ms > 0 {
-        route.timeout_ms
-    } else {
-        60000
-    }
-    let eff_timeout = clamp(eff_timeout, 100, 600000)
-    let _ = fs_exists(".")
-    return call_http_adapter(route, req, api_key, payload, eff_timeout, t0)
+    return complete_route_with_precomputed_payload(route, api_key_override, req, payload)
 }
 
 fn complete_route_with_key(route: ModelRoute, api_key_override: str, req: TurnRequest) -> Result<TurnResult, ProviderError> needs { net, exec, fs, clock, env } {

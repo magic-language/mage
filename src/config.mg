@@ -51,6 +51,12 @@ priv fn cfg_provider_for_protocol(proto: str) -> str {
     if proto == "anthropic_messages" {
         return "anthropic"
     }
+    if proto == "openai_codex" {
+        return "openai-codex"
+    }
+    if proto == "github_copilot" {
+        return "github-copilot"
+    }
     if proto == "gemini" {
         return "google"
     }
@@ -67,7 +73,7 @@ priv fn cfg_provider_for_protocol(proto: str) -> str {
 }
 
 priv fn cfg_billing_for_protocol(proto: str) -> str {
-    if proto == "cli_bridge" {
+    if proto == "cli_bridge" or proto == "openai_codex" or proto == "github_copilot" {
         return "subscription"
     }
     if proto == "local" {
@@ -79,6 +85,12 @@ priv fn cfg_billing_for_protocol(proto: str) -> str {
 priv fn cfg_base_url_for_protocol(proto: str) -> str {
     if proto == "anthropic_messages" {
         return "https://api.anthropic.com/v1/messages"
+    }
+    if proto == "openai_codex" {
+        return "https://chatgpt.com/backend-api/codex/responses"
+    }
+    if proto == "github_copilot" {
+        return "https://api.githubcopilot.com/chat/completions"
     }
     if proto == "gemini" {
         return "https://generativelanguage.googleapis.com/v1beta/models"
@@ -98,6 +110,12 @@ priv fn cfg_base_url_for_protocol(proto: str) -> str {
 priv fn cfg_key_env_for_protocol(proto: str) -> str {
     if proto == "anthropic_messages" {
         return "ANTHROPIC_API_KEY"
+    }
+    if proto == "openai_codex" {
+        return "OPENAI_CODEX_ACCESS_TOKEN"
+    }
+    if proto == "github_copilot" {
+        return "COPILOT_GITHUB_TOKEN"
     }
     if proto == "gemini" {
         return "GEMINI_API_KEY"
@@ -796,6 +814,12 @@ fn load_mage_config(repo_dir: str) -> Result<MageConfig, str> needs { fs, env } 
 
 priv fn cfg_proto_for_url(api_url: str) -> str {
     let low_url = api_url.to_lower()
+    if low_url.contains("chatgpt.com/backend-api/codex") {
+        return "openai_codex"
+    }
+    if low_url.contains("githubcopilot.com") {
+        return "github_copilot"
+    }
     if low_url.contains("anthropic") or low_url.ends_with("/messages") {
         return "anthropic_messages"
     }
