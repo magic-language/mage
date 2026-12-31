@@ -326,3 +326,230 @@ test "scale 100 concurrent http workers throttle through 20 provider permits" wi
     assert snap.provider_inflight == 0
     assert snap.active_workers == 0
 }
+
+priv fn d3_field_i64(text: str, key: str) -> i64 {
+    let parts = text.trim().split(" ")
+    let mut i: i64 = 0
+    while i < parts.len() {
+        let part = parts[i]
+        if part.starts_with(key) {
+            let digits = part.slice(key.len(), part.len())
+            match digits.parse_i64() {
+                Some(v) { return v }
+                None { return -1 }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+priv fn d3_c_server_source() -> str {
+    return r#"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_inflight = 0;
+static int g_peak = 0;
+static int g_total = 0;
+static long long g_billed = 0;
+static char g_rep[512];
+
+static const char *OK_BODY = "{\"provider\":\"MockProv\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"d3\"}}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":50}}";
+
+static int read_req(int c, char *buf, int cap) {
+  int have = 0;
+  for (;;) {
+    buf[have] = 0;
+    char *sep = strstr(buf, "\r\n\r\n");
+    if (sep != NULL) {
+      int hlen = (int)(sep - buf) + 4;
+      int cl = 0;
+      char *p = buf;
+      while (p < sep) {
+        if (strncasecmp(p, "content-length:", 15) == 0) cl = atoi(p + 15);
+        char *nl = strstr(p, "\r\n");
+        if (nl == NULL || nl >= sep) break;
+        p = nl + 2;
+      }
+      while (have < hlen + cl && have < cap - 1) {
+        ssize_t n = recv(c, buf + have, (size_t)(cap - 1 - have), 0);
+        if (n <= 0) return 0;
+        have += (int)n;
+      }
+      return have > 0 ? 1 : 0;
+    }
+    if (have >= cap - 1) return 0;
+    ssize_t n = recv(c, buf + have, (size_t)(cap - 1 - have), 0);
+    if (n <= 0) return 0;
+    have += (int)n;
+  }
+}
+
+static void *handle_conn(void *arg) {
+  int c = *(int *)arg;
+  free(arg);
+  char buf[16384];
+  if (!read_req(c, buf, (int)sizeof(buf))) { close(c); return NULL; }
+  if (strstr(buf, "GET /shutdown") != NULL) {
+    int total = 0;
+    int peak = 0;
+    long long billed = 0;
+    pthread_mutex_lock(&g_mu);
+    total = g_total;
+    peak = g_peak;
+    billed = g_billed;
+    pthread_mutex_unlock(&g_mu);
+    FILE *rf = fopen(g_rep, "w");
+    if (rf != NULL) {
+      fprintf(rf, "total_reqs=%d peak_inflight=%d server_billed=%lld", total, peak, billed);
+      fclose(rf);
+    }
+    const char *ok_body = "{\"ok\":true}";
+    char oresp[512];
+    int orl = snprintf(oresp, sizeof(oresp), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", (int)strlen(ok_body), ok_body);
+    if (orl > 0) send(c, oresp, (size_t)orl, 0);
+    close(c);
+    _exit(0);
+  }
+  pthread_mutex_lock(&g_mu);
+  g_inflight++;
+  if (g_inflight > g_peak) g_peak = g_inflight;
+  pthread_mutex_unlock(&g_mu);
+  usleep(8000);
+  char resp[2048];
+  int rl = snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", (int)strlen(OK_BODY), OK_BODY);
+  if (rl > 0) send(c, resp, (size_t)rl, 0);
+  long long charge = (200LL * 150LL + 50LL * 600LL + 999LL) / 1000LL;
+  pthread_mutex_lock(&g_mu);
+  g_total++;
+  g_billed += charge;
+  if (g_inflight > 0) g_inflight--;
+  pthread_mutex_unlock(&g_mu);
+  close(c);
+  return NULL;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3) return 1;
+  snprintf(g_rep, sizeof(g_rep), "%s", argv[2]);
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s < 0) return 2;
+  int one = 1;
+  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = 0;
+  if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) return 3;
+  socklen_t al = sizeof(a);
+  getsockname(s, (struct sockaddr *)&a, &al);
+  if (listen(s, 512) != 0) return 4;
+  FILE *pf = fopen(argv[1], "w");
+  if (pf == NULL) return 5;
+  fprintf(pf, "%d", (int)ntohs(a.sin_port));
+  fclose(pf);
+  for (;;) {
+    int *slot = (int *)malloc(sizeof(int));
+    if (slot == NULL) break;
+    int c = accept(s, NULL, NULL);
+    if (c < 0) { free(slot); break; }
+    *slot = c;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    if (pthread_create(&th, &attr, handle_conn, slot) != 0) { close(c); free(slot); }
+    pthread_attr_destroy(&attr);
+  }
+  close(s);
+  return 0;
+}
+"#
+}
+
+priv fn d3_client_source(port: i64, mage_src_dir: str) -> str {
+    return f"import {mage_src_dir}/coordinator\nimport {mage_src_dir}/billing\nimport {mage_src_dir}/budget\nimport {mage_src_dir}/adapters\nimport {mage_src_dir}/config\npriv fn d3_req() -> TurnRequest {{\n    return TurnRequest(\n        system_prompt: \"You are Mage.\",\n        messages: [CanonicalMessage(role: \"user\", content: \"ping\", tool_call_id: \"\", tool_calls: [], continuation: [])],\n        tools: [],\n        max_tokens: 512,\n        timeout_ms: 20000,\n        stream: false,\n        provider_ignore: [],\n        workdir: \".\"\n    )\n}}\npriv fn d3_worker(coord: Mutex<Coordinator>, route: ModelRoute, payload: str, report: chan<i64>) needs {{ net, clock, async }} {{\n    let mut settled: i64 = 0\n    let mut turn: i64 = 0\n    while turn < 3 {{\n        match coord_acquire_provider_turn_for_mode(coord, BillingMode.ApiMetered, 2000, 120000) {{\n            Ok(tup) {{\n                let (lease, _, _) = tup\n                let t0 = now_ms()\n                match call_http_adapter(route, d3_req(), \"test-key\", payload, 20000, t0) {{\n                    Ok(r) {{\n                        let charge = compute_turn_charge(BillingMode.ApiMetered, route.provider, route.model, r.usage.input_tokens, r.usage.output_tokens, r.usage.cache_read_tokens, r.usage.cache_write_tokens)\n                        match coord_settle_provider_turn(coord, move lease, charge.cost_micro_usd, false) {{\n                            Ok(_) {{ settled = settled + charge.cost_micro_usd }}\n                            Err(_) {{}}\n                        }}\n                    }}\n                    Err(_) {{ let _ = coord_refund_provider_turn(coord, move lease) }}\n                }}\n            }}\n            Err(_) {{}}\n        }}\n        turn = turn + 1\n    }}\n    send(report, settled)\n}}\nfn main() needs {{ net, clock, io, async }} {{\n    let coord = match coordinator_new(5000000, 1000, 20, 8, 8) {{\n        Ok(c) => c\n        Err(_) => {{ print(\"ERR:coord\")\n            return }}\n    }}\n    let route = ModelRoute(name: \"d3\", protocol: \"openai_chat\", provider: \"openai\", model: \"gpt-4o-mini\", base_url: \"http://127.0.0.1:{port}/v1/chat/completions\", api_key_env: \"\", billing_mode: \"api_metered\", cli_bin: \"\", max_tokens: 1024, timeout_ms: 20000)\n    let payload = match build_adapter_request_body(route, d3_req()) {{\n        Ok(p) => p\n        Err(_) => {{ print(\"ERR:payload\")\n            return }}\n    }}\n    let report: chan<i64> = chan(300)\n    let mut total: i64 = 0\n    scope {{\n        for i in range(100) {{\n            spawn d3_worker(coord, route, payload, report)\n        }}\n        let mut w: i64 = 0\n        while w < 100 {{\n            total = total + recv(report)\n            w += 1\n        }}\n    }}\n    let snap = coord_snapshot(coord)\n    print(f\"OK turns={{snap.turns_used}} spent={{snap.spent_units}} reserved={{snap.reserved_units}} settled={{total}}\")\n}}\n"
+}
+
+test "scale 100 sustained release-mode workers with independent server metering and peak concurrency proof" with fs, exec, rand, net, async {
+    let tag = f"{rand_u64()}"
+    let srv_c = f"/tmp/mage_d3_srv_{tag}.c"
+    let srv_bin = f"/tmp/mage_d3_srv_{tag}"
+    let port_file = f"/tmp/mage_d3_port_{tag}.txt"
+    let rep_file = f"/tmp/mage_d3_rep_{tag}.txt"
+    let cli_mg = f"/tmp/mage_d3_cli_{tag}.mg"
+    let cli_bin = f"/tmp/mage_d3_cli_{tag}"
+    fs_write_text(srv_c, d3_c_server_source())?
+    let (cc_rc, _cc_out, _cc_err) = exec_run_ex("clang", ["-O1", srv_c, "-o", srv_bin, "-lpthread"], "/tmp", {}, "", 30000)?
+    assert cc_rc == 0
+    let env: Map<str, str> = {}
+    let h = exec_spawn(srv_bin, [port_file, rep_file], "/tmp", env, false, "")?
+    let mut port: i64 = 0
+    let mut tries: i64 = 0
+    while port == 0 and tries < 100 {
+        if fs_exists(port_file)? {
+            let txt = fs_read_text(port_file)?
+            if txt.trim() != "" {
+                match txt.trim().parse_i64() {
+                    Some(p) => port = p
+                    None {}
+                }
+            }
+        }
+        if port == 0 {
+            let _ = exec_run("/bin/sleep", ["0.02"], "", 2000)
+        }
+        tries += 1
+    }
+    assert port > 0
+    fs_write_text(cli_mg, d3_client_source(port, "/home/ubuntu/.t3/projects/exp-lab/mage/src"))?
+    let magic_bin = "/home/ubuntu/.t3/projects/exp-lab/magic/target/release/magic"
+    let (mb_rc, _mb_out, _mb_err) = exec_run_ex(magic_bin, ["build", "--release", cli_mg, "-o", cli_bin], "/tmp", {}, "", 180000)?
+    assert mb_rc == 0
+    let (run_rc, run_out, _run_err) = exec_run_ex(cli_bin, [], "/tmp", {}, "", 180000)?
+    assert run_rc == 0
+    assert run_out.contains("OK ")
+    let turns = d3_field_i64(run_out, "turns=")
+    let spent = d3_field_i64(run_out, "spent=")
+    let reserved = d3_field_i64(run_out, "reserved=")
+    let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    let mut rep = ""
+    let mut waited: i64 = 0
+    while not rep.contains("server_billed=") and waited < 200 {
+        if fs_exists(rep_file)? {
+            rep = fs_read_text(rep_file)?
+        }
+        if not rep.contains("server_billed=") {
+            let _ = exec_run("/bin/sleep", ["0.02"], "", 2000)
+        }
+        waited += 1
+    }
+    let _ = exec_kill(h)
+    let _ = exec_wait(h, 2000, 4096)
+    let _ = fs_remove(srv_c)
+    let _ = fs_remove(srv_bin)
+    let _ = fs_remove(port_file)
+    let _ = fs_remove(cli_mg)
+    let _ = fs_remove(cli_bin)
+    let total_reqs = d3_field_i64(rep, "total_reqs=")
+    let peak_inflight = d3_field_i64(rep, "peak_inflight=")
+    let server_billed = d3_field_i64(rep, "server_billed=")
+    let _ = fs_remove(rep_file)
+    assert total_reqs == 300
+    assert peak_inflight >= 5
+    assert peak_inflight <= 20
+    assert server_billed > 0
+    assert turns == 300
+    assert spent == server_billed
+    assert reserved == 0
+}
