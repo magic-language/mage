@@ -2159,18 +2159,50 @@ fn perform_soft_timeout_supervisor_check(
     worker_id: str,
     turn: i64
 ) -> Result<SoftTimeoutCheckOutcome, str> needs { net, exec, fs, clock, env, async } {
-    if hard_timeout_ms > 0 and elapsed_worker_ms >= hard_timeout_ms {
-        let _ = trace_flush(trace_handle)
-        return Err("hard_timeout")
+    let mut rem_hard_ms: i64 = -1
+    let mut hard_deadline_ms: i64 = 0
+    if hard_timeout_ms > 0 {
+        rem_hard_ms = hard_timeout_ms - elapsed_worker_ms
+        if rem_hard_ms <= 0 {
+            let _ = trace_flush(trace_handle)
+            return Err("hard_timeout")
+        }
+        hard_deadline_ms = now_ms() + rem_hard_ms
     }
-    let chk_payload_res = build_adapter_request_body(route, chk_req)
-    let chk_chars = preflight_ctx_chars(route, chk_payload_res, chk_req)
+    let mut eff_chk_req = chk_req
+    if hard_timeout_ms > 0 {
+        rem_hard_ms = hard_deadline_ms - now_ms()
+        if rem_hard_ms <= 0 {
+            let _ = trace_flush(trace_handle)
+            return Err("hard_timeout")
+        }
+        let chk_cap = min(chk_req.timeout_ms, max(rem_hard_ms, 100))
+        if chk_cap > 0 and chk_cap < chk_req.timeout_ms {
+            eff_chk_req = TurnRequest(
+                system_prompt: chk_req.system_prompt,
+                messages: chk_req.messages,
+                tools: chk_req.tools,
+                max_tokens: chk_req.max_tokens,
+                timeout_ms: chk_cap,
+                stream: chk_req.stream,
+                provider_ignore: chk_req.provider_ignore,
+                workdir: chk_req.workdir
+            )
+        }
+    }
+    let chk_payload_res = build_adapter_request_body(route, eff_chk_req)
+    let chk_chars = preflight_ctx_chars(route, chk_payload_res, eff_chk_req)
     let chk_payload = match chk_payload_res {
         Ok(p) => p
         Err(_) => ""
     }
     let (chk_hold_micro, _) = estimate_worst_case_route_micro_usd(route, chk_chars, 256)
-    let chk_acq = coord_acquire_provider_turn_for_mode(coord, bmode, chk_hold_micro, 30000)
+    let mut chk_wait_budget_ms: i64 = 30000
+    if hard_timeout_ms > 0 {
+        rem_hard_ms = hard_deadline_ms - now_ms()
+        chk_wait_budget_ms = min(30000, max(rem_hard_ms, 1))
+    }
+    let chk_acq = coord_acquire_provider_turn_for_mode(coord, bmode, chk_hold_micro, chk_wait_budget_ms)
     let (chk_lease, chk_wait_ms, chk_hold_units) = match chk_acq {
         Ok(tup) => tup
         Err(reason) {
@@ -2178,6 +2210,12 @@ fn perform_soft_timeout_supervisor_check(
             let _ = trace_flush(trace_handle)
             return Err(reason)
         }
+    }
+    if hard_timeout_ms > 0 and now_ms() >= hard_deadline_ms {
+        let _ = coord_refund_provider_turn(coord, move chk_lease)
+        trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "soft_timeout_check_denied", f"turn={turn} reason=hard_timeout_after_wait")
+        let _ = trace_flush(trace_handle)
+        return Err("hard_timeout")
     }
     let mut dec = SoftCheckDecision(decision: "CONTINUE", reason: "default_continue", extend_s: 120)
     let mut chk_ok = false
@@ -2191,7 +2229,7 @@ fn perform_soft_timeout_supervisor_check(
     let mut chk_pricing_known = true
     let mut chk_start_ms: i64 = now_ms()
     let mut chk_end_ms: i64 = chk_start_ms
-    let chk_res = complete_route_with_payload(route, api_key_override, chk_req, chk_payload)
+    let chk_res = complete_route_with_payload(route, api_key_override, eff_chk_req, chk_payload)
     match chk_res {
         Ok(cr) {
             let cu = cr.usage
@@ -2217,12 +2255,16 @@ fn perform_soft_timeout_supervisor_check(
             chk_end_ms = now_ms()
             dec = parse_soft_check_decision(cr.assistant_text)
         }
-        Err(_) {
-            match coord_settle_provider_turn_ex(coord, move chk_lease, 0, true) {
-                Ok(st) {
-                    chk_forfeited_micro = st.2
+        Err(pe) {
+            if pe.confirmed_pre_gen {
+                let _ = coord_refund_provider_turn(coord, move chk_lease)
+            } else {
+                match coord_settle_provider_turn_ex(coord, move chk_lease, 0, true) {
+                    Ok(st) {
+                        chk_forfeited_micro = st.2
+                    }
+                    Err(_) {}
                 }
-                Err(_) {}
             }
             chk_end_ms = now_ms()
         }
@@ -7451,24 +7493,7 @@ fn run_agent_worker_route_with_jobs(
             }
         }
 
-        let preflight_req = TurnRequest(
-            system_prompt: sys_prompt,
-            messages: history,
-            tools: tools_list,
-            max_tokens: eff_max_tokens,
-            timeout_ms: eff_timeout,
-            stream: false,
-            provider_ignore: [],
-            workdir: workdir
-        )
-        let preflight_payload_res = build_adapter_request_body(route, preflight_req)
-        let ctx_chars = preflight_ctx_chars(route, preflight_payload_res, preflight_req)
-        let mut preflight_payload = match preflight_payload_res {
-            Ok(p) => p
-            Err(_) => ""
-        }
-        let safe_ctx = ctx_chars
-        let (want_hold, _) = estimate_worst_case_route_micro_usd(route, safe_ctx, eff_max_tokens)
+        let mut safe_ctx: i64 = 0
 
         let mut got_resp: Option<TurnResult> = None
         let mut fatal_turn_status = ""
@@ -7479,15 +7504,7 @@ fn run_agent_worker_route_with_jobs(
                 fatal_turn_status = f"route_excluded: {proto}|{route.provider}|{route.model}"
                 break
             }
-            let acq = coord_acquire_provider_turn_for_mode(coord, bmode, want_hold, 30000)
-            let (lease, prov_wait_ms, hold_units) = match acq {
-                Ok(tup) => tup
-                Err(reason) {
-                    fatal_turn_status = reason
-                    break
-                }
-            }
-            let mut ignored = if proto == "openrouter" {
+            let mut eff_ignore = if proto == "openrouter" {
                 watchdog_get_openrouter_ignored_providers(wd, now_ms())
             } else {
                 []
@@ -7496,37 +7513,49 @@ fn run_agent_worker_route_with_jobs(
                 let slow_p = watchdog_get_slow_providers(wd, now_ms(), 3, 250)
                 for sp in slow_p {
                     let mut seen_sp = false
-                    for ex in ignored {
+                    for ex in eff_ignore {
                         if ex == sp {
                             seen_sp = true
                         }
                     }
                     if not seen_sp {
-                        ignored.push(sp)
+                        eff_ignore.push(sp)
                     }
                 }
             }
             let use_stream = proto == "openrouter" or proto == "openai_chat" or proto == "anthropic_messages"
-            let req = TurnRequest(
+            let attempt_req = TurnRequest(
                 system_prompt: sys_prompt,
                 messages: history,
                 tools: tools_list,
                 max_tokens: eff_max_tokens,
                 timeout_ms: eff_timeout,
                 stream: use_stream,
-                provider_ignore: ignored,
+                provider_ignore: eff_ignore,
                 workdir: workdir
             )
-            let exact_res = build_adapter_request_body(route, req)
-            let call_res = match exact_res {
-                Ok(payload) => {
-                    preflight_payload = payload
-                    complete_route_with_payload(route, api_key_override, req, preflight_payload)
+            let attempt_payload_res = build_adapter_request_body(route, attempt_req)
+            let attempt_ctx = preflight_ctx_chars(route, attempt_payload_res, attempt_req)
+            safe_ctx = attempt_ctx
+            let (want_hold, _) = estimate_worst_case_route_micro_usd(route, safe_ctx, eff_max_tokens)
+            let acq = coord_acquire_provider_turn_for_mode(coord, bmode, want_hold, 30000)
+            let (lease, prov_wait_ms, hold_units) = match acq {
+                Ok(tup) => tup
+                Err(reason) {
+                    fatal_turn_status = reason
+                    break
                 }
-                Err(_) => {
-                    preflight_payload = ""
-                    complete_route_with_key(route, api_key_override, req)
+            }
+            let call_res = match attempt_payload_res {
+                Ok(attempt_payload) => {
+                    let sent_bytes = attempt_payload.len()
+                    let r = complete_route_with_payload(route, api_key_override, attempt_req, attempt_payload)
+                    if sent_bytes != safe_ctx {
+                        trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "preflight_payload_mismatch", f"turn={turns_done} reserved_chars={safe_ctx} sent_bytes={sent_bytes}")
+                    }
+                    r
                 }
+                Err(_) => complete_route_with_key(route, api_key_override, attempt_req)
             }
             match call_res {
                 Ok(r) {
