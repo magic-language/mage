@@ -1648,7 +1648,7 @@ test "background job tools dispatch cleanly through execute_tool_batch_with_jobs
     assert out2[0].ok
     assert out2[0].output.contains("bg_hello")
     assert out2[1].ok
-    assert out2[1].output.contains("job_1")
+    assert out2[1].output.contains(spawned_id)
     assert out2[2].ok
     assert out2[2].output.contains("status=killed")
 
