@@ -2424,12 +2424,51 @@ priv fn git_exec(repo_dir: str, git_args: [str], timeout_ms: i64) -> Result<(i64
     return exec_run_ex("git", git_args, repo_dir, env_map, "", timeout_ms)
 }
 
-priv fn verify_branch_owned_files(repo_dir: str, base_sha: str, commit_sha: str, owned_files: [str]) -> Result<void, str> needs { exec } {
-    let (rc, out, err) = git_exec(repo_dir, ["-c", "core.quotePath=false", "diff", "--name-status", "-M", base_sha, commit_sha, "--"], 15000)?
-    if rc != 0 {
-        return Err(f"scope_check_failed: {err.trim()}")
+priv fn verify_branch_owned_files_before_deadline(repo_dir: str, base_sha: str, commit_sha: str, owned_files: [str], deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
+    let (rc, out, err) = git_before_deadline(repo_dir, ["diff", "--name-status", "-M", "-z", base_sha, commit_sha, "--"], 15000, deadline_ms)?
+    if rc != 0 or err.trim() != "" or out.len() >= 16 * 1024 * 1024 {
+        return Err(f"scope_check_failed: git diff failed or output may be incomplete: {err.trim()}")
     }
-    verify_diff_name_status_ownership(out, owned_files, owned_files.len() == 0)?
+    let mut pos: i64 = 0
+    let mut start: i64 = 0
+    let mut paths_left: i64 = 0
+    let mut is_rename_or_copy = false
+    while pos < out.len() {
+        if out.byte_at(pos) == 0 {
+            if pos == start { return Err("scope_check_failed: empty diff field") }
+            let field = out[start..pos]
+            if paths_left == 0 {
+                is_rename_or_copy = field.starts_with("R") or field.starts_with("C")
+                paths_left = if is_rename_or_copy { 2 } else { 1 }
+            } else {
+                if not is_path_owned_strict(field, owned_files, owned_files.len() == 0) {
+                    return Err(f"rename_ownership_violation: changed path `{field}` is outside owned_files [{str_join(owned_files, ", ")}]")
+                }
+                if is_rename_or_copy and is_shared_contract_file(field) {
+                    return Err(f"rename_ownership_violation: shared contract file cannot be relocated ({field})")
+                }
+                paths_left -= 1
+            }
+            start = pos + 1
+        }
+        pos += 1
+    }
+    if paths_left != 0 or start != out.len() {
+        return Err("scope_check_failed: incomplete diff output")
+    }
+    return Ok()
+}
+
+priv fn check_integration_worktree_clean_before_deadline(wp: str, deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
+    let (rc, out, err) = git_before_deadline(wp, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"], 15000, deadline_ms)?
+    if rc != 0 or err.trim() != "" or out.len() >= 16 * 1024 * 1024 {
+        return Err(f"dirty_after_verify: git status failed or output may be incomplete: {err.trim()}")
+    }
+    for line in out.lines() {
+        if line.trim() != "" and not (line.len() >= 4 and line.starts_with("?? ") and is_worker_mage_runtime_untracked(unquote_git_path(line[3..]))) {
+            return Err(f"dirty_after_verify: {line}")
+        }
+    }
     return Ok()
 }
 
@@ -2457,13 +2496,7 @@ fn can_remove_worker_worktree(wt_path: str, owned: bool, resumed: bool) -> bool 
 }
 
 priv fn is_worker_mage_runtime_untracked(path: str) -> bool {
-    if is_allowed_mage_untracked_path(path) {
-        return true
-    }
-    if path == ".mage/trace.jsonl" or path == ".mage/repair_trace.jsonl" or path == ".mage/best.index" or path == ".mage/error_summary.json" or path == ".mage/worktree_owner.json" {
-        return true
-    }
-    return false
+    return path == ".mage/trace.jsonl" or path == ".mage/repair_trace.jsonl" or path == ".mage/best.index" or path == ".mage/error_summary.json" or path == ".mage/worktree_owner.json" or path == ".mage/trajectory.jsonl" or path == ".mage/checkpoint.json" or path == ".mage/best_checkpoint.json"
 }
 
 fn parse_porcelain_paths(raw: str) -> [str] {
@@ -2885,7 +2918,19 @@ priv fn configured_hard_timeout_ms() -> i64 needs { env } {
     return 0
 }
 
-priv fn earlier_deadline(a: i64, b: i64) -> i64 {
+priv fn configured_run_deadline_ms() -> i64 needs { env, clock } {
+    let hard_timeout_ms = configured_hard_timeout_ms()
+    let run_deadline_ms = if hard_timeout_ms > 0 { now_ms() + hard_timeout_ms } else { 0 }
+    return run_deadline_ms
+}
+
+priv fn append_report_note(message: str, note: str) -> str {
+    if note.trim() == "" { return message }
+    if message.trim() == "" { return note }
+    return f"{message} {note}"
+}
+
+priv fn min_positive_deadline(a: i64, b: i64) -> i64 {
     if a <= 0 { return b }
     if b <= 0 { return a }
     return min(a, b)
@@ -4013,6 +4058,35 @@ fn run_agent_worker_wd(
     wd: Mutex<WatchdogState>,
     trace_handle: TraceHandle
 ) -> Result<RunResult, str> needs { fs, net, exec, env, clock, async } {
+    return run_agent_worker_wd_deadline(task_id, worker_id, api_url, api_key, model, workdir, base_sha, owned_files, allow_noop, is_team_mode, task, max_turns, max_output_tokens, budget_wait_timeout_ms, use_micro_usd, coord, wd, trace_handle, 0)
+}
+
+priv fn run_agent_worker_wd_deadline(
+    task_id: str,
+    worker_id: str,
+    api_url: str,
+    api_key: str,
+    model: str,
+    workdir: str,
+    base_sha: str,
+    owned_files: [str],
+    allow_noop: bool,
+    is_team_mode: bool,
+    task: str,
+    max_turns: i64,
+    max_output_tokens: i64,
+    budget_wait_timeout_ms: i64,
+    use_micro_usd: bool,
+    coord: Mutex<Coordinator>,
+    wd: Mutex<WatchdogState>,
+    trace_handle: TraceHandle,
+    parent_deadline_ms: i64
+) -> Result<RunResult, str> needs { fs, net, exec, env, clock, async } {
+    let worker_t0 = now_ms()
+    let timeout_ms = configured_hard_timeout_ms()
+    let local_deadline_ms = if timeout_ms > 0 { worker_t0 + timeout_ms } else { 0 }
+    let hard_deadline_ms = min_positive_deadline(parent_deadline_ms, local_deadline_ms)
+    if deadline_expired(hard_deadline_ms) { return Err("hard_timeout") }
     let state_dir = f"{workdir}/.mage"
     let spill_dir = f"{state_dir}/spill"
     let wal_path = f"{state_dir}/trajectory.jsonl"
@@ -4108,20 +4182,6 @@ fn run_agent_worker_wd(
         checked_at_ms: 0
     )
     let eff_budget_wait = if budget_wait_timeout_ms <= 0 { 30000 } else { budget_wait_timeout_ms }
-    let mut hard_timeout_wd_ms: i64 = 0
-    match env_get("MAGE_HARD_TIMEOUT_S") {
-        Some(hv) => {
-            match hv.trim().parse_i64() {
-                Some(n) => {
-                    if n > 0 {
-                        hard_timeout_wd_ms = n * 1000
-                    }
-                }
-                None {}
-            }
-        }
-        None {}
-    }
     let (plug_reg, mcp_servers) = load_workspace_extensions(workdir)
     let sup_interval = resolve_supervisor_interval()
     let mut consecutive_readonly_turns: i64 = 0
@@ -4129,8 +4189,6 @@ fn run_agent_worker_wd(
     let wd_read_roots = load_read_roots(workdir)
     let mut wd_call_guard = repeat_call_guard_new()
 
-    let worker_t0 = now_ms()
-    let hard_deadline_ms = if hard_timeout_wd_ms > 0 { worker_t0 + hard_timeout_wd_ms } else { 0 }
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
 
     while max_turns <= 0 or turns_done < max_turns {
@@ -4320,7 +4378,7 @@ fn run_agent_worker_wd(
 
         while attempt <= max_retries + 1 {
             let mut eff_acq_wait = eff_budget_wait
-            if hard_timeout_wd_ms > 0 {
+            if hard_deadline_ms > 0 {
                 let rem_wd = hard_deadline_ms - now_ms()
                 if rem_wd <= 0 {
                     fatal_turn_status = "hard_timeout"
@@ -5286,38 +5344,38 @@ priv fn sanitize_id(raw: str) -> str {
     return out
 }
 
-priv fn configure_repo_magic_merge(repo_dir: str) -> Result<(str, str), str> needs { fs, exec, env } {
-    let (rc1, br_out, br_err) = git_exec(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], 10000)?
+priv fn configure_repo_magic_merge(repo_dir: str, deadline_ms: i64) -> Result<(str, str), str> needs { fs, exec, env, clock } {
+    let (rc1, br_out, br_err) = git_before_deadline(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], 10000, deadline_ms)?
     if rc1 != 0 {
         return Err(f"git rev-parse branch failed: {br_err}")
     }
     let base_branch = br_out.trim()
-    let (rc2, sha_out, sha_err) = git_exec(repo_dir, ["rev-parse", "HEAD"], 10000)?
+    let (rc2, sha_out, sha_err) = git_before_deadline(repo_dir, ["rev-parse", "HEAD"], 10000, deadline_ms)?
     if rc2 != 0 {
         return Err(f"git rev-parse HEAD failed: {sha_err}")
     }
     let base_sha = sha_out.trim()
 
     let magic_bin = resolve_magic_bin()
-    let (rc_n, _, err_n) = git_exec(repo_dir, ["config", "merge.magic.name", "Magic AST-aware 3-way merge driver"], 10000)?
+    let (rc_n, _, err_n) = git_before_deadline(repo_dir, ["config", "merge.magic.name", "Magic AST-aware 3-way merge driver"], 10000, deadline_ms)?
     if rc_n != 0 {
         return Err(f"git config merge.magic.name failed: {err_n}")
     }
-    let (rc_d, _, err_d) = git_exec(repo_dir, ["config", "merge.magic.driver", f"{magic_bin} merge-driver %O %A %B"], 10000)?
+    let (rc_d, _, err_d) = git_before_deadline(repo_dir, ["config", "merge.magic.driver", f"{magic_bin} merge-driver %O %A %B"], 10000, deadline_ms)?
     if rc_d != 0 {
         return Err(f"git config merge.magic.driver failed: {err_d}")
     }
 
-    let (rc_u, u_out, _) = git_exec(repo_dir, ["config", "user.name"], 5000)?
+    let (rc_u, u_out, _) = git_before_deadline(repo_dir, ["config", "user.name"], 5000, deadline_ms)?
     if rc_u != 0 or u_out.trim() == "" {
-        let _ = git_exec(repo_dir, ["config", "user.name", "mage-worker"], 5000)
+        let _ = git_before_deadline(repo_dir, ["config", "user.name", "mage-worker"], 5000, deadline_ms)
     }
-    let (rc_e, e_out, _) = git_exec(repo_dir, ["config", "user.email"], 5000)?
+    let (rc_e, e_out, _) = git_before_deadline(repo_dir, ["config", "user.email"], 5000, deadline_ms)?
     if rc_e != 0 or e_out.trim() == "" {
-        let _ = git_exec(repo_dir, ["config", "user.email", "mage@local"], 5000)
+        let _ = git_before_deadline(repo_dir, ["config", "user.email", "mage@local"], 5000, deadline_ms)
     }
 
-    let (rc_gd, gd_out, _) = git_exec(repo_dir, ["rev-parse", "--git-common-dir"], 5000)?
+    let (rc_gd, gd_out, _) = git_before_deadline(repo_dir, ["rev-parse", "--git-common-dir"], 5000, deadline_ms)?
     if rc_gd == 0 {
         let gd_raw = gd_out.trim()
         let git_dir = if gd_raw.starts_with("/") { gd_raw } else { f"{repo_dir}/{gd_raw}" }
@@ -5804,6 +5862,39 @@ priv fn run_oracle_cmd(repo_dir: str, oracle_cmd: str, coord: Mutex<Coordinator>
     }
 }
 
+priv fn integration_cleanup_note(iw: IntegrationWorktree) -> str needs { fs, exec } {
+    if fs_is_dir(iw.worktree_path) and not can_remove_worker_worktree(iw.worktree_path, true, false) {
+        return f"[preserved integration_worktree={iw.worktree_path}] worktree is not safe to remove"
+    }
+    return match cleanup_integration_worktree(iw) {
+        Ok(note) => note
+        Err(error) => error
+    }
+}
+
+priv fn create_integration_worktree_before_deadline(repo_dir: str, base_branch: str, task_id: str, deadline_ms: i64) -> Result<IntegrationWorktree, str> needs { fs, exec, rand, clock } {
+    let (rc, out, err) = git_before_deadline(repo_dir, ["rev-parse", "--verify", f"refs/heads/{base_branch}"], 10000, deadline_ms)?
+    let base_sha = out.trim()
+    if rc != 0 or base_sha == "" {
+        return Err(f"refinery: cannot resolve base branch {base_branch}: {err.trim()}")
+    }
+    let tag = rand_u64()
+    let iw = IntegrationWorktree(
+        repo_dir: repo_dir,
+        worktree_path: f"/tmp/mage_refinery_{task_id}_{tag}",
+        temp_branch: f"mage/integrate/{task_id}_{tag}",
+        base_branch: base_branch,
+        base_sha: base_sha
+    )
+    match git_before_deadline(repo_dir, ["worktree", "add", "-b", iw.temp_branch, iw.worktree_path, base_sha], 30000, deadline_ms) {
+        Ok(added) {
+            if added.0 == 0 { return Ok(iw) }
+            return Err(append_report_note(f"refinery: git worktree add failed: {added.2.trim()}", integration_cleanup_note(iw)))
+        }
+        Err(e) => return Err(append_report_note(e, integration_cleanup_note(iw)))
+    }
+}
+
 priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
     if deadline_expired(deadline_ms) { return Err("hard_timeout") }
     let result = promote_integration_commit_deadline(iw, sha, tree, deadline_ms)
@@ -5931,6 +6022,7 @@ priv fn team_worker_loop(
     peer_review_enabled: bool,
     oracle_cmd: str,
     wave: i64,
+    parent_deadline_ms: i64,
     coord: Mutex<Coordinator>,
     wd: Mutex<WatchdogState>,
     oracle_mu: Mutex<OracleReport>,
@@ -5965,7 +6057,7 @@ priv fn team_worker_loop(
             let res_t0 = now_ms()
             wt_path = job.resume_worktree.trim()
             resumed_from = wt_path
-            match git_exec(wt_path, ["rev-parse", "--abbrev-ref", "HEAD"], 10000) {
+            match git_before_deadline(wt_path, ["rev-parse", "--abbrev-ref", "HEAD"], 10000, parent_deadline_ms) {
                 Ok(bt) {
                     let (brc, bout, berr) = bt
                     if brc == 0 and bout.trim() != "" and bout.trim() != "HEAD" {
@@ -5980,7 +6072,7 @@ priv fn team_worker_loop(
                 }
             }
             if wt_ok {
-                match git_exec(wt_path, ["merge-base", base_sha, "HEAD"], 10000) {
+                match git_before_deadline(wt_path, ["merge-base", base_sha, "HEAD"], 10000, parent_deadline_ms) {
                     Ok(mb) {
                         let (mb_rc, mb_out, _) = mb
                         if mb_rc == 0 and mb_out.trim() != "" {
@@ -6005,7 +6097,7 @@ priv fn team_worker_loop(
         } else {
             let lock_t0 = now_ms()
             let mut got_setup = false
-            while not got_setup {
+            while not got_setup and not deadline_expired(parent_deadline_ms) {
                 lock wt_setup_mu as mut busy {
                     if busy == 0 {
                         busy = 1
@@ -6013,11 +6105,16 @@ priv fn team_worker_loop(
                     }
                 }
                 if not got_setup {
-                    sleep_ms(5)
+                    sleep_ms(deadline_timeout(5, parent_deadline_ms))
                 }
             }
             let add_t0 = now_ms()
-            match git_exec(repo_dir, ["worktree", "add", "-b", branch, wt_path, base_sha], 30000) {
+            let added: Result<(i64, str, str), str> = if got_setup {
+                git_before_deadline(repo_dir, ["worktree", "add", "-b", branch, wt_path, base_sha], 30000, parent_deadline_ms)
+            } else {
+                Err("hard_timeout")
+            }
+            match added {
                 Ok(tup) {
                     let (rc, _, stderr) = tup
                     if rc == 0 {
@@ -6035,8 +6132,10 @@ priv fn team_worker_loop(
                 }
             }
             let add_t1 = now_ms()
-            lock wt_setup_mu as mut busy {
-                busy = 0
+            if got_setup {
+                lock wt_setup_mu as mut busy {
+                    busy = 0
+                }
             }
             trace_emit_worktree_op(
                 trace_handle,
@@ -6046,7 +6145,7 @@ priv fn team_worker_loop(
                 lock_t0,
                 add_t0,
                 max(add_t0 - lock_t0, 0),
-                true,
+                got_setup,
                 ""
             )
             trace_emit_worktree_op(
@@ -6063,13 +6162,18 @@ priv fn team_worker_loop(
         }
 
         if not wt_ok {
+            let timed_out = deadline_expired(parent_deadline_ms) or wt_err.contains("hard_timeout")
+            let partial = fs_is_dir(wt_path)
+            if partial and resumed_from == "" {
+                wt_err = append_report_note(wt_err, f"[preserved branch={branch} worktree={wt_path}]")
+            }
             watchdog_record_task_finish(wd, worker_id, false, now_ms())
             coord_release_worker(coord)
             send(report_ch, WorkerTaskReport(
                 task_id: task.id,
                 worker_id: worker_id,
                 model: model,
-                status: "worktree_error",
+                status: if timed_out { "hard_timeout" } else { "worktree_error" },
                 turns: 0,
                 cost_micro_usd: 0,
                 overrun_micro_usd: 0,
@@ -6080,9 +6184,9 @@ priv fn team_worker_loop(
                 provider_name: "",
                 merge_ok: false,
                 conflicts: 0,
-                failure_phase: "worktree_add",
-                preserved_branch: "",
-                preserved_worktree: "",
+                failure_phase: if timed_out { "hard_timeout" } else { "worktree_add" },
+                preserved_branch: if partial { branch } else { "" },
+                preserved_worktree: if partial { wt_path } else { "" },
                 error_msg: wt_err,
                 submission: "",
                 first_mutation_turn: 0,
@@ -6140,7 +6244,7 @@ priv fn team_worker_loop(
         let mut run_res: Result<RunResult, str> = Err("uninit")
         if run_via_route {
             let empty_h: [CanonicalMessage] = []
-            match run_agent_worker_route(
+            match run_agent_worker_route_deadline(
                 task.id,
                 worker_id,
                 eff_worker_route,
@@ -6159,7 +6263,8 @@ priv fn team_worker_loop(
                 75,
                 coord,
                 wd,
-                trace_handle
+                trace_handle,
+                parent_deadline_ms
             ) {
                 Ok(pair) {
                     run_res = Ok(pair.0)
@@ -6169,7 +6274,7 @@ priv fn team_worker_loop(
                 }
             }
         } else {
-            run_res = run_agent_worker_wd(
+            run_res = run_agent_worker_wd_deadline(
                 task.id,
                 worker_id,
                 api_url,
@@ -6187,7 +6292,8 @@ priv fn team_worker_loop(
                 true,
                 coord,
                 wd,
-                trace_handle
+                trace_handle,
+                parent_deadline_ms
             )
         }
 
@@ -6225,14 +6331,14 @@ priv fn team_worker_loop(
 
         let mut ready_to_merge = false
         let mut commit_failure_phase = ""
-        let mut merge_deadline_ms: i64 = 0
+        let mut merge_deadline_ms = parent_deadline_ms
         match run_res {
             Err(e) {
                 rep.error_msg = e
                 commit_failure_phase = "worker_error"
             }
             Ok(rr) {
-                merge_deadline_ms = rr.hard_deadline_ms
+                merge_deadline_ms = min_positive_deadline(parent_deadline_ms, rr.hard_deadline_ms)
                 rep.status = rr.status
                 rep.turns = rr.turns
                 rep.cost_micro_usd = rr.cost_micro_usd
@@ -6350,7 +6456,7 @@ priv fn team_worker_loop(
                 let mut fix_res: Result<RunResult, str> = Err("uninit")
                 if run_via_route {
                     let empty_fh: [CanonicalMessage] = []
-                    match run_agent_worker_route(
+                    match run_agent_worker_route_deadline(
                         task.id,
                         worker_id,
                         eff_worker_route,
@@ -6369,13 +6475,14 @@ priv fn team_worker_loop(
                         75,
                         coord,
                         wd,
-                        trace_handle
+                        trace_handle,
+                        merge_deadline_ms
                     ) {
                         Ok(pair) => fix_res = Ok(pair.0)
                         Err(e) => fix_res = Err(e)
                     }
                 } else {
-                    fix_res = run_agent_worker_wd(
+                    fix_res = run_agent_worker_wd_deadline(
                         task.id,
                         worker_id,
                         api_url,
@@ -6393,7 +6500,8 @@ priv fn team_worker_loop(
                         true,
                         coord,
                         wd,
-                        trace_handle
+                        trace_handle,
+                        merge_deadline_ms
                     )
                 }
                 match fix_res {
@@ -6508,6 +6616,7 @@ priv fn team_worker_loop(
                     Ok(ir) {
                         if ir.0 == "" {
                             merge_ok = true
+                            rep.error_msg = append_report_note(rep.error_msg, ir.1)
                         } else {
                             failure_phase = ir.0
                             rep.error_msg = ir.1
@@ -6517,11 +6626,7 @@ priv fn team_worker_loop(
                 }
             } else {
                 let tm0 = now_ms()
-                let worktree_res: Result<IntegrationWorktree, str> = if deadline_expired(merge_deadline_ms) {
-                    Err("hard_timeout")
-                } else {
-                    create_integration_worktree(repo_dir, base_branch, task.id)
-                }
+                let worktree_res = create_integration_worktree_before_deadline(repo_dir, base_branch, sanitize_id(task.id), merge_deadline_ms)
                 match worktree_res {
                     Err(e) {
                         merge_ms = max(now_ms() - tm0, 0)
@@ -6596,7 +6701,7 @@ priv fn team_worker_loop(
                                             }
                                         }
                                         if verify_passed and not deadline_expired(merge_deadline_ms) {
-                                            match check_integration_worktree_clean(wp) {
+                                            match check_integration_worktree_clean_before_deadline(wp, merge_deadline_ms) {
                                                 Ok(_) {}
                                                 Err(de) {
                                                     verify_passed = false
@@ -6606,7 +6711,7 @@ priv fn team_worker_loop(
                                             }
                                         }
                                         if verify_passed and not deadline_expired(merge_deadline_ms) {
-                                            match verify_branch_owned_files(wp, iw.base_sha, evaluated_sha, task.owned_files) {
+                                            match verify_branch_owned_files_before_deadline(wp, iw.base_sha, evaluated_sha, task.owned_files, merge_deadline_ms) {
                                                 Ok(_) {}
                                                 Err(oe) {
                                                     verify_passed = false
@@ -6712,11 +6817,7 @@ priv fn team_worker_loop(
                                 }
                             }
                         }
-                        if can_remove_worker_worktree(iw.worktree_path, true, false) {
-                            let _ = cleanup_integration_worktree(iw)
-                        } else {
-                            rep.error_msg = f"{rep.error_msg} [preserved integration worktree={iw.worktree_path}]"
-                        }
+                        rep.error_msg = append_report_note(rep.error_msg, integration_cleanup_note(iw))
                     }
                 }
             }
@@ -6837,6 +6938,8 @@ priv fn parse_usd_to_micro(raw: str) -> Result<i64, str> {
 }
 
 fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async, rand } {
+    let hard_timeout_ms = configured_hard_timeout_ms()
+    let run_deadline_ms = if hard_timeout_ms > 0 { now_ms() + hard_timeout_ms } else { 0 }
     let mut recipe_path = ""
     let mut api_url = "https://openrouter.ai/api/v1/chat/completions"
     let mut api_key = ""
@@ -6953,7 +7056,7 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     let recipe_read_roots = parse_json_str_list(raw_recipe, "read_roots")
     let eff_read_roots = collect_read_roots(cli_read_roots, recipe_read_roots, recipe.repo_dir)
 
-    let (base_branch, base_sha) = configure_repo_magic_merge(recipe.repo_dir)?
+    let (base_branch, base_sha) = configure_repo_magic_merge(recipe.repo_dir, run_deadline_ms)?
 
     let stamp = now_ms()
     let run_id = f"team_{stamp}"
@@ -7034,6 +7137,7 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
                 peer_review_enabled,
                 "",
                 0,
+                run_deadline_ms,
                 coord,
                 wd,
                 oracle_mu,
@@ -7133,6 +7237,30 @@ fn run_repair_core_with_routes(
     verify_cmd: str,
     trace_path: str
 ) -> Result<RepairRunSummary, str> needs { io, fs, net, exec, env, clock, async, rand } {
+    return run_repair_core_with_routes_deadline(repo_dir, oracle_cmd, worker_route, reviewer_route, api_key, max_waves, max_workers, max_provider, max_builds, max_turns, max_tokens, budget_micro, budget_wait_ms, peer_review_enabled, watchdog_ms, provider_ignore, verify_cmd, trace_path, configured_run_deadline_ms())
+}
+
+priv fn run_repair_core_with_routes_deadline(
+    repo_dir: str,
+    oracle_cmd: str,
+    worker_route: ModelRoute,
+    reviewer_route: ModelRoute,
+    api_key: str,
+    max_waves: i64,
+    max_workers: i64,
+    max_provider: i64,
+    max_builds: i64,
+    max_turns: i64,
+    max_tokens: i64,
+    budget_micro: i64,
+    budget_wait_ms: i64,
+    peer_review_enabled: bool,
+    watchdog_ms: i64,
+    provider_ignore: [str],
+    verify_cmd: str,
+    trace_path: str,
+    run_deadline_ms: i64
+) -> Result<RepairRunSummary, str> needs { io, fs, net, exec, env, clock, async, rand } {
     let eff_max_turns = repair_effective_max_turns(max_waves, max_workers, max_turns)?
 
     let api_url = worker_route.base_url
@@ -7141,7 +7269,7 @@ fn run_repair_core_with_routes(
     let eff_builds = if max_builds > 0 { max_builds } else { 2 }
     let eff_verify = if verify_cmd.trim() != "" { verify_cmd.trim() } else { auto_detect_verify_cmd(repo_dir) }
 
-    let (base_branch, _) = configure_repo_magic_merge(repo_dir)?
+    let (base_branch, _) = configure_repo_magic_merge(repo_dir, run_deadline_ms)?
 
     let stamp = now_ms()
     let run_id = f"repair_{stamp}"
@@ -7152,9 +7280,7 @@ fn run_repair_core_with_routes(
     let wd = watchdog_new(stamp, 0, provider_ignore, 90000, 180000)
     let trace_handle = trace_new_with_run_id(trace_path, run_id, stamp)?
 
-    let baseline_timeout_ms = configured_hard_timeout_ms()
-    let baseline_deadline_ms = if baseline_timeout_ms > 0 { stamp + baseline_timeout_ms } else { 0 }
-    let (init_oracle, init_dur) = run_oracle_cmd(repo_dir, oracle_cmd, coord, baseline_deadline_ms)?
+    let (init_oracle, init_dur) = run_oracle_cmd(repo_dir, oracle_cmd, coord, run_deadline_ms)?
     fs_mkdir_all(wt_root)?
     trace_emit_oracle_eval(
         trace_handle,
@@ -7181,6 +7307,10 @@ fn run_repair_core_with_routes(
 
     let mut wave: i64 = 1
     while wave <= max_waves {
+        if deadline_expired(run_deadline_ms) {
+            stop_reason = "hard_timeout"
+            break
+        }
         if oracle_is_complete(max(current_oracle.score, 0), max(current_oracle.total, 0), max(current_oracle.holdout_score, 0), max(current_oracle.holdout_total, 0)) {
             stop_reason = "oracle_100_pct"
             break
@@ -7207,7 +7337,14 @@ fn run_repair_core_with_routes(
             break
         }
 
-        let (hd_rc, hd_out, hd_err) = git_exec(repo_dir, ["rev-parse", "HEAD"], 10000)?
+        let (hd_rc, hd_out, hd_err) = match git_before_deadline(repo_dir, ["rev-parse", "HEAD"], 10000, run_deadline_ms) {
+            Ok(v) => v
+            Err(e) {
+                if e != "hard_timeout" { return Err(e) }
+                stop_reason = e
+                break
+            }
+        }
         if hd_rc != 0 {
             return Err(f"repair: git rev-parse HEAD failed: {hd_err.trim()}")
         }
@@ -7287,6 +7424,7 @@ fn run_repair_core_with_routes(
                     peer_review_enabled,
                     oracle_cmd,
                     wave,
+                    run_deadline_ms,
                     coord,
                     wd,
                     oracle_mu,
@@ -7352,6 +7490,10 @@ fn run_repair_core_with_routes(
             } else {
                 stop_reason = "visible_100_pct"
             }
+            break
+        }
+        if deadline_expired(run_deadline_ms) {
+            stop_reason = "hard_timeout"
             break
         }
         if wave_merged == 0 {
@@ -7426,6 +7568,30 @@ fn run_repair_core(
     verify_cmd: str,
     trace_path: str
 ) -> Result<RepairRunSummary, str> needs { io, fs, net, exec, env, clock, async, rand } {
+    return run_repair_core_deadline(repo_dir, oracle_cmd, api_url, api_key, model, max_waves, max_workers, max_provider, max_builds, max_turns, max_tokens, budget_micro, budget_wait_ms, peer_review_enabled, watchdog_ms, provider_ignore, verify_cmd, trace_path, configured_run_deadline_ms())
+}
+
+priv fn run_repair_core_deadline(
+    repo_dir: str,
+    oracle_cmd: str,
+    api_url: str,
+    api_key: str,
+    model: str,
+    max_waves: i64,
+    max_workers: i64,
+    max_provider: i64,
+    max_builds: i64,
+    max_turns: i64,
+    max_tokens: i64,
+    budget_micro: i64,
+    budget_wait_ms: i64,
+    peer_review_enabled: bool,
+    watchdog_ms: i64,
+    provider_ignore: [str],
+    verify_cmd: str,
+    trace_path: str,
+    run_deadline_ms: i64
+) -> Result<RepairRunSummary, str> needs { io, fs, net, exec, env, clock, async, rand } {
     let base_r = default_single_route(api_url, "", model)
     let worker_r = ModelRoute(
         name: base_r.name,
@@ -7439,7 +7605,7 @@ fn run_repair_core(
         max_tokens: if max_tokens > 0 { max_tokens } else { base_r.max_tokens },
         timeout_ms: base_r.timeout_ms
     )
-    return run_repair_core_with_routes(
+    return run_repair_core_with_routes_deadline(
         repo_dir,
         oracle_cmd,
         worker_r,
@@ -7457,11 +7623,14 @@ fn run_repair_core(
         watchdog_ms,
         provider_ignore,
         verify_cmd,
-        trace_path
+        trace_path,
+        run_deadline_ms
     )
 }
 
 priv fn cmd_repair(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async, rand } {
+    let hard_timeout_ms = configured_hard_timeout_ms()
+    let run_deadline_ms = if hard_timeout_ms > 0 { now_ms() + hard_timeout_ms } else { 0 }
     let mut repo_dir = ""
     let mut oracle_cmd = ""
     let mut api_url = "https://openrouter.ai/api/v1/chat/completions"
@@ -7540,7 +7709,7 @@ priv fn cmd_repair(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, e
     if repo_dir == "" or oracle_cmd == "" or model == "" {
         return Err("usage: mage repair --repo <dir> --oracle-cmd \"<cmd>\" --api-url <url> --api-key-file <path> --model <m> [--max-waves 3] [--workers 4] [--max-turns 15] [--max-tokens 16384] [--budget-micro-usd N | --budget-usd 0.50] [--peer-review] [--watchdog-ms 15000] [--provider-ignore A,B] [--verify-cmd \"<cmd>\"] [--trace <path>]")
     }
-    let summary = run_repair_core(
+    let summary = run_repair_core_deadline(
         repo_dir,
         oracle_cmd,
         api_url,
@@ -7558,7 +7727,8 @@ priv fn cmd_repair(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, e
         watchdog_ms,
         provider_ignore,
         verify_cmd,
-        trace_path
+        trace_path,
+        run_deadline_ms
     )?
     print(json_encode(summary))
     if not summary.ok {
@@ -7761,6 +7931,8 @@ fn cmd_demo_mock() -> Result<i64, str> needs { io, fs, net, exec, env, clock, as
 }
 
 fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async } {
+    let hard_timeout_ms = configured_hard_timeout_ms()
+    let run_deadline_ms = if hard_timeout_ms > 0 { now_ms() + hard_timeout_ms } else { 0 }
     let mut api_url = "https://api.anthropic.com/v1/messages"
     let mut api_key = ""
     let mut model = "claude-sonnet-4-20250514"
@@ -7856,7 +8028,7 @@ fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, cloc
     let trace_handle = trace_new(trace_path, t0)?
     let no_owned: [str] = []
     let resolved_base_sha = resolve_repo_base_sha(workdir)
-    let r = run_agent_worker_wd(
+    let r = run_agent_worker_wd_deadline(
         "single",
         "worker-1",
         api_url,
@@ -7874,7 +8046,8 @@ fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, cloc
         true,
         coord,
         wd,
-        trace_handle
+        trace_handle,
+        run_deadline_ms
     )?
     let _ = trace_emit_summary(trace_handle, 1)
     print(json_encode(r))
@@ -8205,7 +8378,7 @@ priv fn run_delegate_pool_worker(
                 sub_turns = rr.turns
                 sub_cost = rr.cost_micro_usd
                 sub_unk = rr.unknown_cost_turns
-                let eff_deadline_ms = earlier_deadline(rr.hard_deadline_ms, parent_deadline_ms)
+                let eff_deadline_ms = min_positive_deadline(rr.hard_deadline_ms, parent_deadline_ms)
                 if deadline_expired(eff_deadline_ms) or rr.status == "hard_timeout" {
                     note = "hard_timeout"
                 } else if rr.status == "completed" or rr.status == "submitted" {
@@ -8365,7 +8538,7 @@ fn execute_delegate_tool(
         match oc.prepared {
             None {}
             Some(prepared) {
-                let eff_deadline_ms = earlier_deadline(prepared.deadline_ms, parent_deadline_ms)
+                let eff_deadline_ms = min_positive_deadline(prepared.deadline_ms, parent_deadline_ms)
                 let permit: Result<i64, str> = if deadline_expired(eff_deadline_ms) {
                     Err("hard_timeout")
                 } else {
@@ -8382,7 +8555,9 @@ fn execute_delegate_tool(
                             match integrated {
                                 Ok(ir) {
                                     ok_merge = ir.0 == ""
-                                    if not ok_merge {
+                                    if ok_merge {
+                                        note = append_report_note(note, ir.1)
+                                    } else {
                                         note = if expired and not ir.1.starts_with("hard_timeout") { f"hard_timeout: {ir.1}" } else { ir.1 }
                                     }
                                 }
@@ -8483,7 +8658,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
     let worker_t0 = now_ms()
     let configured_timeout_ms = configured_hard_timeout_ms()
     let local_deadline_ms = if configured_timeout_ms > 0 { worker_t0 + configured_timeout_ms } else { 0 }
-    let hard_deadline_ms = earlier_deadline(local_deadline_ms, parent_deadline_ms)
+    let hard_deadline_ms = min_positive_deadline(local_deadline_ms, parent_deadline_ms)
     let hard_timeout_ms = if hard_deadline_ms > 0 { max(hard_deadline_ms - worker_t0, 1) } else { 0 }
     if deadline_expired(hard_deadline_ms) { return Err("hard_timeout") }
     let state_dir = f"{workdir}/.mage"
@@ -9828,8 +10003,33 @@ fn run_agent_worker_route(
     wd: Mutex<WatchdogState>,
     trace_handle: TraceHandle
 ) -> Result<(RunResult, [CanonicalMessage]), str> needs { fs, net, exec, env, clock, async, rand } {
+    return run_agent_worker_route_deadline(task_id, worker_id, route, api_key_override, workdir, base_sha, owned_files, allow_noop, is_team_mode, allow_delegate, verify_cmd, max_workers, task, initial_history, max_turns, compact_trigger_pct, coord, wd, trace_handle, 0)
+}
+
+priv fn run_agent_worker_route_deadline(
+    task_id: str,
+    worker_id: str,
+    route: ModelRoute,
+    api_key_override: str,
+    workdir: str,
+    base_sha: str,
+    owned_files: [str],
+    allow_noop: bool,
+    is_team_mode: bool,
+    allow_delegate: bool,
+    verify_cmd: str,
+    max_workers: i64,
+    task: str,
+    initial_history: [CanonicalMessage],
+    max_turns: i64,
+    compact_trigger_pct: i64,
+    coord: Mutex<Coordinator>,
+    wd: Mutex<WatchdogState>,
+    trace_handle: TraceHandle,
+    parent_deadline_ms: i64
+) -> Result<(RunResult, [CanonicalMessage]), str> needs { fs, net, exec, env, clock, async, rand } {
     let mut job_reg = job_registry_new(f"{workdir}/.mage/jobs")
-    return run_agent_worker_route_with_jobs(
+    return run_agent_worker_route_with_jobs_deadline(
         task_id,
         worker_id,
         route,
@@ -9852,7 +10052,8 @@ fn run_agent_worker_route(
         wd,
         trace_handle,
         mut job_reg,
-        true
+        true,
+        parent_deadline_ms
     )
 }
 
@@ -10374,6 +10575,8 @@ fn execute_session_prompt_ex(
 }
 
 priv fn cmd_session(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async, rand } {
+    let hard_timeout_ms = configured_hard_timeout_ms()
+    let run_deadline_ms = if hard_timeout_ms > 0 { now_ms() + hard_timeout_ms } else { 0 }
     let (intent, config_path, trace_path, api_url_override, api_key_override, model_override, route_name) = parse_session_args(argv)?
     if intent.help_requested {
         usage()
@@ -10407,7 +10610,7 @@ priv fn cmd_session(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, 
         } else {
             route
         }
-        let rsum = run_repair_core_with_routes(
+        let rsum = run_repair_core_with_routes_deadline(
             intent.repo_dir,
             intent.oracle_cmd,
             route,
@@ -10425,7 +10628,8 @@ priv fn cmd_session(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, 
             15000,
             empty_ign,
             verify_override,
-            trace_path
+            trace_path,
+            run_deadline_ms
         )?
         let out_enum = if rsum.ok { SessionOutcome.Completed } else { SessionOutcome.Failed }
         let ssum = SessionSummary(
