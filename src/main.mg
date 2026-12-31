@@ -8243,17 +8243,23 @@ fn run_agent_worker_route_with_jobs(
 
         let serial_msgs = route_canonical_messages_to_compact_json(history)
         let msgs_tokens_est = estimate_messages_tokens(serial_msgs)
-        let avail_tokens = max(compact_cfg.context_limit_tokens - compact_overhead, 1024)
-        if msgs_tokens_est + compact_overhead > compact_cfg.context_limit_tokens {
-            let tight_cfg = CompactConfig(
-                context_limit_tokens: avail_tokens,
-                trigger_pct: compact_cfg.trigger_pct,
-                keep_recent_messages: compact_cfg.keep_recent_messages,
-                max_summary_chars: compact_cfg.max_summary_chars
-            )
-            compact_cfg = tight_cfg
+        let mut comp_res: Result<CompactResult, str> = Err("context_limit_exceeded: overhead exceeds context window")
+        if compact_overhead >= compact_cfg.context_limit_tokens {
+            comp_res = Err(f"context_limit_exceeded: overhead={compact_overhead} limit={compact_cfg.context_limit_tokens}")
+        } else {
+            let avail_tokens = max(compact_cfg.context_limit_tokens - compact_overhead, 1024)
+            if msgs_tokens_est + compact_overhead > compact_cfg.context_limit_tokens {
+                let tight_cfg = CompactConfig(
+                    context_limit_tokens: avail_tokens,
+                    trigger_pct: compact_cfg.trigger_pct,
+                    keep_recent_messages: compact_cfg.keep_recent_messages,
+                    max_summary_chars: compact_cfg.max_summary_chars
+                )
+                compact_cfg = tight_cfg
+            }
+            comp_res = compact_messages_strict(serial_msgs, compact_cfg)
         }
-        match compact_messages_strict(serial_msgs, compact_cfg) {
+        match comp_res {
             Ok(comp) {
                 if comp.compacted {
                     history = compact_json_to_canonical_messages(comp.messages_json)

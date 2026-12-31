@@ -1387,6 +1387,10 @@ fn cli_bridge_argv(route: ModelRoute, req: TurnRequest) -> (str, [str]) {
         }
         args.push(prompt)
     } else if base == "claude" or base == "gemini" {
+        if base == "claude" and route.model.trim() != "" {
+            args.push("--model")
+            args.push(route.model.trim())
+        }
         args.push("-p")
         args.push(prompt)
         args.push("--output-format")
@@ -1568,7 +1572,12 @@ fn call_http_adapter(
         headers.set("accept", "text/event-stream, application/json")
     }
     if proto == "anthropic_messages" {
-        headers.set("x-api-key", api_key)
+        if api_key.starts_with("sk-ant-oat") {
+            headers.set("authorization", f"Bearer {api_key}")
+            headers.set("anthropic-beta", "oauth-2025-04-20,claude-code-20250219")
+        } else {
+            headers.set("x-api-key", api_key)
+        }
         headers.set("anthropic-version", "2023-06-01")
     } else if proto == "gemini" {
         headers.set("x-goog-api-key", api_key)
