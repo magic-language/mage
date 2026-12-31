@@ -115,10 +115,16 @@ fn watchdog_should_deprioritize_provider(
 fn is_slow_provider_turn(output_tokens: i64, decode_tps: i64) -> bool {
     requires output_tokens >= 0
     requires decode_tps >= 0
-    ensures result == (output_tokens >= 100 and decode_tps < 180)
-    return output_tokens >= 100 and decode_tps < 180
+    ensures result == (output_tokens >= 100 and decode_tps > 0 and decode_tps < 180)
+    return output_tokens >= 100 and decode_tps > 0 and decode_tps < 180
 }
 
+fn provider_tps_sample_valid(decode_tps: i64, output_tokens: i64) -> bool {
+    requires decode_tps >= 0
+    requires output_tokens >= 0
+    ensures result == (decode_tps > 0 or output_tokens == 0)
+    return decode_tps > 0 or output_tokens == 0
+}
 fn is_severe_slow_provider_turn(ttft_ms: i64, output_tokens: i64, decode_tps: i64) -> bool {
     requires ttft_ms >= 0
     requires output_tokens >= 0
@@ -382,8 +388,10 @@ fn watchdog_record_provider_ok(
     let safe_out = max(output_tokens, 0)
     let safe_tps = max(decode_tps, 0)
     let safe_ttft = max(ttft_ms, 0)
-    let severe_slow = is_severe_slow_provider_turn(safe_ttft, safe_out, safe_tps)
-    let slow_delta = slow_turn_strike_weight(safe_ttft, safe_out, safe_tps)
+    let tps_valid = provider_tps_sample_valid(safe_tps, safe_out)
+    let eff_tps = if tps_valid { safe_tps } else { 0 }
+    let severe_slow = is_severe_slow_provider_turn(safe_ttft, safe_out, eff_tps)
+    let slow_delta = slow_turn_strike_weight(safe_ttft, safe_out, eff_tps)
     let mut tripped: Option<str> = None
     lock wd as mut st {
         expire_cooled_providers(mut st, now_ts_ms)
@@ -439,6 +447,8 @@ fn watchdog_record_provider_ok(
                 }
                 tripped = Some(ex_why)
             }
+            let ema_tps_sample = if tps_valid { safe_tps } else { p.ema_tps }
+            let next_ema_tps = ewma_step_4k(p.ema_tps, ema_tps_sample, p.sample_count)
             st.providers[idx] = ProviderTelemetry(
                 provider_name: p.provider_name,
                 attempts: new_att,
@@ -447,14 +457,14 @@ fn watchdog_record_provider_ok(
                 slow_count: new_slow,
                 total_ttft_ms: p.total_ttft_ms + safe_ttft,
                 total_decode_tps: p.total_decode_tps + safe_tps,
-                ema_tps: ewma_step_4k(p.ema_tps, safe_tps, p.sample_count),
+                ema_tps: next_ema_tps,
                 ema_ttft_ms: ewma_step_4k(p.ema_ttft_ms, safe_ttft, p.sample_count),
                 sample_count: p.sample_count + 1,
                 excluded: now_ex,
                 excluded_at_ms: ex_ts,
                 exclude_reason: ex_why
             )
-            st.ema_tps.set(clean, ewma_step_4k(p.ema_tps, safe_tps, p.sample_count))
+            st.ema_tps.set(clean, next_ema_tps)
             st.ema_ttft_ms.set(clean, ewma_step_4k(p.ema_ttft_ms, safe_ttft, p.sample_count))
             st.ema_samples.set(clean, p.sample_count + 1)
             if now_ex {
@@ -844,6 +854,37 @@ fn watchdog_get_openrouter_ignored_providers(wd: Mutex<WatchdogState>, now_ts_ms
     return out
 }
 
+priv fn route_key_vendor_prefix(protocol: str, model: str) -> str {
+    let proto = route_part_clean(protocol)
+    if not proto.contains("openrouter") {
+        return ""
+    }
+    let clean = route_part_clean(model)
+    let slash = clean.find("/")
+    if slash <= 0 {
+        return ""
+    }
+    let prefix = clean[..slash].trim()
+    return prefix
+}
+
+fn watchdog_route_exclusion_keys(protocol: str, provider_name: str, model: str) -> [str] {
+    let key = watchdog_route_key(protocol, provider_name, model)
+    let prov = route_part_clean(provider_name)
+    let vendor = route_key_vendor_prefix(protocol, model)
+    let mut keys: [str] = []
+    if key != "" {
+        keys.push(key)
+    }
+    if prov != "" and prov != "_" and not str_vec_has(keys, prov) {
+        keys.push(prov)
+    }
+    if vendor != "" and vendor != "_" and not str_vec_has(keys, vendor) {
+        keys.push(vendor)
+    }
+    return keys
+}
+
 fn watchdog_is_route_excluded(
     wd: Mutex<WatchdogState>,
     protocol: str,
@@ -851,11 +892,16 @@ fn watchdog_is_route_excluded(
     model: str,
     now_ts_ms: i64
 ) -> bool {
-    let key = watchdog_route_key(protocol, provider_name, model)
+    let keys = watchdog_route_exclusion_keys(protocol, provider_name, model)
+    if keys.len() == 0 {
+        return false
+    }
     let ignored = watchdog_get_ignored_providers(wd, now_ts_ms)
-    for item in ignored {
-        if item == key {
-            return true
+    for item in keys {
+        for ig in ignored {
+            if route_part_clean(ig) == item {
+                return true
+            }
         }
     }
     return false
