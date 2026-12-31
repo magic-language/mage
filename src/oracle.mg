@@ -38,22 +38,38 @@ struct BestCheckpoint {
 fn oracle_accept_merge(
     prev_score: i64,
     new_score: i64,
+    prev_total: i64,
+    new_total: i64,
     prev_zero_loss: i64,
     new_zero_loss: i64,
     prev_holdout_score: i64,
     new_holdout_score: i64,
+    prev_holdout_total: i64,
+    new_holdout_total: i64,
     regressed_count: i64
 ) -> bool {
     requires prev_score >= 0 and new_score >= 0
+    requires prev_total >= 0 and new_total >= 0
     requires prev_zero_loss >= 0 and new_zero_loss >= 0
     requires prev_holdout_score >= 0 and new_holdout_score >= 0
+    requires prev_holdout_total >= 0 and new_holdout_total >= 0
     requires regressed_count >= 0
     ensures result => regressed_count == 0
+    ensures result => new_total > 0 and new_total >= prev_total
+    ensures result => new_holdout_total >= prev_holdout_total
     ensures result => new_holdout_score >= prev_holdout_score
     ensures result => (new_score > prev_score or (new_score >= prev_score and new_zero_loss > prev_zero_loss))
     ensures regressed_count > 0 => not result
+    ensures new_total <= 0 or new_total < prev_total => not result
+    ensures new_holdout_total < prev_holdout_total => not result
     ensures new_holdout_score < prev_holdout_score => not result
     if regressed_count > 0 {
+        return false
+    }
+    if new_total <= 0 or new_total < prev_total {
+        return false
+    }
+    if new_holdout_total < prev_holdout_total {
         return false
     }
     if new_holdout_score < prev_holdout_score {
@@ -242,8 +258,8 @@ fn parse_oracle_report(raw_stdout: str) -> Result<OracleReport, str> {
         return Err(f"oracle: invalid JSON report: {clip}")
     }
     let rep = json_decode<OracleReport>(json_text)?
-    if rep.score < 0 or rep.total < 0 or rep.holdout_score < 0 or rep.holdout_total < 0 {
-        return Err("oracle: scores and totals must be >= 0")
+    if rep.score < 0 or rep.total <= 0 or rep.holdout_score < 0 or rep.holdout_total < 0 {
+        return Err("oracle: total must be > 0 and scores/holdout_total must be >= 0")
     }
     return Ok(rep)
 }
@@ -442,12 +458,12 @@ fn validate_oracle_exec_and_parse(exit_code: i64, raw_stdout: str, raw_stderr: s
         return Err(f"oracle: oracle command failed with exit code {exit_code}: stderr=`{err_clip}` stdout=`{out_clip}`")
     }
     let rep = parse_oracle_report(raw_stdout)?
-    if rep.total > 0 and rep.score > rep.total {
+    if rep.score > rep.total {
         let sc = rep.score
         let tt = rep.total
         return Err(f"oracle: inconsistent report: score {sc} exceeds total {tt}")
     }
-    if rep.holdout_total > 0 and rep.holdout_score > rep.holdout_total {
+    if rep.holdout_score > rep.holdout_total {
         let hs = rep.holdout_score
         let ht = rep.holdout_total
         return Err(f"oracle: inconsistent report: holdout_score {hs} exceeds holdout_total {ht}")

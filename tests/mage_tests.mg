@@ -1159,11 +1159,13 @@ test "peer review JSON verdict parsing, markdown fence extraction, and 12KB diff
 }
 
 test "monotonic oracle acceptance, regression rejection, contract-owner enforcement, and checkpoint logic" with fs, rand, exec {
-    assert oracle_accept_merge(1, 2, 0, 0, 1, 1, 0)
-    assert not oracle_accept_merge(1, 1, 0, 0, 1, 1, 0)
-    assert oracle_accept_merge(1, 1, 0, 1, 1, 1, 0)
-    assert not oracle_accept_merge(1, 2, 0, 0, 1, 1, 1)
-    assert not oracle_accept_merge(1, 2, 0, 0, 2, 1, 0)
+    assert oracle_accept_merge(1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 0)
+    assert not oracle_accept_merge(1, 1, 2, 2, 0, 0, 1, 1, 1, 1, 0)
+    assert oracle_accept_merge(1, 1, 2, 2, 0, 1, 1, 1, 1, 1, 0)
+    assert not oracle_accept_merge(1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1)
+    assert not oracle_accept_merge(1, 2, 2, 2, 0, 0, 2, 1, 2, 2, 0)
+    assert not oracle_accept_merge(1, 2, 4, 2, 0, 0, 1, 1, 1, 1, 0)
+    assert not oracle_accept_merge(1, 2, 2, 2, 0, 0, 0, 0, 8, 0, 0)
     assert oracle_is_complete(2, 2, 1, 1)
     assert not oracle_is_complete(1, 2, 1, 1)
     assert not oracle_is_complete(2, 2, 0, 1)

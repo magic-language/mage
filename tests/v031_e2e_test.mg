@@ -1015,8 +1015,601 @@ test "e2e interactive repl reads stdin line by line and handles slash commands" 
     let (rc, out, err) = exec_run_ex(bin, ["repl", "--dir", dir], dir, env_map, "/help\n/status\n/clear\n/exit\n", 10000)?
     assert rc == 0
     assert err == "" or not err.contains("panic")
-    assert out.contains("mage v0.3.1 interactive session")
+    assert out.contains("mage v0.3.2 interactive session")
     assert out.contains("Commands: /status, /clear, /exit, /quit")
     assert out.contains("turns=0 history_msgs=0")
     assert out.contains("cleared conversation history")
+}
+
+test "e2e v032 P0-1a: refinery and repair reject verifier or oracle that dirties tracked or untracked files before promotion" with capture_io, fs, net, exec, env, fake_clock(80000), async, rand {
+    let dir = f"/tmp/mage_e2e_v032_dirty_verify_{rand_u64()}"
+    let _ = e2e_init_repo(dir, "base.txt", "base\n")?
+    let _ = e2e_git_ok(dir, ["checkout", "-b", "w_tracked"])?
+    fs_write_text(f"{dir}/feat.txt", "feature\n")?
+    let _ = e2e_git_ok(dir, ["add", "feat.txt"])?
+    let _ = e2e_git_ok(dir, ["commit", "-m", "feat"])?
+    let _ = e2e_git_ok(dir, ["checkout", "master"])?
+    let head_before = e2e_git_ok(dir, ["rev-parse", "refs/heads/master"])?
+
+    let res_tracked = integrate_branch_isolated(dir, "master", "w_tracked", "t_dirty_tracked", "printf 'mutated\\n' >> base.txt", 30000)?
+    assert not res_tracked.ok
+    assert res_tracked.failure_phase == "dirty_after_verify"
+    assert res_tracked.error_msg.starts_with("dirty_after_verify")
+    assert e2e_git_ok(dir, ["rev-parse", "refs/heads/master"])? == head_before
+
+    let res_untracked = integrate_branch_isolated(dir, "master", "w_tracked", "t_dirty_untracked", "printf 'leftover\\n' > extra_untracked.txt", 30000)?
+    assert not res_untracked.ok
+    assert res_untracked.failure_phase == "dirty_after_verify"
+    assert e2e_git_ok(dir, ["rev-parse", "refs/heads/master"])? == head_before
+
+    let rdir = f"/tmp/mage_e2e_v032_dirty_oracle_{rand_u64()}"
+    let rbase = e2e_init_repo(rdir, "val.txt", "broken\n")?
+    let oracle_script = f"/tmp/mage_e2e_v032_oracle_tamper_{rand_u64()}.sh"
+    let script_body = "#!/bin/sh\nif grep -q fixed val.txt; then\n  printf 'tampered_by_oracle\\n' >> val.txt\n  printf '%s\\n' '{\"score\":1,\"total\":1,\"holdout_score\":1,\"holdout_total\":1,\"passing_fixtures\":[\"f1\"],\"clusters\":[]}'\nelse\n  printf '%s\\n' '{\"score\":0,\"total\":1,\"holdout_score\":0,\"holdout_total\":1,\"passing_fixtures\":[],\"clusters\":[{\"id\":\"c1\",\"summary\":\"fix val.txt\",\"files\":[\"val.txt\"]}]}'\nfi\n"
+    fs_write_text(oracle_script, script_body)?
+    fs_chmod(oracle_script, 493)?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    let ch: chan<i64> = chan(1)
+    let mut rep_res: Result<RepairRunSummary, str> = Err("uninit")
+    scope {
+        spawn mock_repair_edit_server(srv, "val.txt", "fixed\n", ch)
+        rep_res = run_repair_core(rdir, oracle_script, url, "k", "gpt-4o-mini", 2, 1, 1, 1, 6, 4096, 500000, 10000, false, 60000, [], "true", "")
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let _ = recv(ch)
+    let summary = rep_res?
+    assert not summary.ok
+    assert summary.waves.len() == 1
+    assert summary.waves[0].merges_ok == 0
+    assert summary.waves[0].reports[0].failure_phase == "dirty_after_verify"
+    assert e2e_git_ok(rdir, ["rev-parse", f"refs/heads/{summary.base_branch}"])? == rbase
+}
+
+test "e2e v032 P0-1b: oracle rejects shrinking holdout_total (8->0), shrinking total, and zero/omitted total" with capture_io, fs, net, exec, env, fake_clock(81000), async, rand {
+    assert not oracle_accept_merge(1, 2, 10, 10, 0, 0, 0, 0, 8, 0, 0)
+    assert not oracle_accept_merge(1, 2, 10, 5, 0, 0, 2, 2, 8, 8, 0)
+    assert not oracle_accept_merge(0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    assert oracle_accept_merge(1, 2, 10, 10, 0, 0, 4, 4, 8, 8, 0)
+    assert parse_oracle_report(r#"{"score":0,"total":0}"#).is_err()
+    assert parse_oracle_report(r#"{"score":1}"#).is_err()
+
+    let dir = f"/tmp/mage_e2e_v032_shrink_holdout_{rand_u64()}"
+    let base_sha = e2e_init_repo(dir, "val.txt", "broken\n")?
+    let oracle_script = f"/tmp/mage_e2e_v032_oracle_shrink_{rand_u64()}.sh"
+    let script_body = "#!/bin/sh\nif grep -q fixed val.txt; then\n  printf '%s\\n' '{\"score\":1,\"total\":2,\"passing_fixtures\":[\"f1\"],\"clusters\":[]}'\nelse\n  printf '%s\\n' '{\"score\":0,\"total\":2,\"holdout_score\":0,\"holdout_total\":8,\"passing_fixtures\":[],\"clusters\":[{\"id\":\"c1\",\"summary\":\"fix val.txt\",\"files\":[\"val.txt\"]}]}'\nfi\n"
+    fs_write_text(oracle_script, script_body)?
+    fs_chmod(oracle_script, 493)?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    let ch: chan<i64> = chan(1)
+    let mut rep_res: Result<RepairRunSummary, str> = Err("uninit")
+    scope {
+        spawn mock_repair_edit_server(srv, "val.txt", "fixed\n", ch)
+        rep_res = run_repair_core(dir, oracle_script, url, "k", "gpt-4o-mini", 2, 1, 1, 1, 6, 4096, 500000, 10000, false, 60000, [], "true", "")
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let _ = recv(ch)
+    let summary = rep_res?
+    assert not summary.ok
+    assert summary.waves.len() == 1
+    assert summary.waves[0].merges_ok == 0
+    assert summary.waves[0].reports[0].failure_phase == "oracle_rejected"
+    assert summary.waves[0].reports[0].error_msg.contains("denominator_shrunk")
+    assert e2e_git_ok(dir, ["rev-parse", f"refs/heads/{summary.base_branch}"])? == base_sha
+}
+
+priv fn mock_unknown_loop_server(srv: i64, report_ch: chan<i64>) needs { net, async } {
+    let mut reqs: i64 = 0
+    while reqs < 12 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        reqs += 1
+        let resp = f"{{\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"content\":\"\",\"tool_calls\":[{{\"id\":\"r{reqs}\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"app.txt\\\"}}\"}}}}]}}}}],\"usage\":{{\"prompt_tokens\":1000,\"completion_tokens\":500}}}}"
+        let _ = http_respond(conn, 200, "application/json", resp)
+    }
+    send(report_ch, reqs)
+}
+
+test "e2e v032 P0-2: unknown metered model vendor/mystery-xl-99 deducts conservative budget until BudgetExhausted, repair propagates pricing_known, and legacy run enforces model pricing" with capture_io, fs, net, exec, env, fake_clock(82000), async, rand {
+    let dir = f"/tmp/mage_e2e_v032_unk_budget_{rand_u64()}"
+    let _ = e2e_init_repo(dir, "app.txt", "hello\n")?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<i64> = chan(1)
+    let unk_route = ModelRoute(
+        name: "mystery",
+        protocol: "openai_chat",
+        provider: "openrouter",
+        model: "vendor/mystery-xl-99",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 256,
+        timeout_ms: 15000
+    )
+    let coord = coordinator_new(25000, 30, 1, 1, 1)?
+    let wd = watchdog_new(82000, 1, [], 90000, 180000)
+    let tr = trace_new_with_run_id("", "t_unk_budget", 82000)?
+    let mut run_res: Result<(RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_unknown_loop_server(srv, ch)
+        run_res = run_agent_worker_route("t_unk", "w1", unk_route, "k", dir, "", [], true, false, false, "", 1, "Read repeatedly", [], 10, 75, coord, wd, tr)
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let reqs = recv(ch)
+    let (rr, _) = run_res?
+    assert reqs >= 1 and reqs < 10
+    assert not rr.pricing_known
+    assert rr.unknown_cost_turns == reqs
+    assert rr.cost_micro_usd == reqs * 10500
+    assert rr.status.contains("budget_exhausted") or rr.status.contains("BudgetExhausted")
+
+    let rdir = f"/tmp/mage_e2e_v032_repair_unk_{rand_u64()}"
+    let _ = e2e_init_repo(rdir, "val.txt", "broken\n")?
+    let oracle_script = f"/tmp/mage_e2e_v032_oracle_unk_{rand_u64()}.sh"
+    let script_body = "#!/bin/sh\nif grep -q fixed val.txt; then\n  printf '%s\\n' '{\"score\":1,\"total\":1,\"holdout_score\":1,\"holdout_total\":1,\"passing_fixtures\":[\"f1\"],\"clusters\":[]}'\nelse\n  printf '%s\\n' '{\"score\":0,\"total\":1,\"holdout_score\":0,\"holdout_total\":1,\"passing_fixtures\":[],\"clusters\":[{\"id\":\"c1\",\"summary\":\"fix val.txt\",\"files\":[\"val.txt\"]}]}'\nfi\n"
+    fs_write_text(oracle_script, script_body)?
+    fs_chmod(oracle_script, 493)?
+
+    let srv_r = http_listen("127.0.0.1:0")?
+    defer http_close(srv_r)
+    let pr = http_local_port(srv_r)?
+    let ch_r: chan<i64> = chan(1)
+    let rep_route = ModelRoute(
+        name: "unk_rep",
+        protocol: "openai_chat",
+        provider: "openrouter",
+        model: "vendor/mystery-xl-99",
+        base_url: f"http://127.0.0.1:{pr}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let mut rep_res: Result<RepairRunSummary, str> = Err("uninit")
+    scope {
+        spawn mock_repair_edit_server(srv_r, "val.txt", "fixed\n", ch_r)
+        rep_res = run_repair_core_with_routes(rdir, oracle_script, rep_route, rep_route, "k", 2, 1, 1, 1, 6, 1024, 500000, 10000, false, 60000, [], "true", "")
+        let _ = http_get(f"http://127.0.0.1:{pr}/shutdown")
+    }
+    let _ = recv(ch_r)
+    let rsum = rep_res?
+    assert rsum.ok
+    assert not rsum.pricing_known
+    assert rsum.unknown_cost_turns >= 2
+    assert rsum.total_cost_micro_usd > 0
+
+    let srv_opus = http_listen("127.0.0.1:0")?
+    defer http_close(srv_opus)
+    let po = http_local_port(srv_opus)?
+    let ch_o: chan<i64> = chan(1)
+    let coord_o = coordinator_new(500000, 10, 1, 1, 1)?
+    let wd_o = watchdog_new(82000, 1, [], 90000, 180000)
+    let tr_o = trace_new_with_run_id("", "t_leg_opus", 82000)?
+    let mut leg_res: Result<RunResult, str> = Err("uninit")
+    scope {
+        spawn mock_unknown_model_server(srv_opus, ch_o)
+        leg_res = run_agent_worker_wd("leg", "w1", f"http://127.0.0.1:{po}/v1/chat/completions", "k", "claude-opus-4", dir, "", [], false, false, "hi", 4, 1024, 10000, false, coord_o, wd_o, tr_o)
+    }
+    let _ = recv(ch_o)
+    let rr_opus = leg_res?
+    assert rr_opus.status == "completed"
+    assert rr_opus.cost_micro_usd == 6750
+}
+
+priv fn mock_delegate_worker_server(srv: i64, report_ch: chan<i64>) needs { net, async } {
+    let mut reqs: i64 = 0
+    while reqs < 10 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        let body = http_req_body(conn)
+        reqs += 1
+        let mut resp = ""
+        if body.contains("delegate_result merged=0/1") {
+            resp = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"Delegated task was rejected by review.\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+        } else if body.contains("Write a.txt") {
+            if body.contains("ok path=a.txt") {
+                resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"sa\",\"type\":\"function\",\"function\":{\"name\":\"submit\",\"arguments\":\"{\\\"summary\\\":\\\"wrote a\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+            } else {
+                resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"wa\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"UNREVIEWED\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+            }
+        } else {
+            let del_args = json_escape("{\"tasks\":[{\"id\":\"ta\",\"prompt\":\"Write a.txt\",\"owned_files\":[\"a.txt\"]}]}")
+            resp = f"{{\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"content\":\"\",\"tool_calls\":[{{\"id\":\"d1\",\"type\":\"function\",\"function\":{{\"name\":\"delegate\",\"arguments\":{del_args}}}}}]}}}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}"
+        }
+        let _ = http_respond(conn, 200, "application/json", resp)
+    }
+    send(report_ch, reqs)
+}
+
+priv fn mock_reject_reviewer_server(srv: i64, report_ch: chan<i64>) needs { net, async } {
+    let mut hits: i64 = 0
+    while hits < 4 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        hits += 1
+        let resp = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"verdict\\\":\\\"reject\\\",\\\"reason\\\":\\\"unsafe delegated edit\\\",\\\"issues\\\":[\\\"do not promote\\\"]}\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25}}"
+        let _ = http_respond(conn, 200, "application/json", resp)
+    }
+    send(report_ch, hits)
+}
+
+priv fn mock_anthropic_approve_reviewer_server(srv: i64, report_ch: chan<str>) needs { net, async } {
+    let mut hits: i64 = 0
+    let mut saw_anthropic_model = false
+    while hits < 4 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        let body = http_req_body(conn)
+        hits += 1
+        if body.contains("\"model\":\"claude-sonnet-4\"") and body.contains("independent, read-only code reviewer") {
+            saw_anthropic_model = true
+        }
+        let resp = "{\"id\":\"msg_rev\",\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"verdict\\\":\\\"approve\\\",\\\"reason\\\":\\\"looks clean\\\",\\\"issues\\\":[]}\"}],\"usage\":{\"input_tokens\":120,\"output_tokens\":25}}"
+        let _ = http_respond(conn, 200, "application/json", resp)
+    }
+    send(report_ch, f"hits={hits} anth={saw_anthropic_model}")
+}
+
+test "e2e v032 P1-1: delegated branch peer review runs BEFORE promotion and blocks unapproved merge, and repair uses configured reviewer route via complete_route" with capture_io, fs, net, exec, env, fake_clock(83000), async, rand {
+    let dir = f"/tmp/mage_e2e_v032_del_rev_{rand_u64()}"
+    let base_sha = e2e_init_repo(dir, "base.txt", "base\n")?
+
+    let srv_w = http_listen("127.0.0.1:0")?
+    defer http_close(srv_w)
+    let pw = http_local_port(srv_w)?
+    let srv_r = http_listen("127.0.0.1:0")?
+    defer http_close(srv_r)
+    let pr = http_local_port(srv_r)?
+
+    let toml_cfg = f"max_workers = 2\n[routes.work_r]\nprotocol = \"openai_chat\"\nprovider = \"openai\"\nmodel = \"gpt-4o-mini\"\nbase_url = \"http://127.0.0.1:{pw}/v1/chat/completions\"\nbilling_mode = \"api_metered\"\n[routes.rev_r]\nprotocol = \"openai_chat\"\nprovider = \"openai\"\nmodel = \"gpt-4.1\"\nbase_url = \"http://127.0.0.1:{pr}/v1/chat/completions\"\nbilling_mode = \"api_metered\"\n[roles]\ndefault = \"work_r\"\nworker = \"work_r\"\nreviewer = \"rev_r\"\n"
+    let cfg = parse_config_toml(toml_cfg)?
+    let worker_r = resolve_role_route(cfg, "worker", "")
+    let plan = build_execution_plan("delegate a.txt", ["a.txt", "b.txt"], 2, "swarm", false)
+    let mut jreg = job_registry_new(f"{dir}/.mage/jobs")
+    let ch_w: chan<i64> = chan(1)
+    let ch_r: chan<i64> = chan(1)
+    let mut res_del: Result<(SessionSummary, RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_delegate_worker_server(srv_w, ch_w)
+        spawn mock_reject_reviewer_server(srv_r, ch_r)
+        res_del = execute_session_prompt_ex("delegate a.txt", dir, cfg, worker_r, "k", discover_verify_plan(dir, "true"), false, plan, 2, 8, 5000000, 75, "", [], mut jreg, true)
+        let _ = http_get(f"http://127.0.0.1:{pw}/shutdown")
+        let _ = http_get(f"http://127.0.0.1:{pr}/shutdown")
+    }
+    let _ = recv(ch_w)
+    let rev_hits = recv(ch_r)
+    let (sum_del, rr_del, _) = res_del?
+    assert rev_hits == 1
+    assert rr_del.delegated_tasks_total == 1
+    assert rr_del.delegated_tasks_merged == 0
+    assert sum_del.tasks_merged == 0
+    assert e2e_git_ok(dir, ["rev-parse", "HEAD"])? == base_sha
+    assert not fs_exists(f"{dir}/a.txt")?
+
+    let rdir = f"/tmp/mage_e2e_v032_rep_revroute_{rand_u64()}"
+    let rbase = e2e_init_repo(rdir, "val.txt", "broken\n")?
+    let oracle_script = f"/tmp/mage_e2e_v032_oracle_revr_{rand_u64()}.sh"
+    let script_body = "#!/bin/sh\nif grep -q fixed val.txt; then\n  printf '%s\\n' '{\"score\":1,\"total\":1,\"holdout_score\":1,\"holdout_total\":1,\"passing_fixtures\":[\"f1\"],\"clusters\":[]}'\nelse\n  printf '%s\\n' '{\"score\":0,\"total\":1,\"holdout_score\":0,\"holdout_total\":1,\"passing_fixtures\":[],\"clusters\":[{\"id\":\"c1\",\"summary\":\"fix val.txt\",\"files\":[\"val.txt\"]}]}'\nfi\n"
+    fs_write_text(oracle_script, script_body)?
+    fs_chmod(oracle_script, 493)?
+
+    let srv_rw = http_listen("127.0.0.1:0")?
+    defer http_close(srv_rw)
+    let prw = http_local_port(srv_rw)?
+    let srv_rr = http_listen("127.0.0.1:0")?
+    defer http_close(srv_rr)
+    let prr = http_local_port(srv_rr)?
+
+    let w_route = ModelRoute(
+        name: "work_oai",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        base_url: f"http://127.0.0.1:{prw}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let r_route = ModelRoute(
+        name: "rev_anth",
+        protocol: "anthropic_messages",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        base_url: f"http://127.0.0.1:{prr}/v1/messages",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let ch_rw: chan<i64> = chan(1)
+    let ch_rr: chan<str> = chan(1)
+    let mut rep_res: Result<RepairRunSummary, str> = Err("uninit")
+    scope {
+        spawn mock_repair_edit_server(srv_rw, "val.txt", "fixed\n", ch_rw)
+        spawn mock_anthropic_approve_reviewer_server(srv_rr, ch_rr)
+        rep_res = run_repair_core_with_routes(rdir, oracle_script, w_route, r_route, "k", 2, 1, 1, 1, 6, 1024, 500000, 10000, true, 60000, [], "true", "")
+        let _ = http_get(f"http://127.0.0.1:{prw}/shutdown")
+        let _ = http_get(f"http://127.0.0.1:{prr}/shutdown")
+    }
+    let _ = recv(ch_rw)
+    let rr_rep = recv(ch_rr)
+    let rsum = rep_res?
+    assert rsum.ok
+    assert rr_rep == "hits=1 anth=true"
+    assert rsum.waves[0].reports[0].peer_review_verdict == "approve"
+    assert e2e_git_ok(rdir, ["rev-parse", f"refs/heads/{rsum.base_branch}"])? != rbase
+}
+
+priv fn mock_truncated_approve_reviewer_server(srv: i64, report_ch: chan<i64>) needs { net, async } {
+    let conn = match http_accept(srv) {
+        Ok(c) => c
+        Err(_) => {
+            send(report_ch, 0)
+            return
+        }
+    }
+    let resp = "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"{\\\"verdict\\\":\\\"approve\\\",\\\"reason\\\":\\\"ok\\\",\\\"issues\\\":[]}\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+    let _ = http_respond(conn, 200, "application/json", resp)
+    send(report_ch, 1)
+}
+
+test "e2e v032 P1-2: truncated peer review stop_reason rejected, content hashing covers >256 files and same-length binary edits in git and non-git, and over-limit context aborts cleanly" with fs, net, exec, env, fake_clock(84000), async, rand {
+    let gdir = f"/tmp/mage_e2e_v032_trunc_rev_{rand_u64()}"
+    let gbase = e2e_init_repo(gdir, "a.txt", "v1\n")?
+    fs_write_text(f"{gdir}/a.txt", "v2\n")?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<i64> = chan(1)
+    let rev_r = ModelRoute(
+        name: "rev_trunc",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4.1",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let coord = coordinator_new(5000000, 10, 1, 1, 1)?
+    let wd = watchdog_new(84000, 1, [], 90000, 180000)
+    let tr = trace_new_with_run_id("", "t_trunc_rev", 84000)?
+    let mut rev_res: Result<(PeerReviewVerdict, i64, bool), str> = Err("uninit")
+    scope {
+        spawn mock_truncated_approve_reviewer_server(srv, ch)
+        rev_res = run_peer_review_check_route("t1", "rev-1", 1, rev_r, "k", gdir, gbase, "update a.txt", ["a.txt"], 10000, coord, wd, tr)
+    }
+    let _ = recv(ch)
+    match rev_res {
+        Ok(_) => assert false
+        Err(e) => assert e.contains("peer_review_truncated")
+    }
+
+    let ngdir = f"/tmp/mage_e2e_v032_nogit_hash_{rand_u64()}"
+    fs_mkdir_all(ngdir)?
+    let mut fi: i64 = 0
+    while fi < 270 {
+        fs_write_text(f"{ngdir}/f_{fi}.txt", f"body_{fi}\n")?
+        fi += 1
+    }
+    let bin_a: [u8] = [0, 255, 130, 42]
+    let bin_b: [u8] = [0, 255, 130, 43]
+    fs_write_bytes(f"{ngdir}/blob.bin", bin_a)?
+    let (_, nh1) = capture_worktree_rev(ngdir, false, 0)
+    fs_write_text(f"{ngdir}/f_269.txt", "body_269_changed\n")?
+    let (_, nh2) = capture_worktree_rev(ngdir, false, 0)
+    assert nh1 != nh2
+    fs_write_bytes(f"{ngdir}/blob.bin", bin_b)?
+    let (_, nh3) = capture_worktree_rev(ngdir, false, 0)
+    assert nh2 != nh3
+
+    let gbdir = f"/tmp/mage_e2e_v032_git_bin_{rand_u64()}"
+    let _ = e2e_init_repo(gbdir, "README.md", "hi\n")?
+    fs_write_bytes(f"{gbdir}/tracked.bin", bin_a)?
+    let _ = e2e_git_ok(gbdir, ["add", "tracked.bin"])?
+    let _ = e2e_git_ok(gbdir, ["commit", "-m", "add tracked bin"])?
+    fs_write_bytes(f"{gbdir}/tracked.bin", bin_b)?
+    let (_, gh1) = capture_worktree_rev(gbdir, true, 0)
+    let bin_c: [u8] = [0, 255, 130, 44]
+    fs_write_bytes(f"{gbdir}/tracked.bin", bin_c)?
+    let (_, gh2) = capture_worktree_rev(gbdir, true, 0)
+    assert gh1 != gh2
+    fs_write_bytes(f"{gbdir}/untracked.bin", bin_a)?
+    let (_, gh3) = capture_worktree_rev(gbdir, true, 0)
+    fs_write_bytes(f"{gbdir}/untracked.bin", bin_b)?
+    let (_, gh4) = capture_worktree_rev(gbdir, true, 0)
+    assert gh3 != gh4
+
+    let huge_prompt = "X".repeat(530000)
+    let ov_route = ModelRoute(
+        name: "ov",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        base_url: "http://127.0.0.1:1/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 512,
+        timeout_ms: 5000
+    )
+    let coord_ov = coordinator_new(5000000, 10, 1, 1, 1)?
+    let wd_ov = watchdog_new(84000, 1, [], 90000, 180000)
+    let tr_ov = trace_new_with_run_id("", "t_ov_ctx", 84000)?
+    let (rr_ov, _) = run_agent_worker_route("t_ov", "w1", ov_route, "k", ngdir, "", [], true, false, false, "", 1, huge_prompt, [], 3, 75, coord_ov, wd_ov, tr_ov)?
+    assert rr_ov.status.starts_with("context_limit_exceeded:")
+    assert rr_ov.turns == 1
+}
+
+priv fn mock_post_edit_guard_server(srv: i64, magic_bin: str, report_ch: chan<str>) needs { net, async } {
+    let mut saw_warn_9 = false
+    let mut saw_block_10 = false
+    let mut saw_verify_ok_11 = false
+    let mut turn: i64 = 1
+    while turn <= 13 {
+        let conn = match http_accept(srv) {
+            Ok(c) => c
+            Err(_) => break
+        }
+        let path = http_req_path(conn)
+        if path == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{\"ok\":true}")
+            break
+        }
+        let body = http_req_body(conn)
+        if turn == 10 and body.contains("progress_guard_warn:") {
+            saw_warn_9 = true
+        }
+        if turn == 11 and body.contains("progress_guard: Too many consecutive turns without a new edit") {
+            saw_block_10 = true
+        }
+        if turn == 12 and body.contains("magic check ok:") {
+            saw_verify_ok_11 = true
+        }
+        let mut resp = ""
+        if turn == 1 {
+            resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"ok.mg\\\",\\\"content\\\":\\\"fn f() -> i64 {\\\\n    return 1\\\\n}\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+        } else if turn <= 10 {
+            resp = f"{{\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"content\":\"\",\"tool_calls\":[{{\"id\":\"p{turn}\",\"type\":\"function\",\"function\":{{\"name\":\"run\",\"arguments\":\"{{\\\"cmd\\\":\\\"echo probe_{turn}\\\"}}\"}}}}]}}}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}"
+        } else if turn == 11 {
+            let verify_args = json_escape(f"{{\"cmd\":{json_escape(magic_bin)},\"args\":[\"check\",\"ok.mg\"]}}")
+            resp = f"{{\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"content\":\"\",\"tool_calls\":[{{\"id\":\"v11\",\"type\":\"function\",\"function\":{{\"name\":\"run\",\"arguments\":{verify_args}}}}}]}}}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}"
+        } else {
+            resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"s12\",\"type\":\"function\",\"function\":{\"name\":\"submit\",\"arguments\":\"{\\\"summary\\\":\\\"Verified and done.\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+        }
+        let _ = http_respond(conn, 200, "application/json", resp)
+        turn += 1
+    }
+    send(report_ch, f"warn9={saw_warn_9} block10={saw_block_10} verify11={saw_verify_ok_11}")
+}
+
+test "e2e v032 P1-3: live read dispatcher defaults to 400 lines, consecutive turns without edit blocks non-verify run after 1-line edit while allowing magic check, and legacy run enforces progress_guard" with capture_io, fs, net, exec, env, fake_clock(85000), async, rand {
+    let dir = f"/tmp/mage_e2e_v032_read_dispatch_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    let sb = StrBuf.new(8192)
+    let mut ln: i64 = 1
+    while ln <= 500 {
+        sb.push(f"row_{ln}\n")
+        ln += 1
+    }
+    fs_write_text(f"{dir}/big500.txt", sb.to_str())?
+    let coord_r = coordinator_new(100000, 10, 1, 1, 1)?
+    let batch_out = execute_tool_batch_scoped(
+        dir,
+        f"{dir}/.mage/spill",
+        1,
+        [ToolCall(id: "tc_r1", name: "read", input_json: "{\"path\":\"big500.txt\"}")],
+        [],
+        coord_r
+    )
+    assert batch_out.len() == 1
+    assert batch_out[0].ok
+    assert batch_out[0].output.contains("lines=1-400/500")
+    assert batch_out[0].output.contains("row_400")
+    assert not batch_out[0].output.contains("row_401")
+
+    let pdir = f"/tmp/mage_e2e_v032_post_edit_pg_{rand_u64()}"
+    let _ = e2e_init_repo(pdir, "README.md", "hi\n")?
+    let magic_bin = resolve_magic_bin()
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let ch: chan<str> = chan(1)
+    let pg_route = ModelRoute(
+        name: "pg2",
+        protocol: "openai_chat",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        base_url: f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key_env: "",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 15000
+    )
+    let coord_pg = coordinator_new(5000000, 30, 1, 1, 1)?
+    let wd_pg = watchdog_new(85000, 1, [], 90000, 180000)
+    let tr_pg = trace_new_with_run_id("", "t_post_edit_pg", 85000)?
+    let mut pg_res: Result<(RunResult, [CanonicalMessage]), str> = Err("uninit")
+    scope {
+        spawn mock_post_edit_guard_server(srv, magic_bin, ch)
+        pg_res = run_agent_worker_route("t_pg2", "w1", pg_route, "k", pdir, "", [], false, false, false, "", 1, "Edit ok.mg and verify", [], 15, 75, coord_pg, wd_pg, tr_pg)
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let pg_rep = recv(ch)
+    let (rr_pg, _) = pg_res?
+    assert rr_pg.status == "submitted"
+    assert pg_rep == "warn9=true block10=true verify11=true"
+
+    let ldir = f"/tmp/mage_e2e_v032_leg_run_pg_{rand_u64()}"
+    let _ = e2e_init_repo(ldir, "app.txt", "v1\n")?
+    let srv_l = http_listen("127.0.0.1:0")?
+    defer http_close(srv_l)
+    let pl = http_local_port(srv_l)?
+    let ch_l: chan<str> = chan(1)
+    let mut leg_exit: Result<i64, str> = Err("uninit")
+    scope {
+        spawn mock_unscoped_progress_guard_server(srv_l, ch_l)
+        leg_exit = cmd_run([
+            "run",
+            "--api-url", f"http://127.0.0.1:{pl}/v1/chat/completions",
+            "--api-key", "k",
+            "--model", "gpt-4o-mini",
+            "--workdir", ldir,
+            "--task", "explore then edit",
+            "--budget-cents", "500",
+            "--max-turns", "20"
+        ])
+        let _ = http_get(f"http://127.0.0.1:{pl}/shutdown")
+    }
+    let leg_rep = recv(ch_l)
+    let rc_l = leg_exit?
+    assert rc_l == 0
+    assert leg_rep == "warn10=true block11=true unlock13=true"
 }

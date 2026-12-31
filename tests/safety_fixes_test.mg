@@ -153,9 +153,10 @@ test "validate_oracle_exec_and_parse rejects inconsistent scores" {
     assert validate_oracle_exec_and_parse(0, r#"{"score":3,"total":2,"holdout_score":1,"holdout_total":1}"#, "").is_err()
     assert validate_oracle_exec_and_parse(0, r#"{"score":2,"total":2,"holdout_score":5,"holdout_total":2}"#, "").is_err()
     assert validate_oracle_exec_and_parse(0, r#"{"score":2,"total":2,"holdout_score":2,"holdout_total":2}"#, "").is_ok()
-    assert validate_oracle_exec_and_parse(0, r#"{"score":0,"total":0,"holdout_score":0,"holdout_total":0}"#, "").is_ok()
-    assert validate_oracle_exec_and_parse(0, r#"{"score":5,"total":0,"holdout_score":0,"holdout_total":0}"#, "").is_ok()
-    assert validate_oracle_exec_and_parse(0, r#"{"score":1,"total":1,"holdout_score":4,"holdout_total":0}"#, "").is_ok()
+    assert validate_oracle_exec_and_parse(0, r#"{"score":0,"total":0,"holdout_score":0,"holdout_total":0}"#, "").is_err()
+    assert validate_oracle_exec_and_parse(0, r#"{"score":5,"total":0,"holdout_score":0,"holdout_total":0}"#, "").is_err()
+    assert validate_oracle_exec_and_parse(0, r#"{"score":1,"total":1,"holdout_score":4,"holdout_total":0}"#, "").is_err()
+    assert validate_oracle_exec_and_parse(0, r#"{"score":1}"#, "").is_err()
     assert validate_oracle_exec_and_parse(0, "not a json report at all", "").is_err()
     assert validate_oracle_exec_and_parse(0, r#"{"score":-1,"total":2}"#, "").is_err()
 }
@@ -243,7 +244,11 @@ test "progress guard distinguishes soft_warn, hard_block, and none" {
     assert progress_guard_action(false, false, 0, 10, true) == "soft_warn"
     assert progress_guard_action(true, true, 0, 9, false) == "none"
     assert progress_guard_action(true, true, 0, 9, true) == "none"
-    assert progress_guard_action(true, false, 3, 9, false) == "none"
+    assert progress_guard_action(true, false, 3, 6, false) == "none"
+    assert progress_guard_action(true, false, 3, 7, false) == "soft_warn"
+    assert progress_guard_action(true, false, 3, 8, false) == "hard_block"
+    assert progress_guard_action(true, false, 3, 9, false) == "hard_block"
+    assert progress_guard_action(true, false, 3, 9, true) == "soft_warn"
     assert progress_guard_action(true, false, 0, 0, true) == "none"
     assert progress_guard_action(true, false, 0, 3, false) == "none"
     assert progress_guard_action(true, false, 0, 4, false) == "soft_warn"
@@ -263,6 +268,18 @@ test "progress guard distinguishes soft_warn, hard_block, and none" {
     assert not should_block_run_for_progress(false, false, 0, 9)
     assert not should_soft_warn_progress(true, true, 0, 4)
     assert not should_soft_warn_progress(true, false, 1, 4)
+    assert should_soft_warn_progress(true, false, 1, 7)
+    assert should_block_run_for_progress(true, false, 1, 8)
+    assert not should_block_run_for_progress(true, false, 1, 7)
+
+    assert is_verification_run_cmd("magic test", [])
+    assert is_verification_run_cmd("timeout 30 magic test", [])
+    assert is_verification_run_cmd("/usr/local/bin/cargo", ["test", "--all"])
+    assert is_verification_run_cmd("pytest", ["-q"])
+    assert is_verification_run_cmd("go test ./...", [])
+    assert not is_verification_run_cmd("echo probe", [])
+    assert not is_verification_run_cmd("magic test && echo sneaky", [])
+    assert not is_verification_run_cmd("pytest; rm -rf /tmp/x", [])
 
     let warn = soft_progress_warn_message(4)
     assert warn.contains("progress_guard_warn")

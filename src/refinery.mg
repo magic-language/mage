@@ -85,6 +85,41 @@ priv fn rf_symbolic_head_ref(repo_dir: str) -> str needs { exec } {
     return ""
 }
 
+priv fn rf_strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\"") {
+        return t[1..t.len() - 1]
+    }
+    return t
+}
+
+fn check_integration_worktree_clean(worktree_path: str) -> Result<void, str> needs { exec } {
+    let (rc, out, err) = rf_git(worktree_path, ["status", "--porcelain", "--untracked-files=all"], 15000)?
+    if rc != 0 {
+        return Err(f"dirty_after_verify: git status failed (rc={rc}): {rf_clip(err.trim(), 300)}")
+    }
+    let mut dirty_items: [str] = []
+    for line in out.lines() {
+        let tr = line.trim()
+        if tr == "" {
+            continue
+        }
+        let path_part = if line.len() >= 4 { rf_strip_quotes(line[3..].trim()) } else { tr }
+        if path_part == ".mage" or path_part.starts_with(".mage/") {
+            continue
+        }
+        dirty_items.push(tr)
+        if dirty_items.len() >= 5 {
+            break
+        }
+    }
+    if dirty_items.len() > 0 {
+        let joined = str_join(dirty_items, ", ")
+        return Err(f"dirty_after_verify: integration worktree modified or has untracked files: {rf_clip(joined, 300)}")
+    }
+    return Ok()
+}
+
 priv fn rf_worktree_dirty(repo_dir: str) -> Result<bool, str> needs { exec } {
     let (rc, out, err) = rf_git(repo_dir, ["status", "--porcelain", "--untracked-files=no"], 15000)?
     if rc != 0 {
@@ -151,6 +186,7 @@ fn promote_integration_commit(
     if want_sha == "" or want_tree == "" {
         return Err("promote_invalid_rev: evaluated sha or tree is empty")
     }
+    check_integration_worktree_clean(iw.worktree_path)?
     let (h_rc, h_out, h_err) = rf_git(iw.worktree_path, ["rev-parse", "HEAD"], 10000)?
     if h_rc != 0 {
         return Err(f"promote_rev_parse_failed: {h_err.trim()}")
@@ -412,6 +448,24 @@ priv fn rf_integrate_in_worktree(
         ))
     }
 
+    match check_integration_worktree_clean(wp) {
+        Ok(_) {}
+        Err(de) {
+            return Ok(IsolatedMergeResult(
+                ok: false,
+                merged_sha: merged_sha,
+                tree_sha: tree_sha,
+                failure_phase: "dirty_after_verify",
+                conflicts: 0,
+                verify_status: verify_status,
+                verify_exit_code: verify_rc,
+                verify_output: verify_output,
+                error_msg: de,
+                evidence: ev
+            ))
+        }
+    }
+
     let (ph_rc, ph_out, ph_err) = rf_git(wp, ["rev-parse", "HEAD"], 10000)?
     if ph_rc != 0 {
         return Ok(IsolatedMergeResult(
@@ -492,7 +546,9 @@ priv fn rf_integrate_in_worktree(
         }
         Err(e) {
             let mut phase = "base_advance"
-            if e.starts_with("base_dirty") {
+            if e.starts_with("dirty_after_verify") {
+                phase = "dirty_after_verify"
+            } else if e.starts_with("base_dirty") {
                 phase = "base_dirty"
             } else if e.starts_with("base_moved") {
                 phase = "base_moved"

@@ -15,6 +15,7 @@ struct CompactResult {
     tokens_before: i64
     tokens_after: i64
     summary_text: str
+    exceeds_limit: bool
 }
 
 fn default_compact_config(context_limit_tokens: i64) -> CompactConfig {
@@ -412,7 +413,8 @@ fn compact_messages(messages_json: [str], cfg: CompactConfig) -> CompactResult {
             dropped_count: 0,
             tokens_before: tok_before,
             tokens_after: tok_before,
-            summary_text: ""
+            summary_text: "",
+            exceeds_limit: tok_before > cfg.context_limit_tokens
         )
     }
     let keep = if cfg.keep_recent_messages < 1 { 1 } else { cfg.keep_recent_messages }
@@ -462,6 +464,15 @@ fn compact_messages(messages_json: [str], cfg: CompactConfig) -> CompactResult {
         dropped_count: if dropped > 0 { dropped } else { 0 },
         tokens_before: tok_before,
         tokens_after: tok_after,
-        summary_text: summary_text
+        summary_text: summary_text,
+        exceeds_limit: tok_after > cfg.context_limit_tokens
     )
+}
+
+fn compact_messages_strict(messages_json: [str], cfg: CompactConfig) -> Result<CompactResult, str> {
+    let res = compact_messages(messages_json, cfg)
+    if res.exceeds_limit or res.tokens_after > cfg.context_limit_tokens {
+        return Err(f"context_limit_exceeded: tokens_after={res.tokens_after} limit={cfg.context_limit_tokens}")
+    }
+    return Ok(res)
 }

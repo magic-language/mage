@@ -161,10 +161,10 @@ test "compute_turn_charge metered math is exact micro-USD with cache tokens" {
     assert r_neg.pricing_known
 }
 
-test "compute_turn_charge never fabricates prices for unknown models" {
+test "compute_turn_charge charges conservative fallback for unknown models while keeping pricing_known false" {
     let r = compute_turn_charge(BillingMode.ApiMetered, "openai", "mystery-model-9", 100000, 50000, 0, 0)
     assert not r.pricing_known
-    assert r.cost_micro_usd == 0
+    assert r.cost_micro_usd == 1050000
     assert r.price_version == "unpriced"
     assert r.note == "unknown_model_price"
     assert r.billing_mode == BillingMode.ApiMetered
@@ -175,8 +175,12 @@ test "compute_turn_charge never fabricates prices for unknown models" {
 
     let r_empty = compute_turn_charge(BillingMode.ApiMetered, "openai", "", 1000, 1000, 0, 0)
     assert not r_empty.pricing_known
-    assert r_empty.cost_micro_usd == 0
+    assert r_empty.cost_micro_usd == 18000
     assert r_empty.note == "unknown_model_price"
+
+    let r_zero_tok = compute_turn_charge(BillingMode.ApiMetered, "openai", "vendor/mystery-xl-99", 0, 0, 0, 0)
+    assert not r_zero_tok.pricing_known
+    assert r_zero_tok.cost_micro_usd >= 1
 }
 
 test "compute_turn_charge subscription, local_free, and unknown modes are honest" {
@@ -197,7 +201,7 @@ test "compute_turn_charge subscription, local_free, and unknown modes are honest
 
     let unk = compute_turn_charge(BillingMode.Unknown, "openai", "gpt-5", 5000, 4000, 0, 0)
     assert not unk.pricing_known
-    assert unk.cost_micro_usd == 0
+    assert unk.cost_micro_usd == 75000
     assert unk.price_version == "unpriced"
     assert unk.note == "unknown_billing_mode"
 }
@@ -306,7 +310,7 @@ test "billing charge records preserve request identity and clamp negatives per m
 
     let unk_neg = compute_turn_charge(BillingMode.Unknown, "", "", -5, -5, -5, -5)
     assert not unk_neg.pricing_known
-    assert unk_neg.cost_micro_usd == 0
+    assert unk_neg.cost_micro_usd == 1
     assert unk_neg.price_version == "unpriced"
     assert unk_neg.note == "unknown_billing_mode"
     assert unk_neg.billing_mode == BillingMode.Unknown

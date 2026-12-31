@@ -253,6 +253,48 @@ priv fn zero_cost_record(
     )
 }
 
+priv fn calc_fallback_charge_micro_usd(
+    uncached_in: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64
+) -> i64 {
+    ensures result >= 1
+    let u_in = clamp(uncached_in, 0, 100000000)
+    let out_t = clamp(output_tokens, 0, 100000000)
+    let cr_t = clamp(cache_read_tokens, 0, 100000000)
+    let cw_t = clamp(cache_write_tokens, 0, 100000000)
+    let cost = calc_charge_micro_usd(u_in, out_t, cr_t, cw_t, 3000, 15000, 300, 3750)
+    return max(cost, 1)
+}
+
+priv fn fallback_cost_record(
+    mode: BillingMode,
+    provider_kind: str,
+    model: str,
+    safe_in: i64,
+    safe_out: i64,
+    safe_cr: i64,
+    safe_cw: i64,
+    uncached_in: i64,
+    note: str
+) -> ChargeRecord {
+    let cost = calc_fallback_charge_micro_usd(uncached_in, safe_out, safe_cr, safe_cw)
+    return ChargeRecord(
+        billing_mode: mode,
+        provider: provider_kind,
+        model: model,
+        price_version: "unpriced",
+        pricing_known: false,
+        input_tokens: safe_in,
+        output_tokens: safe_out,
+        cache_read_tokens: safe_cr,
+        cache_write_tokens: safe_cw,
+        cost_micro_usd: cost,
+        note: note
+    )
+}
+
 priv fn metered_charge_record(
     mode: BillingMode,
     provider_kind: str,
@@ -266,14 +308,14 @@ priv fn metered_charge_record(
     let rows = pricing_table()
     let idx = best_price_index(provider_kind, model)
     if idx < 0 {
-        return zero_cost_record(mode, provider_kind, model, "unpriced", false, safe_in, safe_out, safe_cr, safe_cw, "unknown_model_price")
+        return fallback_cost_record(mode, provider_kind, model, safe_in, safe_out, safe_cr, safe_cw, uncached_in, "unknown_model_price")
     }
     let price = rows[idx]
     let cost = calc_charge_micro_usd(
-        uncached_in,
-        safe_out,
-        safe_cr,
-        safe_cw,
+        clamp(uncached_in, 0, 100000000),
+        clamp(safe_out, 0, 100000000),
+        clamp(safe_cr, 0, 100000000),
+        clamp(safe_cw, 0, 100000000),
         price.input_nano_per_tok,
         price.output_nano_per_tok,
         price.cache_read_nano_per_tok,
@@ -359,7 +401,7 @@ fn compute_turn_charge(
         BillingMode.Subscription => zero_cost_record(mode, provider_kind, model, "subscription", true, safe_in, safe_out, safe_cr, safe_cw, "subscription_included")
         BillingMode.LocalFree => zero_cost_record(mode, provider_kind, model, "local", true, safe_in, safe_out, safe_cr, safe_cw, "local_free")
         BillingMode.ApiMetered => metered_charge_record(mode, provider_kind, model, safe_in, safe_out, safe_cr, safe_cw, uncached_in)
-        BillingMode.Unknown => zero_cost_record(mode, provider_kind, model, "unpriced", false, safe_in, safe_out, safe_cr, safe_cw, "unknown_billing_mode")
+        BillingMode.Unknown => fallback_cost_record(mode, provider_kind, model, safe_in, safe_out, safe_cr, safe_cw, uncached_in, "unknown_billing_mode")
     }
     return rec
 }

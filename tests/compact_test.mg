@@ -275,3 +275,28 @@ test "compact backstep keeps tool chain intact and respects index one floor" {
     assert res2.messages_json[0] == tail_only[0]
     assert res2.messages_json[1].contains("\"tool_calls\"")
 }
+
+test "compact flags exceeds_limit and strict wrapper rejects irreducible over-limit context" {
+    let tiny = ct_cfg(50, 50, 2, 256)
+    let huge_first = [ct_msg("user", ct_pad("huge_prompt", 40))]
+    let res1 = compact_messages(huge_first, tiny)
+    assert res1.exceeds_limit
+    assert res1.tokens_after > tiny.context_limit_tokens
+    match compact_messages_strict(huge_first, tiny) {
+        Ok(_) => assert false
+        Err(e) => assert e.starts_with("context_limit_exceeded:")
+    }
+
+    let multi_huge = [ct_msg("user", ct_pad("huge_task", 35)), ct_msg("assistant", ct_pad("reply", 35))]
+    let res2 = compact_messages(multi_huge, tiny)
+    assert res2.exceeds_limit
+    assert res2.tokens_after > tiny.context_limit_tokens
+    match compact_messages_strict(multi_huge, tiny) {
+        Ok(_) => assert false
+        Err(e) => assert e.starts_with("context_limit_exceeded:")
+    }
+
+    let ok_cfg = ct_cfg(5000, 75, 2, 256)
+    let ok_res = compact_messages_strict([ct_msg("user", "short")], ok_cfg)?
+    assert not ok_res.exceeds_limit
+}

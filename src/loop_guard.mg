@@ -51,9 +51,13 @@ fn should_block_run_for_progress(
     requires accepted_mutations >= 0
     requires turns_since_mutation >= 0
     ensures allow_noop => not result
-    ensures accepted_mutations > 0 => not result
-    if allow_noop or accepted_mutations > 0 {
+    ensures (not allow_noop and accepted_mutations > 0 and turns_since_mutation >= 8) => result
+    ensures (not allow_noop and accepted_mutations > 0 and turns_since_mutation < 8) => not result
+    if allow_noop {
         return false
+    }
+    if accepted_mutations > 0 {
+        return turns_since_mutation >= 8
     }
     if is_team_mode {
         return turns_since_mutation >= 5
@@ -72,6 +76,13 @@ fn progress_guard_message_for_mode(is_team_mode: bool) -> str {
     return "progress_guard: Start editing your target files now; run unlocks after your first edit"
 }
 
+fn progress_guard_message_for_state(is_team_mode: bool, accepted_mutations: i64) -> str {
+    if accepted_mutations > 0 {
+        return "progress_guard: Too many consecutive turns without a new edit; edit your target files, run final verification tests, or call submit"
+    }
+    return progress_guard_message_for_mode(is_team_mode)
+}
+
 fn should_soft_warn_progress(
     is_team_mode: bool,
     allow_noop: bool,
@@ -81,9 +92,12 @@ fn should_soft_warn_progress(
     requires accepted_mutations >= 0
     requires turns_since_mutation >= 0
     ensures allow_noop => not result
-    ensures accepted_mutations > 0 => not result
-    if allow_noop or accepted_mutations > 0 {
+    ensures (not allow_noop and accepted_mutations > 0 and turns_since_mutation == 7) => result
+    if allow_noop {
         return false
+    }
+    if accepted_mutations > 0 {
+        return turns_since_mutation == 7
     }
     if is_team_mode {
         return turns_since_mutation == 4
@@ -99,7 +113,16 @@ fn progress_guard_calibrated_action(
 ) -> str {
     requires accepted_mutations >= 0
     requires turns_since_mutation >= 0
-    if allow_noop or accepted_mutations > 0 {
+    if allow_noop {
+        return "none"
+    }
+    if accepted_mutations > 0 {
+        if turns_since_mutation >= 8 {
+            return "hard_block"
+        }
+        if turns_since_mutation == 7 {
+            return "soft_warn"
+        }
         return "none"
     }
     if is_team_mode {
@@ -144,6 +167,129 @@ fn progress_guard_action(
 fn soft_progress_warn_message(turns_since_mutation: i64) -> str {
     requires turns_since_mutation >= 0
     return f"progress_guard_warn: {turns_since_mutation} turns without an edit to owned files. This is an advisory warning only, not a block: next zero-mutation turn will block `run` until your first edit, so land a concrete edit soon."
+}
+
+fn soft_progress_warn_message_for_state(turns_since_mutation: i64, accepted_mutations: i64) -> str {
+    requires turns_since_mutation >= 0
+    if accepted_mutations > 0 {
+        return f"progress_guard_warn: {turns_since_mutation} consecutive turns without a new edit. This is an advisory warning only, not a block: next turn without an edit will block non-verification `run` commands until you edit or submit."
+    }
+    return soft_progress_warn_message(turns_since_mutation)
+}
+
+priv fn lg_has_shell_chaining(s: str) -> bool {
+    if s.contains(";") or s.contains("&&") or s.contains("||") or s.contains("|") {
+        return true
+    }
+    if s.contains("`") or s.contains("$(") or s.contains(">") or s.contains("<") {
+        return true
+    }
+    if s.contains("\n") or s.contains("\r") {
+        return true
+    }
+    return false
+}
+
+priv fn lg_basename(path: str) -> str {
+    let mut last: i64 = -1
+    let mut i: i64 = 0
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            last = i
+        }
+        i += 1
+    }
+    if last >= 0 and last + 1 < path.len() {
+        return path[last + 1..]
+    }
+    return path
+}
+
+priv fn lg_split_ws(s: str) -> [str] {
+    let mut out: [str] = []
+    let mut cur = StrBuf.new(32)
+    let mut i: i64 = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b == 32 or b == 9 {
+            if cur.len() > 0 {
+                out.push(cur.to_str())
+                cur = StrBuf.new(32)
+            }
+        } else {
+            cur.push(s[i..i + 1])
+        }
+        i += 1
+    }
+    if cur.len() > 0 {
+        out.push(cur.to_str())
+    }
+    return out
+}
+
+fn is_verification_run_cmd(cmd: str, args: [str]) -> bool {
+    let raw_cmd = cmd.trim()
+    if raw_cmd == "" or lg_has_shell_chaining(raw_cmd) {
+        return false
+    }
+    for a in args {
+        if lg_has_shell_chaining(a) {
+            return false
+        }
+    }
+    let mut toks: [str] = []
+    if args.len() == 0 {
+        toks = lg_split_ws(raw_cmd)
+    } else {
+        let head = lg_split_ws(raw_cmd)
+        for h in head {
+            toks.push(h)
+        }
+        for a in args {
+            let ta = a.trim()
+            if ta != "" {
+                toks.push(ta)
+            }
+        }
+    }
+    if toks.len() == 0 {
+        return false
+    }
+    let mut idx: i64 = 0
+    if lg_basename(toks[idx]).to_lower() == "timeout" {
+        idx += 1
+        while idx < toks.len() and toks[idx].starts_with("-") {
+            idx += 1
+        }
+        if idx < toks.len() {
+            idx += 1
+        }
+    }
+    if idx >= toks.len() {
+        return false
+    }
+    let exe = lg_basename(toks[idx]).to_lower()
+    let sub1 = if idx + 1 < toks.len() { toks[idx + 1].to_lower() } else { "" }
+    let sub2 = if idx + 2 < toks.len() { toks[idx + 2].to_lower() } else { "" }
+    if exe == "magic" {
+        return sub1 == "test" or sub1 == "check" or sub1 == "sim"
+    }
+    if exe == "cargo" {
+        return sub1 == "test" or sub1 == "check" or sub1 == "clippy"
+    }
+    if exe == "pytest" or exe == "vitest" or exe == "jest" or exe == "ctest" {
+        return true
+    }
+    if exe == "python" or exe == "python3" {
+        return sub1 == "-m" and (sub2 == "pytest" or sub2 == "unittest")
+    }
+    if exe == "go" {
+        return sub1 == "test" or sub1 == "vet"
+    }
+    if exe == "npm" or exe == "pnpm" or exe == "yarn" or exe == "bun" {
+        return sub1 == "test"
+    }
+    return false
 }
 
 fn classify_repeat_count(prior_matches: i64) -> i64 {

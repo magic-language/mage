@@ -116,6 +116,8 @@ struct WorkerTaskReport {
     peer_review_verdict: str
     peer_review_cycles: i64
     resumed_from: str
+    pricing_known: bool
+    unknown_cost_turns: i64
 }
 
 struct TeamRunSummary {
@@ -186,6 +188,8 @@ struct RepairRunSummary {
     watchdog_alerts: i64
     preserved_worktrees_root: str
     trace_path: str
+    pricing_known: bool
+    unknown_cost_turns: i64
     waves: [RepairWaveSummary]
 }
 
@@ -299,7 +303,7 @@ priv fn dispatch_read_only_tool(workdir: str, spill_dir: str, tc: ToolCall) -> T
     if tc.name == "read" or tc.name == "read_file" {
         let path = parse_json_str_or(tc.input_json, "path", "")
         let start_line = parse_json_i64_or(tc.input_json, "start_line", 1)
-        let max_lines = parse_json_i64_or(tc.input_json, "max_lines", 200)
+        let max_lines = parse_json_i64_or(tc.input_json, "max_lines", 400)
         res = tool_read(workdir, path, start_line, max_lines)
     } else if tc.name == "search" or tc.name == "grep" {
         let pattern = parse_json_str_or(tc.input_json, "pattern", "")
@@ -482,7 +486,8 @@ priv fn dispatch_mutating_tool(
     coord: Mutex<Coordinator>,
     mut known_revs: Map<str, str>,
     mut job_reg: JobRegistry,
-    block_run: bool
+    block_run: bool,
+    block_run_msg: str
 ) -> ToolExecOutcome needs { fs, exec, env, clock } {
     let t0 = now_ms()
     if tc.name == "edit" or tc.name == "edit_file" {
@@ -791,11 +796,14 @@ priv fn dispatch_mutating_tool(
     }
 
     if tc.name == "run" {
-        if block_run {
+        let cmd = parse_json_str_or(tc.input_json, "cmd", "")
+        let cmd_args = parse_json_str_list(tc.input_json, "args")
+        if block_run and not is_verification_run_cmd(cmd, cmd_args) {
             let t1 = now_ms()
+            let eff_msg = if block_run_msg.trim() != "" { block_run_msg } else { progress_guard_message() }
             return ToolExecOutcome(
                 ok: false,
-                output: progress_guard_message(),
+                output: eff_msg,
                 is_submit: false,
                 submission: "",
                 category: "exec",
@@ -816,8 +824,6 @@ priv fn dispatch_mutating_tool(
                 check_queue_wait_ms: 0
             )
         }
-        let cmd = parse_json_str_or(tc.input_json, "cmd", "")
-        let cmd_args = parse_json_str_list(tc.input_json, "args")
         let timeout_ms = parse_json_i64_or(tc.input_json, "timeout_ms", 30000)
         let wait_ms = coord_acquire_build(coord)
         let t_exec0 = now_ms()
@@ -1298,10 +1304,15 @@ fn execute_tool_batch_with_jobs(
             let safe_tsm = max(turns_since_mutation, 0)
             let pg_action = progress_guard_calibrated_action(is_team_mode, allow_noop, cur_muts, safe_tsm)
             let block_run = pg_action == "hard_block"
-            let mut oc = dispatch_mutating_tool(workdir, spill_dir, step_id, i, calls[i], owned_files, allow_unrestricted, coord, mut known_revs, mut job_reg, block_run)
+            let block_msg = progress_guard_message_for_state(is_team_mode, cur_muts)
+            let mut oc = dispatch_mutating_tool(workdir, spill_dir, step_id, i, calls[i], owned_files, allow_unrestricted, coord, mut known_revs, mut job_reg, block_run, block_msg)
             let cname = calls[i].name
             if pg_action == "soft_warn" and cname == "run" {
-                oc.output = oc.output + "\n" + soft_progress_warn_message(safe_tsm)
+                let rcmd = parse_json_str_or(calls[i].input_json, "cmd", "")
+                let rargs = parse_json_str_list(calls[i].input_json, "args")
+                if not is_verification_run_cmd(rcmd, rargs) {
+                    oc.output = oc.output + "\n" + soft_progress_warn_message_for_state(safe_tsm, cur_muts)
+                }
             }
             if oc.ok and (cname == "edit" or cname == "edit_file" or cname == "write" or cname == "write_file") {
                 batch_mutations += 1
@@ -1855,6 +1866,25 @@ priv fn run_peer_review_check(
                 }
                 let t1 = now_ms()
                 let lat = max(t1 - t0, 1)
+                let low_stop = r.stop_reason.trim().to_lower()
+                if low_stop == "length" or low_stop == "max_tokens" or low_stop == "incomplete" {
+                    trace_emit_peer_review(
+                        trace_handle,
+                        task_id,
+                        worker_id,
+                        cycle,
+                        "error",
+                        f"peer_review_truncated: stop_reason={r.stop_reason}",
+                        1,
+                        t0,
+                        t1,
+                        lat,
+                        review_micro,
+                        model,
+                        r.provider_name
+                    )
+                    return Err(f"peer_review_truncated: stop_reason={r.stop_reason}")
+                }
                 match parse_peer_review_verdict_ex(r.assistant_text, is_partial) {
                     Ok(v) {
                         trace_emit_peer_review(
@@ -1904,7 +1934,7 @@ priv fn run_peer_review_check(
     return Err("peer_review: exhausted attempts")
 }
 
-priv fn run_peer_review_check_route(
+fn run_peer_review_check_route(
     task_id: str,
     worker_id: str,
     cycle: i64,
@@ -2014,6 +2044,25 @@ priv fn run_peer_review_check_route(
             let _ = watchdog_record_route_ok(wd, proto, route.provider, route.model, 0, r.decode_tps, safe_out, now_ms())
             let t1 = now_ms()
             let lat = max(t1 - t0, 1)
+            let low_stop = r.stop_reason.trim().to_lower()
+            if low_stop == "length" or low_stop == "max_tokens" or low_stop == "incomplete" {
+                trace_emit_peer_review(
+                    trace_handle,
+                    task_id,
+                    worker_id,
+                    cycle,
+                    "error",
+                    f"peer_review_truncated: stop_reason={r.stop_reason}",
+                    1,
+                    t0,
+                    t1,
+                    lat,
+                    review_micro,
+                    route.model,
+                    r.provider_name
+                )
+                return Err(f"peer_review_truncated: stop_reason={r.stop_reason}")
+            }
             let v = parse_peer_review_verdict_ex(r.assistant_text, is_partial)?
             trace_emit_peer_review(
                 trace_handle,
@@ -2035,13 +2084,35 @@ priv fn run_peer_review_check_route(
     }
 }
 
-priv fn hash_untracked_files_from_status(workdir: str, status_raw: str) -> str needs { fs } {
-    let sb = StrBuf.new(256)
-    let mut count: i64 = 0
-    for line in status_raw.lines() {
-        if count >= 256 {
-            break
+priv fn hash_file_bytes_sha256(full_path: str) -> str needs { fs } {
+    return match fs_read_bytes(full_path) {
+        Ok(bs) => hex_encode(sha256_bytes(bs))
+        Err(_) => "unreadable"
+    }
+}
+
+priv fn sort_str_list(xs: [str]) -> [str] {
+    let mut out: [str] = []
+    for x in xs {
+        out.push(x)
+    }
+    let mut i: i64 = 1
+    while i < out.len() {
+        let key = out[i]
+        let mut j = i - 1
+        while j >= 0 and out[j] > key {
+            out[j + 1] = out[j]
+            j -= 1
         }
+        out[j + 1] = key
+        i += 1
+    }
+    return out
+}
+
+priv fn hash_untracked_files_from_status(workdir: str, status_raw: str) -> str needs { fs } {
+    let mut acc = sha256_hex("untracked_v2")
+    for line in status_raw.lines() {
         if line.len() >= 4 and line.starts_with("?? ") {
             let rel = strip_quotes(line[3..].trim())
             if rel == "" or rel.starts_with(".mage/") or rel == ".mage" {
@@ -2050,42 +2121,31 @@ priv fn hash_untracked_files_from_status(workdir: str, status_raw: str) -> str n
             match safe_resolve_path(workdir, rel) {
                 Ok(full) {
                     if not fs_is_dir(full) {
-                        match fs_read_bytes(full) {
-                            Ok(bs) {
-                                let h = match bytes_to_str(bs) {
-                                    Ok(s) => sha256_hex(s)
-                                    Err(_) => f"binlen:{bs.len()}"
-                                }
-                                sb.push(rel)
-                                sb.push("=")
-                                sb.push(h)
-                                sb.push("\n")
-                                count += 1
-                            }
-                            Err(_) {}
-                        }
+                        let fh = hash_file_bytes_sha256(full)
+                        acc = sha256_hex(f"{acc}\n{rel}={fh}")
                     }
                 }
                 Err(_) {}
             }
         }
     }
-    return sha256_hex(sb.to_str())
+    return acc
 }
 
 priv fn hash_nogit_workspace(workdir: str) -> str needs { fs } {
-    let sb = StrBuf.new(512)
+    let mut acc = sha256_hex("nogit_v2")
     let mut stack: [str] = [""]
-    let mut files_hashed: i64 = 0
-    while stack.len() > 0 and files_hashed < 256 {
+    while stack.len() > 0 {
         let last = stack.len() - 1
         let cur_rel = stack[last]
         stack = stack[..last]
         let cur_full = if cur_rel == "" { workdir } else { f"{workdir}/{cur_rel}" }
-        let entries = match fs_list_dir(cur_full) {
+        let raw_entries = match fs_list_dir(cur_full) {
             Ok(xs) => xs
             Err(_) => continue
         }
+        let entries = sort_str_list(raw_entries)
+        let mut subdirs: [str] = []
         for name in entries {
             if name == ".git" or name == ".mage" or name == "target" or name == "node_modules" {
                 continue
@@ -2093,36 +2153,19 @@ priv fn hash_nogit_workspace(workdir: str) -> str needs { fs } {
             let child_rel = if cur_rel == "" { name } else { f"{cur_rel}/{name}" }
             let child_full = f"{workdir}/{child_rel}"
             if fs_is_dir(child_full) {
-                stack.push(child_rel)
+                subdirs.push(child_rel)
             } else {
-                match fs_read_text(child_full) {
-                    Ok(txt) {
-                        sb.push(child_rel)
-                        sb.push("=")
-                        sb.push(sha256_hex(txt))
-                        sb.push("\n")
-                        files_hashed += 1
-                    }
-                    Err(_) {
-                        match fs_stat_size(child_full) {
-                            Ok(sz) {
-                                sb.push(child_rel)
-                                sb.push("=size:")
-                                sb.push_i64(sz)
-                                sb.push("\n")
-                                files_hashed += 1
-                            }
-                            Err(_) {}
-                        }
-                    }
-                }
-                if files_hashed >= 256 {
-                    break
-                }
+                let fh = hash_file_bytes_sha256(child_full)
+                acc = sha256_hex(f"{acc}\n{child_rel}={fh}")
             }
         }
+        let mut k = subdirs.len() - 1
+        while k >= 0 {
+            stack.push(subdirs[k])
+            k -= 1
+        }
     }
-    return sha256_hex(sb.to_str())[..24]
+    return acc[..24]
 }
 
 fn capture_worktree_rev(workdir: str, has_git: bool, _mut_counter: i64) -> (str, str) needs { fs, exec } {
@@ -2158,16 +2201,23 @@ fn capture_worktree_rev(workdir: str, has_git: bool, _mut_counter: i64) -> (str,
     if not non_mage_dirty {
         return (head, tree)
     }
-    let diff_u = match git_exec(workdir, ["diff"], 8000) {
-        Ok(t) => if t.0 == 0 { sha256_hex(t.1) } else { "" }
-        Err(_) => ""
+    let diff_head = if head != "" {
+        match git_exec(workdir, ["diff", "--binary", "HEAD"], 8000) {
+            Ok(t) => if t.0 == 0 { sha256_hex(t.1) } else { "" }
+            Err(_) => ""
+        }
+    } else {
+        match git_exec(workdir, ["diff", "--binary"], 8000) {
+            Ok(t) => if t.0 == 0 { sha256_hex(t.1) } else { "" }
+            Err(_) => ""
+        }
     }
-    let diff_c = match git_exec(workdir, ["diff", "--cached"], 8000) {
+    let diff_c = match git_exec(workdir, ["diff", "--binary", "--cached"], 8000) {
         Ok(t) => if t.0 == 0 { sha256_hex(t.1) } else { "" }
         Err(_) => ""
     }
     let untracked_h = hash_untracked_files_from_status(workdir, status)
-    let rev_tree = sha256_hex(f"{head}|{tree}|{status}|{diff_u}|{diff_c}|{untracked_h}")[..24]
+    let rev_tree = sha256_hex(f"{head}|{tree}|{status}|{diff_head}|{diff_c}|{untracked_h}")[..24]
     return (head, rev_tree)
 }
 
@@ -2203,7 +2253,24 @@ fn run_agent_worker_wd(
     let has_git_repo = base_sha != ""
 
     let use_openai = is_openai_endpoint(api_url)
-    let worker_route = default_single_route(api_url, "", model)
+    let raw_worker_route = default_single_route(api_url, "", model)
+    let eff_worker_bmode_str = if raw_worker_route.billing_mode == "local_free" and api_key.trim() != "" {
+        "api_metered"
+    } else {
+        raw_worker_route.billing_mode
+    }
+    let worker_route = ModelRoute(
+        name: raw_worker_route.name,
+        protocol: raw_worker_route.protocol,
+        provider: raw_worker_route.provider,
+        model: raw_worker_route.model,
+        base_url: raw_worker_route.base_url,
+        api_key_env: raw_worker_route.api_key_env,
+        billing_mode: eff_worker_bmode_str,
+        cli_bin: raw_worker_route.cli_bin,
+        max_tokens: raw_worker_route.max_tokens,
+        timeout_ms: raw_worker_route.timeout_ms
+    )
     let worker_bmode = parse_billing_mode(worker_route.billing_mode)
     let eff_max_tokens = clamp(if max_output_tokens <= 0 { 16384 } else { max_output_tokens }, 1, 1000000)
     let max_retries: i64 = 4
@@ -2270,25 +2337,33 @@ fn run_agent_worker_wd(
     while turns_done < max_turns {
         turns_done += 1
         watchdog_update_worker(wd, worker_id, task_id, "llm", turns_done, accepted_mutations, total_cost_micro, now_ms())
-        if needs_compaction(messages, compact_cfg) {
-            let comp = compact_messages(messages, compact_cfg)
-            if comp.compacted {
-                messages = comp.messages_json
-                trace_emit_watchdog_alert(
-                    trace_handle,
-                    task_id,
-                    worker_id,
-                    "context_compaction",
-                    f"dropped={comp.dropped_count} tokens={comp.tokens_before}->{comp.tokens_after}"
-                )
+        match compact_messages_strict(messages, compact_cfg) {
+            Ok(comp) {
+                if comp.compacted {
+                    messages = comp.messages_json
+                    trace_emit_watchdog_alert(
+                        trace_handle,
+                        task_id,
+                        worker_id,
+                        "context_compaction",
+                        f"dropped={comp.dropped_count} tokens={comp.tokens_before}->{comp.tokens_after}"
+                    )
+                }
+            }
+            Err(ce) {
+                trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "context_limit_exceeded", ce)
+                status = ce
+                break
             }
         }
         let ctx_chars = compute_context_chars(messages, use_openai)
         let (route_hold_micro, _) = estimate_worst_case_route_micro_usd(worker_route, ctx_chars, eff_max_tokens)
         let want_hold = if use_micro_usd {
             route_hold_micro
+        } else if allows_zero_hold(worker_bmode) {
+            0
         } else {
-            estimate_worst_case_turn_cost_cents(ctx_chars, eff_max_tokens)
+            max((route_hold_micro + 9999) / 10000, 1)
         }
 
         let mut got_resp: Option<ProviderResponse> = None
@@ -2324,7 +2399,7 @@ fn run_agent_worker_wd(
                     } else {
                         safe_in
                     }
-                    let eff_bmode = if use_micro_usd { worker_bmode } else { BillingMode.ApiMetered }
+                    let eff_bmode = if use_micro_usd { worker_bmode } else { worker_bmode }
                     let charge_prov = if use_openai { worker_route.provider } else { "anthropic" }
                     let charge = compute_turn_charge(eff_bmode, charge_prov, model, safe_in, safe_out, safe_cr, safe_cw)
                     if not charge.pricing_known {
@@ -2332,7 +2407,7 @@ fn run_agent_worker_wd(
                         unknown_cost_turns += 1
                     }
                     let turn_micro = charge.cost_micro_usd
-                    let turn_cents = estimate_cost_cents(uncached_in, safe_out, safe_cr, safe_cw)
+                    let turn_cents = if turn_micro <= 0 { 0 } else { (turn_micro + 9999) / 10000 }
                     let settle_units = if use_micro_usd { turn_micro } else { turn_cents }
                     let mut overrun_delta: i64 = 0
                     match coord_settle_provider_turn_ex(coord, move lease, settle_units, false) {
@@ -3595,6 +3670,21 @@ priv fn empty_oracle_report() -> OracleReport {
     )
 }
 
+priv fn resolve_route_api_key_override(route: ModelRoute, fallback_key: str) -> str needs { env } {
+    let env_name = route.api_key_env.trim()
+    if env_name != "" {
+        match env_get(env_name) {
+            Some(v) {
+                if v.trim() != "" {
+                    return ""
+                }
+            }
+            None {}
+        }
+    }
+    return fallback_key
+}
+
 priv fn team_worker_loop(
     worker_num: i64,
     stamp: i64,
@@ -3604,6 +3694,9 @@ priv fn team_worker_loop(
     base_sha: str,
     api_url: str,
     api_key: str,
+    worker_route: ModelRoute,
+    reviewer_route: ModelRoute,
+    use_route_adapters: bool,
     max_turns: i64,
     max_output_tokens: i64,
     budget_wait_ms: i64,
@@ -3767,7 +3860,9 @@ priv fn team_worker_loop(
                 best_checkpoint_sha: "",
                 peer_review_verdict: "",
                 peer_review_cycles: 0,
-                resumed_from: resumed_from
+                resumed_from: resumed_from,
+                pricing_known: true,
+                unknown_cost_turns: 0
             ))
             continue
         }
@@ -3778,13 +3873,24 @@ priv fn team_worker_loop(
         }
         let eff_turns = if resumed_from != "" and job.extra_turns > 0 { job.extra_turns } else { max_turns }
 
-        let task_proto = normalize_protocol("", api_url)
-        let mut run_res: Result<RunResult, str> = Err("uninit")
-        if task_proto == "openai_responses" or task_proto == "gemini" or task_proto == "cli_bridge" {
-            let inferred_r = default_single_route(api_url, "", model)
-            let task_route = ModelRoute(
+        let inferred_r = default_single_route(api_url, "", model)
+        let eff_worker_route = if worker_route.model.trim() != "" {
+            ModelRoute(
+                name: worker_route.name,
+                protocol: worker_route.protocol,
+                provider: worker_route.provider,
+                model: if model.trim() != "" { model } else { worker_route.model },
+                base_url: if worker_route.base_url.trim() != "" { worker_route.base_url } else { api_url },
+                api_key_env: worker_route.api_key_env,
+                billing_mode: worker_route.billing_mode,
+                cli_bin: worker_route.cli_bin,
+                max_tokens: if max_output_tokens > 0 { max_output_tokens } else { worker_route.max_tokens },
+                timeout_ms: if worker_route.timeout_ms > 0 { worker_route.timeout_ms } else { 90000 }
+            )
+        } else {
+            ModelRoute(
                 name: task.id,
-                protocol: task_proto,
+                protocol: normalize_protocol("", api_url),
                 provider: inferred_r.provider,
                 model: model,
                 base_url: api_url,
@@ -3794,12 +3900,18 @@ priv fn team_worker_loop(
                 max_tokens: max_output_tokens,
                 timeout_ms: 90000
             )
+        }
+        let task_proto = normalize_protocol(eff_worker_route.protocol, eff_worker_route.base_url)
+        let eff_worker_key = resolve_route_api_key_override(eff_worker_route, api_key)
+        let run_via_route = use_route_adapters or task_proto == "openai_responses" or task_proto == "gemini" or task_proto == "cli_bridge"
+        let mut run_res: Result<RunResult, str> = Err("uninit")
+        if run_via_route {
             let empty_h: [CanonicalMessage] = []
             match run_agent_worker_route(
                 task.id,
                 worker_id,
-                task_route,
-                api_key,
+                eff_worker_route,
+                eff_worker_key,
                 wt_path,
                 eff_base_sha,
                 task.owned_files,
@@ -3849,7 +3961,7 @@ priv fn team_worker_loop(
         let mut rep = WorkerTaskReport(
             task_id: task.id,
             worker_id: worker_id,
-            model: model,
+            model: eff_worker_route.model,
             status: "failed",
             turns: 0,
             cost_micro_usd: 0,
@@ -3873,7 +3985,9 @@ priv fn team_worker_loop(
             best_checkpoint_sha: "",
             peer_review_verdict: "",
             peer_review_cycles: 0,
-            resumed_from: resumed_from
+            resumed_from: resumed_from,
+            pricing_known: true,
+            unknown_cost_turns: 0
         )
 
         let mut ready_to_merge = false
@@ -3899,6 +4013,8 @@ priv fn team_worker_loop(
                 rep.best_turn = rr.best_turn
                 rep.best_test_pass_count = rr.best_test_pass_count
                 rep.best_checkpoint_sha = rr.best_checkpoint_sha
+                rep.pricing_known = rr.pricing_known
+                rep.unknown_cost_turns = rr.unknown_cost_turns
                 if rr.status == "submitted" or rr.status == "completed" {
                     let (cm_ready, cm_phase, cm_err) = commit_worker_changes(
                         wt_path,
@@ -3949,16 +4065,17 @@ priv fn team_worker_loop(
             let max_review_cycles: i64 = 2
             let mut cycle: i64 = 1
             let contract_text = if job.contract_summary != "" { job.contract_summary } else { task.prompt }
+            let eff_rev_route = if reviewer_route.model.trim() != "" { reviewer_route } else { eff_worker_route }
+            let eff_rev_key = resolve_route_api_key_override(eff_rev_route, api_key)
             while cycle <= max_review_cycles {
                 watchdog_update_worker(wd, worker_id, task.id, "peer_review", rep.turns, rep.accepted_mutations, rep.cost_micro_usd, now_ms())
                 rep.peer_review_cycles = cycle
-                match run_peer_review_check(
+                match run_peer_review_check_route(
                     task.id,
                     worker_id,
                     cycle,
-                    api_url,
-                    api_key,
-                    model,
+                    eff_rev_route,
+                    eff_rev_key,
                     wt_path,
                     eff_base_sha,
                     contract_text,
@@ -3976,8 +4093,12 @@ priv fn team_worker_loop(
                         break
                     }
                     Ok(rv_tup) {
-                        let (verdict, rev_cost) = rv_tup
+                        let (verdict, rev_cost, rev_known) = rv_tup
                         rep.cost_micro_usd = rep.cost_micro_usd + rev_cost
+                        if not rev_known {
+                            rep.pricing_known = false
+                            rep.unknown_cost_turns += 1
+                        }
                         rep.peer_review_verdict = verdict.verdict
                         if verdict.approve {
                             break
@@ -3990,26 +4111,56 @@ priv fn team_worker_loop(
                         }
                         let rem_turns = clamp(max(eff_turns - rep.turns, 4), 2, 6)
                         let fix_prompt = build_worker_task_prompt(task, verify_cmd) + "\n\n" + format_review_feedback_prompt(cycle, verdict)
-                        match run_agent_worker_wd(
-                            task.id,
-                            worker_id,
-                            api_url,
-                            api_key,
-                            model,
-                            wt_path,
-                            eff_base_sha,
-                            task.owned_files,
-                            task.allow_noop,
-                            true,
-                            fix_prompt,
-                            rem_turns,
-                            max_output_tokens,
-                            budget_wait_ms,
-                            true,
-                            coord,
-                            wd,
-                            trace_handle
-                        ) {
+                        let mut fix_res: Result<RunResult, str> = Err("uninit")
+                        if run_via_route {
+                            let empty_fh: [CanonicalMessage] = []
+                            match run_agent_worker_route(
+                                task.id,
+                                worker_id,
+                                eff_worker_route,
+                                eff_worker_key,
+                                wt_path,
+                                eff_base_sha,
+                                task.owned_files,
+                                task.allow_noop,
+                                true,
+                                false,
+                                verify_cmd,
+                                1,
+                                fix_prompt,
+                                empty_fh,
+                                rem_turns,
+                                75,
+                                coord,
+                                wd,
+                                trace_handle
+                            ) {
+                                Ok(pair) => fix_res = Ok(pair.0)
+                                Err(e) => fix_res = Err(e)
+                            }
+                        } else {
+                            fix_res = run_agent_worker_wd(
+                                task.id,
+                                worker_id,
+                                api_url,
+                                api_key,
+                                model,
+                                wt_path,
+                                eff_base_sha,
+                                task.owned_files,
+                                task.allow_noop,
+                                true,
+                                fix_prompt,
+                                rem_turns,
+                                max_output_tokens,
+                                budget_wait_ms,
+                                true,
+                                coord,
+                                wd,
+                                trace_handle
+                            )
+                        }
+                        match fix_res {
                             Err(fe) {
                                 ready_to_merge = false
                                 commit_failure_phase = "peer_review_fix_error"
@@ -4022,6 +4173,10 @@ priv fn team_worker_loop(
                                 rep.overrun_micro_usd = rep.overrun_micro_usd + frr.overrun_micro_usd
                                 rep.forfeited_micro_usd = rep.forfeited_micro_usd + frr.forfeited_micro_usd
                                 rep.accepted_mutations = rep.accepted_mutations + frr.accepted_mutations
+                                if not frr.pricing_known {
+                                    rep.pricing_known = false
+                                }
+                                rep.unknown_cost_turns = rep.unknown_cost_turns + frr.unknown_cost_turns
                                 if frr.best_test_pass_count > rep.best_test_pass_count {
                                     rep.best_test_pass_count = frr.best_test_pass_count
                                     rep.best_turn = rep.turns
@@ -4164,6 +4319,16 @@ priv fn team_worker_loop(
                                             }
                                         }
                                         if verify_passed {
+                                            match check_integration_worktree_clean(wp) {
+                                                Ok(_) {}
+                                                Err(de) {
+                                                    verify_passed = false
+                                                    failure_phase = "dirty_after_verify"
+                                                    rep.error_msg = de
+                                                }
+                                            }
+                                        }
+                                        if verify_passed {
                                             let mut prev_or = empty_oracle_report()
                                             lock oracle_mu as cur_or {
                                                 prev_or = cur_or
@@ -4180,10 +4345,14 @@ priv fn team_worker_loop(
                                                     let accepted = oracle_accept_merge(
                                                         max(prev_or.score, 0),
                                                         max(new_or.score, 0),
+                                                        max(prev_or.total, 0),
+                                                        max(new_or.total, 0),
                                                         max(prev_or.zero_loss, 0),
                                                         max(new_or.zero_loss, 0),
                                                         max(prev_or.holdout_score, 0),
                                                         max(new_or.holdout_score, 0),
+                                                        max(prev_or.holdout_total, 0),
+                                                        max(new_or.holdout_total, 0),
                                                         max(regressed, 0)
                                                     )
                                                     trace_emit_oracle_eval(
@@ -4208,7 +4377,9 @@ priv fn team_worker_loop(
                                                                 merge_ok = true
                                                             }
                                                             Err(pe) {
-                                                                if pe.starts_with("base_dirty") {
+                                                                if pe.starts_with("dirty_after_verify") {
+                                                                    failure_phase = "dirty_after_verify"
+                                                                } else if pe.starts_with("base_dirty") {
                                                                     failure_phase = "base_dirty"
                                                                 } else if pe.starts_with("base_moved") {
                                                                     failure_phase = "base_moved"
@@ -4220,7 +4391,9 @@ priv fn team_worker_loop(
                                                         }
                                                     } else {
                                                         failure_phase = "oracle_rejected"
-                                                        let why = if regressed > 0 {
+                                                        let why = if new_or.total < prev_or.total or new_or.holdout_total < prev_or.holdout_total {
+                                                            f"denominator_shrunk: total={prev_or.total}->{new_or.total} holdout_total={prev_or.holdout_total}->{new_or.holdout_total}"
+                                                        } else if regressed > 0 {
                                                             f"regression_detected: regressed={regressed} score={prev_or.score}->{new_or.score}"
                                                         } else if new_or.holdout_score < prev_or.holdout_score {
                                                             f"holdout_regressed: {prev_or.holdout_score}->{new_or.holdout_score}"
@@ -4514,6 +4687,7 @@ priv fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         s_i += 1
     }
 
+    let team_route = default_single_route(api_url, "", cli_model)
     scope {
         spawn watchdog_ticker_loop(wd, trace_handle, eff_watchdog_ms)
         let mut w_i: i64 = 0
@@ -4527,6 +4701,9 @@ priv fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
                 base_sha,
                 api_url,
                 api_key,
+                team_route,
+                team_route,
+                false,
                 max_turns_per_worker,
                 eff_max_tokens,
                 eff_budget_wait_ms,
@@ -4613,12 +4790,12 @@ priv fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
     return Ok(0)
 }
 
-fn run_repair_core(
+fn run_repair_core_with_routes(
     repo_dir: str,
     oracle_cmd: str,
-    api_url: str,
+    worker_route: ModelRoute,
+    reviewer_route: ModelRoute,
     api_key: str,
-    model: str,
     max_waves: i64,
     max_workers: i64,
     max_provider: i64,
@@ -4637,6 +4814,8 @@ fn run_repair_core(
         return Err("repair: --max-waves, --workers, and --max-turns must be > 0")
     }
 
+    let api_url = worker_route.base_url
+    let model = worker_route.model
     let eff_provider = if max_provider > 0 { max_provider } else { max_workers }
     let eff_builds = if max_builds > 0 { max_builds } else { 2 }
     let eff_verify = if verify_cmd.trim() != "" { verify_cmd.trim() } else { auto_detect_verify_cmd(repo_dir) }
@@ -4674,6 +4853,8 @@ fn run_repair_core(
     let mut waves_run: i64 = 0
     let mut stop_reason = "max_waves_reached"
     let mut total_preserved: i64 = 0
+    let mut all_pricing_known = true
+    let mut total_unknown_cost_turns: i64 = 0
 
     let mut wave: i64 = 1
     while wave <= max_waves {
@@ -4772,6 +4953,9 @@ fn run_repair_core(
                     wave_base_sha,
                     api_url,
                     api_key,
+                    worker_route,
+                    reviewer_route,
+                    true,
                     max_turns,
                     max_tokens,
                     budget_wait_ms,
@@ -4799,6 +4983,10 @@ fn run_repair_core(
         let mut ri: i64 = 0
         while ri < n_clusters {
             let rep = recv(report_ch)
+            if not rep.pricing_known {
+                all_pricing_known = false
+            }
+            total_unknown_cost_turns += rep.unknown_cost_turns
             if rep.merge_ok {
                 wave_merged += 1
             } else {
@@ -4889,8 +5077,65 @@ fn run_repair_core(
         watchdog_alerts: wd_snap.total_alerts,
         preserved_worktrees_root: preserved_root,
         trace_path: trace_path,
+        pricing_known: all_pricing_known,
+        unknown_cost_turns: total_unknown_cost_turns,
         waves: waves_summaries
     ))
+}
+
+fn run_repair_core(
+    repo_dir: str,
+    oracle_cmd: str,
+    api_url: str,
+    api_key: str,
+    model: str,
+    max_waves: i64,
+    max_workers: i64,
+    max_provider: i64,
+    max_builds: i64,
+    max_turns: i64,
+    max_tokens: i64,
+    budget_micro: i64,
+    budget_wait_ms: i64,
+    peer_review_enabled: bool,
+    watchdog_ms: i64,
+    provider_ignore: [str],
+    verify_cmd: str,
+    trace_path: str
+) -> Result<RepairRunSummary, str> needs { io, fs, net, exec, env, clock, async, rand } {
+    let base_r = default_single_route(api_url, "", model)
+    let worker_r = ModelRoute(
+        name: base_r.name,
+        protocol: base_r.protocol,
+        provider: base_r.provider,
+        model: model,
+        base_url: api_url,
+        api_key_env: base_r.api_key_env,
+        billing_mode: base_r.billing_mode,
+        cli_bin: base_r.cli_bin,
+        max_tokens: if max_tokens > 0 { max_tokens } else { base_r.max_tokens },
+        timeout_ms: base_r.timeout_ms
+    )
+    return run_repair_core_with_routes(
+        repo_dir,
+        oracle_cmd,
+        worker_r,
+        worker_r,
+        api_key,
+        max_waves,
+        max_workers,
+        max_provider,
+        max_builds,
+        max_turns,
+        max_tokens,
+        budget_micro,
+        budget_wait_ms,
+        peer_review_enabled,
+        watchdog_ms,
+        provider_ignore,
+        verify_cmd,
+        trace_path
+    )
 }
 
 priv fn cmd_repair(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async, rand } {
@@ -5192,7 +5437,7 @@ fn cmd_demo_mock() -> Result<i64, str> needs { io, fs, net, exec, env, clock, as
     return Ok(0)
 }
 
-priv fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async } {
+fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async } {
     let mut api_url = "https://api.anthropic.com/v1/messages"
     let mut api_key = ""
     let mut model = "claude-sonnet-4-20250514"
@@ -5278,7 +5523,8 @@ priv fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env,
 
     let eff_task = if resume_worktree != "" { task + build_resume_context(workdir) } else { task }
     let t0 = now_ms()
-    let coord = coordinator_new(budget_cents, max(max_turns * 2, 1), 1, 1, 1)?
+    let budget_micro = max(budget_cents, 0) * 10000
+    let coord = coordinator_new(budget_micro, max(max_turns * 2, 1), 1, 1, 1)?
     let wd = watchdog_new(t0, 1, provider_ignore, 90000, 180000)
     let trace_handle = trace_new(trace_path, t0)?
     let no_owned: [str] = []
@@ -5291,13 +5537,13 @@ priv fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env,
         workdir,
         "",
         no_owned,
-        true,
+        false,
         false,
         eff_task,
         max_turns,
         16384,
         budget_wait_ms,
-        false,
+        true,
         coord,
         wd,
         trace_handle
@@ -5476,6 +5722,8 @@ priv fn run_delegate_pool_worker(
     base_branch: str,
     base_sha: str,
     route: ModelRoute,
+    review_enabled: bool,
+    reviewer_route: ModelRoute,
     api_key_override: str,
     verify_cmd: str,
     max_turns: i64,
@@ -5581,18 +5829,56 @@ priv fn run_delegate_pool_worker(
                         trace_handle
                     )
                     if cm_ok {
-                        let _ = coord_acquire_refinery(coord)
-                        let iso = integrate_branch_isolated(repo_dir, base_branch, branch, spec_task_id, verify_cmd, 60000)
-                        match iso {
-                            Ok(ir) {
-                                ok_merge = ir.ok
-                                note = if ir.ok { rr.submission } else { ir.error_msg }
-                            }
-                            Err(e) {
-                                note = e
+                        let mut review_ok = true
+                        if review_enabled {
+                            let eff_rev_key = resolve_route_api_key_override(reviewer_route, api_key_override)
+                            match run_peer_review_check_route(
+                                spec_task_id,
+                                f"delegate-rev-p{pool_idx}-{idx}",
+                                1,
+                                reviewer_route,
+                                eff_rev_key,
+                                wt_path,
+                                base_sha,
+                                spec_prompt,
+                                owned_files,
+                                30000,
+                                coord,
+                                wd,
+                                trace_handle
+                            ) {
+                                Ok(rvt) {
+                                    let (verdict, rcost, rknown) = rvt
+                                    sub_turns += 1
+                                    sub_cost += rcost
+                                    if not rknown {
+                                        sub_unk += 1
+                                    }
+                                    if not verdict.approve {
+                                        review_ok = false
+                                        note = f"peer_review_rejected: {verdict.verdict}: {verdict.reason}"
+                                    }
+                                }
+                                Err(rerr) {
+                                    review_ok = false
+                                    note = f"peer_review_error: {rerr}"
+                                }
                             }
                         }
-                        coord_release_refinery(coord, ok_merge)
+                        if review_ok {
+                            let _ = coord_acquire_refinery(coord)
+                            let iso = integrate_branch_isolated(repo_dir, base_branch, branch, spec_task_id, verify_cmd, 60000)
+                            match iso {
+                                Ok(ir) {
+                                    ok_merge = ir.ok
+                                    note = if ir.ok { rr.submission } else { ir.error_msg }
+                                }
+                                Err(e) {
+                                    note = e
+                                }
+                            }
+                            coord_release_refinery(coord, ok_merge)
+                        }
                     } else {
                         note = cm_err
                     }
@@ -5621,6 +5907,8 @@ priv fn execute_delegate_tool(
     repo_dir: str,
     input_json: str,
     route: ModelRoute,
+    review_enabled: bool,
+    reviewer_route: ModelRoute,
     api_key_override: str,
     verify_cmd: str,
     max_workers: i64,
@@ -5668,6 +5956,8 @@ priv fn execute_delegate_tool(
                 base_branch,
                 base_sha,
                 route,
+                review_enabled,
+                reviewer_route,
                 api_key_override,
                 verify_cmd,
                 10,
@@ -5715,6 +6005,8 @@ fn run_agent_worker_route_with_jobs(
     task_id: str,
     worker_id: str,
     route: ModelRoute,
+    review_enabled: bool,
+    reviewer_route: ModelRoute,
     api_key_override: str,
     workdir: str,
     base_sha: str,
@@ -5831,17 +6123,23 @@ fn run_agent_worker_route_with_jobs(
         watchdog_update_worker(wd, worker_id, task_id, "llm", turns_done, accepted_mutations, total_cost_micro, now_ms())
 
         let serial_msgs = route_canonical_messages_to_compact_json(history)
-        if needs_compaction(serial_msgs, compact_cfg) {
-            let comp = compact_messages(serial_msgs, compact_cfg)
-            if comp.compacted {
-                history = compact_json_to_canonical_messages(comp.messages_json)
-                trace_emit_watchdog_alert(
-                    trace_handle,
-                    task_id,
-                    worker_id,
-                    "context_compaction",
-                    f"dropped={comp.dropped_count} tokens={comp.tokens_before}->{comp.tokens_after}"
-                )
+        match compact_messages_strict(serial_msgs, compact_cfg) {
+            Ok(comp) {
+                if comp.compacted {
+                    history = compact_json_to_canonical_messages(comp.messages_json)
+                    trace_emit_watchdog_alert(
+                        trace_handle,
+                        task_id,
+                        worker_id,
+                        "context_compaction",
+                        f"dropped={comp.dropped_count} tokens={comp.tokens_before}->{comp.tokens_after}"
+                    )
+                }
+            }
+            Err(ce) {
+                trace_emit_watchdog_alert(trace_handle, task_id, worker_id, "context_limit_exceeded", ce)
+                status = ce
+                break
             }
         }
 
@@ -6183,7 +6481,7 @@ fn run_agent_worker_route_with_jobs(
                 if tc.name == "delegate" {
                     let dt0 = now_ms()
                     let dres = if allow_delegate {
-                        execute_delegate_tool(workdir, tc.input_json, route, api_key_override, verify_cmd, max_workers, compact_trigger_pct, coord, wd, trace_handle)
+                        execute_delegate_tool(workdir, tc.input_json, route, review_enabled, reviewer_route, api_key_override, verify_cmd, max_workers, compact_trigger_pct, coord, wd, trace_handle)
                     } else {
                         Err("delegate: delegation is disabled in direct or single-worker mode")
                     }
@@ -6520,6 +6818,8 @@ fn run_agent_worker_route(
         task_id,
         worker_id,
         route,
+        false,
+        route,
         api_key_override,
         workdir,
         base_sha,
@@ -6837,10 +7137,14 @@ fn execute_session_prompt_ex(
     }
 
     let allow_delegate = is_git and (mode == SessionMode.PlanFirst or mode == SessionMode.Swarm) and eff_workers > 1
+    let review_enabled = cfg.roles.reviewer.trim() != ""
+    let reviewer_route = if review_enabled { resolve_role_route(cfg, "reviewer", "") } else { route }
     let (rr, history_out) = run_agent_worker_route_with_jobs(
         sid,
         "worker-1",
         route,
+        review_enabled,
+        reviewer_route,
         api_key_override,
         repo_dir,
         base_sha,
@@ -6876,14 +7180,14 @@ fn execute_session_prompt_ex(
 
     let mut review_rejected = false
     let mut review_note = ""
-    if worker_ok and not verify_blocked and is_git and workspace_mutated and cfg.roles.reviewer.trim() != "" {
-        let reviewer_route = resolve_role_route(cfg, "reviewer", "")
+    if worker_ok and not verify_blocked and is_git and workspace_mutated and review_enabled and rr.delegated_tasks_total == 0 {
+        let eff_rev_key = resolve_route_api_key_override(reviewer_route, api_key_override)
         match run_peer_review_check_route(
             sid,
             "reviewer-1",
             1,
             reviewer_route,
-            api_key_override,
+            eff_rev_key,
             repo_dir,
             base_sha,
             prompt,
@@ -7009,12 +7313,18 @@ priv fn cmd_session(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, 
             }
         }
         let empty_ign: [str] = []
-        let rsum = run_repair_core(
+        let peer_rev_on = cfg.roles.reviewer.trim() != ""
+        let rev_route = if peer_rev_on {
+            resolve_role_route(cfg, "reviewer", "")
+        } else {
+            route
+        }
+        let rsum = run_repair_core_with_routes(
             intent.repo_dir,
             intent.oracle_cmd,
-            route.base_url,
+            route,
+            rev_route,
             eff_key,
-            route.model,
             3,
             eff_workers,
             eff_workers,
@@ -7023,7 +7333,7 @@ priv fn cmd_session(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, 
             if route.max_tokens > 0 { route.max_tokens } else { 16384 },
             eff_budget,
             30000,
-            cfg.roles.reviewer.trim() != "",
+            peer_rev_on,
             15000,
             empty_ign,
             verify_override,
@@ -7038,8 +7348,8 @@ priv fn cmd_session(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, 
             tasks_total: rsum.total,
             tasks_merged: rsum.final_score,
             cost_micro_usd: rsum.total_cost_micro_usd,
-            pricing_known: true,
-            unknown_cost_turns: 0,
+            pricing_known: rsum.pricing_known,
+            unknown_cost_turns: rsum.unknown_cost_turns,
             verify_status: rsum.stop_reason,
             summary: f"repair score={rsum.final_score}/{rsum.total} holdout={rsum.final_holdout_score}/{rsum.holdout_total}"
         )
@@ -7093,7 +7403,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
     let vplan = discover_verify_plan(intent.repo_dir, verify_override)
     let eff_workers = if intent.workers_explicit { intent.max_workers } else { max(cfg.max_workers, 1) }
     let eff_budget = if intent.budget_explicit { intent.budget_micro_usd } else { cfg.budget_micro_usd }
-    print(f"mage v0.3.1 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.3.2 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
     let mut last_status = "idle"
@@ -7171,7 +7481,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
 }
 
 fn usage() needs { io } {
-    print("mage v0.3.1 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.3.2 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
