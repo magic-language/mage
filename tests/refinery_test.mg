@@ -899,3 +899,140 @@ test "cleanup preserves an ignored write made after quarantine rename" with fs, 
     assert cleanup_integration_worktree(iw)? == ""
     assert not fs_exists(iw.worktree_path)?
 }
+
+priv fn t_run_refinery_shim(test_name: str, command: str, script: str) -> Result<void, str> needs { fs, exec, rand, env } {
+    let dir = f"/tmp/mage_refinery_shim_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    let mut env_map: Map<str, str> = {}
+    let (which_rc, real, which_err) = exec_run_ex("sh", ["-c", "command -v \"$1\"", "sh", command], "", env_map, "", 1000)?
+    if which_rc != 0 {
+        return Err(which_err)
+    }
+    fs_write_text(f"{dir}/{command}", f"#!/bin/sh\n{script}\nexec \"$MAGE_REFINERY_REAL_COMMAND\" \"$@\"\n")?
+    let (chmod_rc, _, chmod_err) = exec_run_ex("chmod", ["+x", f"{dir}/{command}"], "", env_map, "", 1000)?
+    if chmod_rc != 0 {
+        return Err(chmod_err)
+    }
+    let path = env_get("PATH").unwrap_or("/usr/bin:/bin")
+    env_map.set("PATH", f"{dir}:{path}")
+    env_map.set("MAGE_REFINERY_REAL_COMMAND", real.trim())
+    env_map.set("MAGE_REFINERY_TEST_SHIM", test_name)
+    let (rc, out, err) = exec_run_ex("/home/ubuntu/.t3/projects/exp-lab/magic/target/release/magic", ["test", "tests/refinery_test.mg", "-k", test_name], "", env_map, "", 9000)?
+    let empty_env: Map<str, str> = {}
+    let _ = exec_run_ex("rm", ["-rf", "--", dir], "", empty_env, "", 1000)?
+    if rc != 0 or not out.contains("1 passed, 0 failed") {
+        return Err(f"shim regression failed(rc={rc}): {out} {err}")
+    }
+    return Ok()
+}
+
+priv fn t_commit_cleanup_files(dir: str) -> Result<void, str> needs { fs, exec } {
+    fs_mkdir_all(f"{dir}/nested/deep")?
+    fs_write_text(f"{dir}/val.txt", "original\n")?
+    fs_write_text(f"{dir}/nested/deep/other.txt", "nested data\n")?
+    let _ = tgit_ok(dir, ["add", "val.txt", "nested"], 10000)?
+    let _ = tgit_ok(dir, ["commit", "-m", "track cleanup fixtures"], 10000)?
+    return Ok()
+}
+
+test "quarantine inventories preserve a tracked write and all parked files" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "quarantine inventories preserve a tracked write and all parked files"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "git", "case $PWD in\n  *.cleanup_*) if [ \"$1\" = ls-files ] && [ \"$2\" = -v ]; then printf 'concurrent\\n' > val.txt || exit 1; fi;;\nesac")?
+    } else {
+        let dir = f"/tmp/mage_test_rf_tracked_late_{rand_u64()}"
+        init_test_repo(dir)?
+        t_commit_cleanup_files(dir)?
+        let iw = create_integration_worktree(dir, "master", "tracked_late")?
+        let note = cleanup_integration_worktree(iw)?
+        assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
+        assert note.contains("modified_tracked_file_detected")
+        assert fs_read_text(f"{iw.worktree_path}/val.txt")? == "concurrent\n"
+        assert fs_read_text(f"{iw.worktree_path}/base.txt")? == "base\n"
+        assert fs_read_text(f"{iw.worktree_path}/nested/deep/other.txt")? == "nested data\n"
+        assert tgit_ok(iw.worktree_path, ["rev-parse", "HEAD"], 10000)? == iw.base_sha
+    }
+}
+
+test "quarantine root rmdir failure restores every tracked file and git pointer" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "quarantine root rmdir failure restores every tracked file and git pointer"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "rmdir", "case $2 in\n  *.cleanup_??????????) printf 'late\\n' > \"$2/late.txt\" || exit 1;;\nesac")?
+    } else {
+        let dir = f"/tmp/mage_test_rf_rmdir_late_{rand_u64()}"
+        init_test_repo(dir)?
+        t_commit_cleanup_files(dir)?
+        let iw = create_integration_worktree(dir, "master", "rmdir_late")?
+        let note = cleanup_integration_worktree(iw)?
+        assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
+        assert note.contains("rmdir_nonempty")
+        assert fs_read_text(f"{iw.worktree_path}/late.txt")? == "late\n"
+        assert fs_read_text(f"{iw.worktree_path}/val.txt")? == "original\n"
+        assert fs_read_text(f"{iw.worktree_path}/base.txt")? == "base\n"
+        assert fs_read_text(f"{iw.worktree_path}/nested/deep/other.txt")? == "nested data\n"
+        assert tgit_ok(iw.worktree_path, ["rev-parse", "HEAD"], 10000)? == iw.base_sha
+    }
+}
+
+test "promotion refuses a foreign index lock created at merge entry" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "promotion refuses a foreign index lock created at merge entry"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "git", "if [ \"$1\" = merge ] && [ \"$2\" = --ff-only ]; then (set -C; printf 'foreign lock\\n' > .git/index.lock) || exit 1; fi")?
+    } else {
+        let dir = f"/tmp/mage_test_rf_foreign_index_{rand_u64()}"
+        init_test_repo(dir)?
+        let before = tgit_ok(dir, ["rev-parse", "HEAD"], 10000)?
+        let res = integrate_branch_isolated(dir, "master", "worker", "foreign_index", "true", 10000)?
+        assert not res.ok
+        assert res.error_msg.starts_with("promotion_blocked_lock_exists:")
+        assert fs_read_text(f"{dir}/.git/index.lock")? == "foreign lock\n"
+        assert tgit_ok(dir, ["rev-parse", "HEAD"], 10000)? == before
+        assert tgit_ok(dir, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"], 10000)? == ""
+        assert not fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+    }
+}
+
+test "promotion timeout preserves an edit made during the prepared transaction" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_concurrent_transaction_{rand_u64()}"
+    init_test_repo(dir)?
+    t_commit_cleanup_files(dir)?
+    let _ = tgit_ok(dir, ["checkout", "worker"], 10000)?
+    let _ = tgit_ok(dir, ["merge", "--no-edit", "master"], 10000)?
+    fs_write_text(f"{dir}/val.txt", "worker version\n")?
+    let _ = tgit_ok(dir, ["commit", "-am", "modify val"], 10000)?
+    let _ = tgit_ok(dir, ["checkout", "master"], 10000)?
+    let before = tgit_ok(dir, ["rev-parse", "HEAD"], 10000)?
+    let hook = f"{dir}/.git/hooks/reference-transaction"
+    fs_write_text(hook, f"#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read -r old new ref; do\n  [ \"$ref\" = refs/heads/master ] || continue\n  [ \"$(cat '{dir}/val.txt')\" = 'worker version' ] || exit 1\n  printf 'concurrent\\n' > '{dir}/val.txt'\n  touch '{dir}/.git/transaction-started'\n  sleep 4\n  touch '{dir}/.git/transaction-finished'\ndone\n")?
+    let env_map: Map<str, str> = {}
+    let (rc, _, _) = exec_run_ex("chmod", ["+x", hook], dir, env_map, "", 1000)?
+    assert rc == 0
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "concurrent_transaction", "true", 10000, [], true, now_ms() + 2000)?
+    assert not res.ok
+    assert res.error_msg.starts_with("promotion_uncertain: concurrent_base_edit_preserved")
+    assert fs_exists(f"{dir}/.git/transaction-started")?
+    assert not fs_exists(f"{dir}/.git/transaction-finished")?
+    assert fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+    assert fs_read_text(f"{dir}/val.txt")? == "concurrent\n"
+    assert tgit_ok(dir, ["rev-parse", "HEAD"], 10000)? == before
+}
+
+test "post promotion rev parse is bounded by the hard deadline" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "post promotion rev parse is bounded by the hard deadline"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "git", "if [ \"$1\" = merge ] && [ \"$2\" = --ff-only ]; then\n  \"$MAGE_REFINERY_REAL_COMMAND\" \"$@\" || exit $?\n  touch .git/promotion-finished\n  exit 0\nfi\nif [ \"$1\" = rev-parse ] && [ -f .git/promotion-finished ]; then\n  touch .git/post-verify-started\n  sleep 4\n  touch .git/post-verify-finished\nfi")?
+    } else {
+        let dir = f"/tmp/mage_test_rf_slow_post_verify_{rand_u64()}"
+        init_test_repo(dir)?
+        let start = now_ms()
+        let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_post_verify", "true", 10000, [], true, start + 2000)?
+        assert not res.ok
+        assert res.failure_phase == "hard_timeout"
+        assert res.error_msg == "hard_timeout: post_promotion_verify_timed_out"
+        assert now_ms() - start < 3200
+        assert fs_exists(f"{dir}/.git/promotion-finished")?
+        assert fs_exists(f"{dir}/.git/post-verify-started")?
+        assert not fs_exists(f"{dir}/.git/post-verify-finished")?
+        assert fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+    }
+}

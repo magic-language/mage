@@ -686,82 +686,164 @@ priv fn rf_promotion_added_paths(cwd: str, mode: str, paths: str) -> Result<str,
         }
         return Ok(sb.to_str())
     }
-    if mode == "unlink" {
-        for p in items {
-            let _ = rf_command("sh", ["-c", "if [ -e \"$1\" ] || [ -L \"$1\" ]; then if [ -f \"$1\" ] || [ -L \"$1\" ]; then rm -f -- \"$1\"; else exit 1; fi; fi", "sh", p], cwd, "")?
-        }
-        return Ok("")
-    }
     if mode == "rmdir" {
         for d in items {
             let env_map: Map<str, str> = {}
-            let _ = exec_run_ex("sh", ["-c", "if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then rmdir -- \"$1\" 2>/dev/null || true; fi", "sh", d], cwd, env_map, "", 10000)?
+            let _ = exec_run_ex("rmdir", ["--", d], cwd, env_map, "", 1000)?
         }
         return Ok("")
     }
     return Err(f"unknown_promotion_path_mode: {mode}")
 }
 
-priv fn rf_promotion_verify(cwd: str, branch_ref: str, sha: str, checked_out: bool, locks: [str]) -> Result<void, str> needs { exec } {
-    let actual = rf_command("git", ["rev-parse", "--verify", branch_ref], cwd, "")?
+priv fn rf_promotion_verify_deadline(cwd: str, branch_ref: str, sha: str, checked_out: bool, locks: [str], hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
+    rf_check_deadline(hard_deadline_ms)?
+    let actual = rf_promotion_git(cwd, ["rev-parse", "--verify", branch_ref], hard_deadline_ms)?
     if actual.trim() != sha {
         return Err(f"unexpected {branch_ref}: {actual.trim()}, expected {sha}")
     }
     if checked_out {
-        let head = rf_command("git", ["symbolic-ref", "HEAD"], cwd, "")?
-        let rev = rf_command("git", ["rev-parse", "--verify", "HEAD"], cwd, "")?
-        let status = rf_command("git", ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"], cwd, "")?
+        let head = rf_promotion_git(cwd, ["symbolic-ref", "HEAD"], hard_deadline_ms)?
+        let rev = rf_promotion_git(cwd, ["rev-parse", "--verify", "HEAD"], hard_deadline_ms)?
+        let status = rf_promotion_git(cwd, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"], hard_deadline_ms)?
         if head.trim() != branch_ref or rev.trim() != sha or status != "" {
             return Err(f"checkout does not match {branch_ref} at {sha}: {rf_clip(status.trim(), 300)}")
         }
     }
+    if locks.len() > 0 {
+        let mut args = ["-c", "for p do if [ -e \"$p\" ] || [ -L \"$p\" ]; then printf '%s' \"$p\"; break; fi; done", "sh"]
+        for p in locks {
+            args.push(p)
+        }
+        let (rc, lock, err) = rf_exec_deadline("sh", args, cwd, 1000, hard_deadline_ms, false)?
+        if rc != 0 or err != "" or lock != "" {
+            return Err(f"lock check failed or lock remains: {lock}{err}")
+        }
+    }
+    return rf_check_deadline(hard_deadline_ms)
+}
+
+priv fn rf_promotion_concurrent_error(added: bool) -> str {
+    if added {
+        return "concurrent_write_to_added_file"
+    }
+    return "concurrent_base_edit_preserved"
+}
+
+priv fn rf_recover_checkout(cwd: str, sha: str, cur_sha: str, merged_sha: str, added: str, modified: str, new_dirs: str, locks: [str]) -> Result<void, str> needs { exec } {
+    let old = rf_tree_blobs(rf_command("git", ["ls-tree", "-r", "-z", cur_sha], cwd, "")?)?
+    let new = rf_tree_blobs(rf_command("git", ["ls-tree", "-r", "-z", merged_sha], cwd, "")?)?
+    let mut paths: [str] = []
+    let mut before: [str] = []
+    let mut after: [str] = []
+    let mut was_added: [bool] = []
+    let mut materialize = StrBuf::new(64)
+    for p in rf_split_nul(f"{added}{modified}") {
+        let base = old.get(p).unwrap_or("")
+        let merged = new.get(p).unwrap_or("")
+        let actual = match rf_file_identity(cwd, cwd, p) {
+            Ok(v) => v
+            Err(_) => return Err(rf_promotion_concurrent_error(base == ""))
+        }
+        if actual != base and actual != merged {
+            return Err(rf_promotion_concurrent_error(base == ""))
+        }
+        let target = if sha == cur_sha { base } else { merged }
+        if target != actual {
+            paths.push(p)
+            before.push(actual)
+            after.push(target)
+            was_added.push(base == "")
+            if target != "" {
+                materialize.push(p)
+                materialize.push_byte(0)
+            }
+        }
+    }
     let lock = rf_promotion_lock(cwd, locks)?
     if lock != "" {
-        return Err(f"lock remains: {lock}")
+        return Err(f"unverified lock preserved: {lock}")
+    }
+    let (index_rc, _, index_err) = rf_git(cwd, ["--no-optional-locks", "diff", "--cached", "--quiet", sha, "--"], 1000)?
+    if index_rc == 1 and index_err == "" {
+        let other = if sha == cur_sha { merged_sha } else { cur_sha }
+        let _ = rf_command("git", ["--no-optional-locks", "diff", "--cached", "--quiet", other, "--"], cwd, "")?
+        let _ = rf_command("git", ["read-tree", "-m", other, sha], cwd, "")?
+    } else if index_rc != 0 or index_err != "" {
+        return Err("recovery_index_not_verified")
+    }
+    if paths.len() == 0 {
+        return Ok()
+    }
+    let raw = rf_command("mktemp", ["-d", "--", f"{cwd}/.mage-promotion-recovery_XXXXXXXXXX"], cwd, "")?
+    let scratch = raw[..raw.len() - 1]
+    match rf_recover_staged_paths(cwd, scratch, paths, before, after, was_added, materialize.to_str()) {
+        Ok(_) {}
+        Err(e) { return Err(f"{e} [preserved recovery_files={scratch}]") }
+    }
+    let _ = rf_command("find", [scratch, "-depth", "-type", "d", "-exec", "rmdir", "--", "{}", ";"], cwd, "")?
+    if sha == cur_sha and new_dirs != "" {
+        let _ = rf_promotion_added_paths(cwd, "rmdir", new_dirs)?
     }
     return Ok()
 }
 
-priv fn rf_restore_promotion_paths(cwd: str, sha: str, paths: str) -> Result<void, str> needs { exec } {
-    if paths != "" {
-        let _ = rf_command("git", ["--literal-pathspecs", "restore", f"--source={sha}", "--staged", "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul"], cwd, paths)?
+priv fn rf_recover_staged_paths(cwd: str, scratch: str, paths: [str], before: [str], after: [str], was_added: [bool], materialize: str) -> Result<void, str> needs { exec } {
+    let restore = f"{scratch}/restore"
+    let parked = f"{scratch}/parked"
+    let _ = rf_command("mkdir", ["--", restore, parked], cwd, "")?
+    if materialize != "" {
+        let _ = rf_command("git", ["checkout-index", f"--prefix={restore}/", "-z", "--stdin"], cwd, materialize)?
+    }
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if after[i] != "" and rf_file_identity(restore, cwd, p)? != after[i] {
+            return Err(f"recovery checkout did not reproduce {p}")
+        }
+        if rf_file_identity(cwd, cwd, p)? != before[i] {
+            return Err(rf_promotion_concurrent_error(was_added[i]))
+        }
+        if before[i] != "" {
+            let moved = rf_move_quarantine_file(cwd, parked, p)
+            let staged = rf_file_identity(parked, cwd, p)
+            if moved.is_err() or staged.is_err() or staged.unwrap_or("") != before[i] {
+                let _ = rf_move_quarantine_file(parked, cwd, p)
+                return Err(rf_promotion_concurrent_error(was_added[i]))
+            }
+        }
+        if after[i] != "" {
+            match rf_move_quarantine_file(restore, cwd, p) {
+                Ok(_) {}
+                Err(_) { return Err(rf_promotion_concurrent_error(was_added[i])) }
+            }
+        }
+    }
+    for i in 0..paths.len() {
+        if before[i] != "" {
+            if rf_file_identity(parked, cwd, paths[i])? != before[i] {
+                return Err(rf_promotion_concurrent_error(was_added[i]))
+            }
+            let _ = rf_command("unlink", ["--", paths[i]], parked, "")?
+        }
     }
     return Ok()
 }
 
-priv fn rf_recover_promotion(cwd: str, branch_ref: str, cur_sha: str, merged_sha: str, checked_out: bool, locks: [str], added: str, modified: str, new_dirs: str) -> Result<bool, str> needs { exec } {
-    let actual = rf_command("git", ["rev-parse", "--verify", branch_ref], cwd, "")?
+priv fn rf_recover_promotion(cwd: str, branch_ref: str, cur_sha: str, merged_sha: str, checked_out: bool, locks: [str], added: str, modified: str, new_dirs: str) -> Result<void, str> needs { clock, exec } {
+    let verify_deadline = now_ms() + 300
+    let actual = rf_promotion_git(cwd, ["rev-parse", "--verify", branch_ref], verify_deadline)?
     let sha = actual.trim()
     if sha != cur_sha and sha != merged_sha {
         return Err(f"unexpected {branch_ref}: {sha}")
     }
     if checked_out {
-        let head = rf_command("git", ["symbolic-ref", "HEAD"], cwd, "")?
+        let head = rf_promotion_git(cwd, ["symbolic-ref", "HEAD"], verify_deadline)?
         if head.trim() != branch_ref {
             return Err(f"HEAD no longer points at {branch_ref}")
         }
+        rf_recover_checkout(cwd, sha, cur_sha, merged_sha, added, modified, new_dirs, locks)?
     }
-    let mut rm_args = ["-f", "--"]
-    for path in locks {
-        rm_args.push(path)
-    }
-    let _ = rf_command("rm", rm_args, cwd, "")?
-    if checked_out {
-        let _ = rf_command("git", ["-c", "core.hooksPath=/dev/null", "reset", "--mixed", "--no-refresh", sha], cwd, "")?
-        if sha == merged_sha {
-            let _ = rf_command("git", ["checkout-index", "--all", "--force"], cwd, "")?
-        } else {
-            if added != "" {
-                let _ = rf_promotion_added_paths(cwd, "unlink", added)?
-            }
-            if new_dirs != "" {
-                let _ = rf_promotion_added_paths(cwd, "rmdir", new_dirs)?
-            }
-            rf_restore_promotion_paths(cwd, sha, modified)?
-        }
-    }
-    rf_promotion_verify(cwd, branch_ref, sha, checked_out, locks)?
-    return Ok(sha == merged_sha)
+    return rf_promotion_verify_deadline(cwd, branch_ref, sha, checked_out, locks, now_ms() + 300)
 }
 
 priv fn rf_clear_promotion_marker(cwd: str, marker: str) -> Result<void, str> needs { exec } {
@@ -771,11 +853,30 @@ priv fn rf_clear_promotion_marker(cwd: str, marker: str) -> Result<void, str> ne
     }
 }
 
-priv fn rf_verify_refused_promotion(cwd: str, branch_ref: str, cur_sha: str, locks: [str]) -> Result<bool, str> needs { exec } {
-    rf_promotion_verify(cwd, branch_ref, cur_sha, true, locks)?
-    return Ok(false)
+priv fn rf_run_promotion(cwd: str, args: [str], hard_deadline_ms: i64) -> Result<(bool, i64, str, str), str> needs { clock, exec } {
+    let mut budget = 30000
+    if hard_deadline_ms > 0 {
+        budget = min(budget, max(1, hard_deadline_ms - now_ms()))
+    }
+    let term_at = max(1, budget - 150)
+    let mut wrapped = ["-k", "0.1s", f"{term_at}e-3s", "git"]
+    for arg in args {
+        wrapped.push(arg)
+    }
+    let env_map: Map<str, str> = {}
+    match exec_run_ex("timeout", wrapped, cwd, env_map, "", budget) {
+        Ok(t) {
+            let (rc, out, err) = t
+            return Ok((rc == 124 or rc == 137, rc, out, err))
+        }
+        Err(e) {
+            if e == "timeout" {
+                return Ok((true, -1, "", ""))
+            }
+            return Err(e)
+        }
+    }
 }
-
 priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, merged_sha: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
     let branch_ref = f"refs/heads/{iw.base_branch}"
     let cur_sha = iw.base_sha
@@ -835,38 +936,58 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
             return Err(e)
         }
     }
-    let mut failed = "base_verify_failed: git did not leave a verified promotion"
-    let mut refused_overwrite = false
-    match rf_exec_deadline("git", args, cwd, 30000, hard_deadline_ms, true) {
-        Ok(t) {
-            let (rc, out, err) = t
-            if rc != 0 {
-                failed = f"base_ff_failed: {err.trim()} {out.trim()}"
-                refused_overwrite = checked_out and err.contains("would be overwritten by merge")
+    let outcome: Result<(bool, i64, str, str), str> = rf_run_promotion(cwd, args, hard_deadline_ms)
+    let (timed_out, rc, out, err) = match outcome {
+        Ok(t) => t
+        Err(e) => return Err(f"promotion_uncertain: {marker}: {e}")
+    }
+    if timed_out {
+        match rf_recover_promotion(cwd, branch_ref, cur_sha, merged_sha, checked_out, locks, added, modified, new_dirs) {
+            Ok(_) { rf_clear_promotion_marker(cwd, marker)? }
+            Err(e) { return Err(f"promotion_uncertain: {e}; hard_timeout during promotion: {marker}") }
+        }
+        return Err("hard_timeout before promotion")
+    }
+    if rc != 0 {
+        let blocked = err.contains(".lock") or err.contains("File exists") or err.contains("Unable to create")
+        let mut refusal_locks: [str] = []
+        if not blocked {
+            refusal_locks = locks
+        }
+        match rf_promotion_verify_deadline(cwd, branch_ref, cur_sha, checked_out, refusal_locks, hard_deadline_ms) {
+            Ok(_) { rf_clear_promotion_marker(cwd, marker)? }
+            Err(e) {
+                if not blocked {
+                    return Err(f"promotion_uncertain: {marker}: base_ff_failed: {rf_clip(err.trim(), 200)}; {e}")
+                }
             }
         }
-        Err(e) { failed = e }
+        if blocked {
+            return Err(f"promotion_blocked_lock_exists: {rf_clip(err.trim(), 200)}")
+        }
+        return Err(f"base_ff_failed: {err.trim()} {out.trim()}")
     }
-    let mut promoted = false
-    match rf_promotion_verify(cwd, branch_ref, merged_sha, checked_out, locks) {
-        Ok(_) { promoted = true }
-        Err(_) {
-            let recovered: Result<bool, str> = if refused_overwrite {
-                rf_verify_refused_promotion(cwd, branch_ref, cur_sha, locks)
-            } else {
-                rf_recover_promotion(cwd, branch_ref, cur_sha, merged_sha, checked_out, locks, added, modified, new_dirs)
+    let verified: Result<void, str> = rf_promotion_verify_deadline(cwd, branch_ref, merged_sha, checked_out, locks, hard_deadline_ms)
+    match verified {
+        Ok(_) {
+            rf_clear_promotion_marker(cwd, marker)?
+            if rf_check_deadline(hard_deadline_ms).is_err() {
+                return Err("hard_timeout: post_promotion_verify_timed_out")
             }
-            match recovered {
-                Ok(advanced) { promoted = advanced }
-                Err(e) { return Err(f"promotion_uncertain: {marker}: {failed}; recovery failed: {e}") }
+            return Ok()
+        }
+        Err(e) {
+            if e.starts_with("hard_timeout") or rf_check_deadline(hard_deadline_ms).is_err() {
+                let retry_deadline = now_ms() + 300
+                match rf_promotion_verify_deadline(cwd, branch_ref, merged_sha, checked_out, locks, retry_deadline) {
+                    Ok(_) { let _ = rf_exec_deadline("rmdir", ["--", marker], cwd, 300, retry_deadline, false) }
+                    Err(_) {}
+                }
+                return Err("hard_timeout: post_promotion_verify_timed_out")
             }
+            return Err(f"promotion_uncertain: {marker}: base_verify_failed: {e}")
         }
     }
-    rf_clear_promotion_marker(cwd, marker)?
-    if promoted {
-        return Ok()
-    }
-    return Err(failed)
 }
 
 priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
@@ -1041,6 +1162,40 @@ priv fn rf_is_real_dir(cwd: str, rel: str) -> Result<bool, str> needs { exec } {
     return Ok(rc == 0)
 }
 
+priv fn rf_file_identity(cwd: str, git_cwd: str, path: str) -> Result<str, str> needs { exec } {
+    if not rf_safe_rel_path(path) {
+        return Err(f"unsafe_path: {path}")
+    }
+    return rf_command("sh", ["-c", "p=./$1; parents() { [ \"$1\" = . ] && return 0; parents \"${1%/*}\" || return $?; [ ! -L \"$1\" ] || return 1; [ -d \"$1\" ] || { [ ! -e \"$1\" ] && return 2; return 1; }; }; parents \"${p%/*}\"; case $? in 0) ;; 2) exit 0;; *) exit 1;; esac; if [ -L \"$p\" ]; then printf '120000 '; readlink -n -- \"$p\" | git -C \"$2\" hash-object --stdin; elif [ -f \"$p\" ]; then executable=$(find \"$p\" -prune -perm -100 -print) || exit 1; if [ -n \"$executable\" ]; then printf '100755 '; else printf '100644 '; fi; git -C \"$2\" hash-object --no-filters -- \"$3/$1\"; elif [ -e \"$p\" ]; then exit 1; fi", "sh", path, git_cwd, cwd], cwd, "")
+}
+
+priv fn rf_tree_blobs(raw: str) -> Result<Map<str, str>, str> {
+    let mut blobs: Map<str, str> = {}
+    if raw != "" and raw.byte_at(raw.len() - 1) != 0 {
+        return Err("invalid_tree_inventory")
+    }
+    for record in rf_split_nul(raw) {
+        let mut tab = 0
+        while tab < record.len() and record.byte_at(tab) != 9 {
+            tab += 1
+        }
+        if tab == record.len() {
+            return Err("invalid_tree_inventory")
+        }
+        let path = record[tab + 1..]
+        let fields = record[..tab].split(" ")
+        if fields.len() != 3 or fields[1] != "blob" or not rf_safe_rel_path(path) or blobs.contains(path) {
+            return Err("unsupported_tree_entry")
+        }
+        let mode = fields[0]
+        if mode != "100644" and mode != "100755" and mode != "120000" {
+            return Err("unsupported_tree_mode")
+        }
+        blobs.set(path, f"{mode} {fields[2]}\n")
+    }
+    return Ok(blobs)
+}
+
 priv fn rf_collect_quarantine_dirs(root: str, rel: str, top: bool, mut dirs: [str]) -> Result<bool, str> needs { fs, exec } {
     let dir_path = if rel == "" { root } else { f"{root}/{rel}" }
     let entries = match fs_list_dir(dir_path) {
@@ -1063,53 +1218,50 @@ priv fn rf_collect_quarantine_dirs(root: str, rel: str, top: bool, mut dirs: [st
     return Ok(true)
 }
 
-priv fn rf_remove_quarantine(q: str) -> Result<str, str> needs { fs, exec } {
-    let env_map: Map<str, str> = {}
-    let (ptr_rc, _, _) = exec_run_ex("sh", ["-c", "[ -f .git ] && [ ! -L .git ]", "sh"], q, env_map, "", 10000)?
-    if ptr_rc != 0 {
-        return Ok("concurrent_write_detected")
-    }
-    let git_ptr_data = match fs_read_text(f"{q}/.git") {
-        Ok(d) => d
-        Err(_) => return Ok("concurrent_write_detected")
-    }
-    let tracked_raw = match rf_command("git", ["ls-files", "-z"], q, "") {
-        Ok(o) => o
-        Err(_) => return Ok("concurrent_write_detected")
-    }
-    let head_raw = match rf_command("git", ["ls-tree", "-r", "--name-only", "-z", "HEAD"], q, "") {
-        Ok(o) => o
-        Err(_) => return Ok("concurrent_write_detected")
-    }
-    let verbose_raw = match rf_command("git", ["ls-files", "-v", "-z"], q, "") {
-        Ok(o) => o
-        Err(_) => return Ok("concurrent_write_detected")
-    }
-    if (tracked_raw != "" and tracked_raw.byte_at(tracked_raw.len() - 1) != 0) or (head_raw != "" and head_raw.byte_at(head_raw.len() - 1) != 0) or (verbose_raw != "" and verbose_raw.byte_at(verbose_raw.len() - 1) != 0) {
-        return Ok("concurrent_write_detected")
-    }
-    let tracked = rf_split_nul(tracked_raw)
-    let head_files = rf_split_nul(head_raw)
-    let verbose = rf_split_nul(verbose_raw)
-    let s_tracked = rf_sort_str_list(tracked)
-    let s_head = rf_sort_str_list(head_files)
-    if s_tracked.len() != s_head.len() or verbose.len() != tracked.len() {
-        return Ok("concurrent_write_detected")
-    }
-    for i in 0..s_tracked.len() {
-        if s_tracked[i] != s_head[i] {
-            return Ok("concurrent_write_detected")
-        }
-    }
-    for i in 0..tracked.len() {
-        if verbose[i] != f"H {tracked[i]}" or not rf_safe_rel_path(tracked[i]) {
-            return Ok("concurrent_write_detected")
-        }
-    }
+priv fn rf_move_quarantine_file(src: str, dest: str, path: str) -> Result<str, str> needs { exec } {
+    return rf_command("sh", ["-c", "parents() { case $1 in */*) parents \"${1%/*}\" \"$2\" || return 1; [ \"$1\" = . ] && return 0; if [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; then [ \"$2\" = create ] && mkdir -- \"$1\" || return 1; fi; [ -d \"$1\" ] && [ ! -L \"$1\" ];; *) [ -d \"$1\" ] && [ ! -L \"$1\" ];; esac; }; cd -- \"$1\" || exit 1; p=./$3; parents \"${p%/*}\" check || exit 1; [ -L \"$p\" ] || [ -f \"$p\" ] || exit 1; (cd -- \"$2\" && parents \"${p%/*}\" create) || exit 1; mv --no-copy -nT -- \"$p\" \"$2/$3\" && [ ! -e \"$p\" ] && [ ! -L \"$p\" ]", "sh", src, dest, path], "/", "")
+}
+
+priv fn rf_rollback_quarantine(q: str, trash: str, tracked: [str], reason: str) -> Result<str, str> needs { exec } {
+    let mut paths = [".git"]
     for p in tracked {
-        let (u_rc, _, _) = exec_run_ex("sh", ["-c", "if [ -L \"$1\" ] || [ -f \"$1\" ]; then unlink \"$1\"; else exit 1; fi", "sh", p], q, env_map, "", 10000)?
-        if u_rc != 0 {
-            return Ok("concurrent_write_detected")
+        paths.push(p)
+    }
+    for p in paths {
+        let present = rf_command("sh", ["-c", "if [ -e \"$1\" ] || [ -L \"$1\" ]; then printf yes; fi", "sh", p], trash, "")
+        match present {
+            Ok(out) {
+                if out != "" {
+                    let _ = rf_move_quarantine_file(trash, q, p)
+                }
+            }
+            Err(_) {}
+        }
+    }
+    match rf_command("find", [trash, "-depth", "-type", "d", "-exec", "rmdir", "--", "{}", ";"], "/", "") {
+        Ok(_) {}
+        Err(_) {}
+    }
+    match rf_promotion_lock("/", [trash]) {
+        Ok(out) {
+            if out == "" {
+                return Ok(reason)
+            }
+        }
+        Err(_) {}
+    }
+    return Ok(f"{reason} [preserved staged_files={trash}]")
+}
+
+priv fn rf_stage_quarantine(q: str, trash: str, tracked: [str], blobs: Map<str, str>, pointer: str) -> Result<str, str> needs { fs, exec } {
+    for p in tracked {
+        let expected = blobs.get(p).unwrap_or("")
+        if rf_file_identity(q, q, p)? != expected {
+            return Ok("modified_tracked_file_detected")
+        }
+        let _ = rf_move_quarantine_file(q, trash, p)?
+        if rf_file_identity(trash, q, p)? != expected {
+            return Ok("modified_tracked_file_detected")
         }
     }
     let mut dirs: [str] = []
@@ -1117,32 +1269,107 @@ priv fn rf_remove_quarantine(q: str) -> Result<str, str> needs { fs, exec } {
         return Ok("concurrent_write_detected")
     }
     for d in dirs {
-        let (r_rc, _, _) = exec_run_ex("rmdir", ["--", d], q, env_map, "", 10000)?
-        if r_rc != 0 {
-            return Ok("rmdir_nonempty")
+        match rf_command("rmdir", ["--", d], q, "") {
+            Ok(_) {}
+            Err(_) { return Ok("rmdir_nonempty") }
         }
     }
-    let remaining = match fs_list_dir(q) {
-        Ok(xs) => xs
-        Err(_) => return Ok("rmdir_nonempty")
-    }
+    let remaining = fs_list_dir(q)?
     if remaining.len() != 1 or remaining[0] != ".git" {
         return Ok("rmdir_nonempty")
     }
-    let (ptr_chk, _, _) = exec_run_ex("sh", ["-c", "[ -f .git ] && [ ! -L .git ]", "sh"], q, env_map, "", 10000)?
-    if ptr_chk != 0 {
-        return Ok("rmdir_nonempty")
+    let _ = rf_command("sh", ["-c", "[ -f .git ] && [ ! -L .git ]"], q, "")?
+    if fs_read_text(f"{q}/.git")? != pointer {
+        return Ok("concurrent_write_detected")
     }
-    let (un_rc, _, _) = exec_run_ex("unlink", [".git"], q, env_map, "", 10000)?
-    if un_rc != 0 {
-        return Ok("rmdir_nonempty")
+    let _ = rf_move_quarantine_file(q, trash, ".git")?
+    match rf_command("rmdir", ["--", q], "/", "") {
+        Ok(_) { return Ok("") }
+        Err(_) { return Ok("rmdir_nonempty") }
     }
-    let (rm_root_rc, _, _) = exec_run_ex("rmdir", ["--", q], "/tmp", env_map, "", 10000)?
-    if rm_root_rc != 0 {
-        let _ = fs_write_text(f"{q}/.git", git_ptr_data)
-        return Ok("rmdir_nonempty")
+}
+
+priv fn rf_verify_quarantine_trash(trash: str, tracked: [str], blobs: Map<str, str>, pointer: str) -> Result<void, str> needs { fs, exec } {
+    let _ = rf_command("sh", ["-c", "[ -f .git ] && [ ! -L .git ]"], trash, "")?
+    if fs_read_text(f"{trash}/.git")? != pointer {
+        return Err("concurrent_write_detected")
     }
-    return Ok("")
+    for p in tracked {
+        if rf_file_identity(trash, trash, p)? != blobs.get(p).unwrap_or("") {
+            return Err("modified_tracked_file_detected")
+        }
+    }
+    return Ok()
+}
+
+priv fn rf_remove_quarantine(q: str) -> Result<str, str> needs { fs, exec } {
+    let _ = rf_command("sh", ["-c", "[ -f .git ] && [ ! -L .git ]"], q, "")?
+    let pointer = fs_read_text(f"{q}/.git")?
+    let head_raw = rf_command("git", ["ls-tree", "-r", "-z", "HEAD"], q, "")?
+    let blobs = rf_tree_blobs(head_raw)?
+    let tracked_raw = rf_command("git", ["ls-files", "-z"], q, "")?
+    let verbose_raw = rf_command("git", ["ls-files", "-v", "-z"], q, "")?
+    if (tracked_raw != "" and tracked_raw.byte_at(tracked_raw.len() - 1) != 0) or (verbose_raw != "" and verbose_raw.byte_at(verbose_raw.len() - 1) != 0) {
+        return Ok("concurrent_write_detected")
+    }
+    let tracked = rf_split_nul(tracked_raw)
+    let verbose = rf_split_nul(verbose_raw)
+    if tracked.len() != blobs.len() or tracked.len() != verbose.len() {
+        return Ok("concurrent_write_detected")
+    }
+    let mut seen: Set<str> = Set::new()
+    for i in 0..tracked.len() {
+        let p = tracked[i]
+        if verbose[i] != f"H {p}" or not blobs.contains(p) or seen.contains(p) {
+            return Ok("concurrent_write_detected")
+        }
+        seen.insert(p)
+    }
+    let raw = rf_command("mktemp", ["-d", "--", f"{q}.trash_XXXXXXXXXX"], "/", "")?
+    let trash = raw[..raw.len() - 1]
+    match rf_stage_quarantine(q, trash, tracked, blobs, pointer) {
+        Ok(reason) {
+            if reason != "" {
+                return rf_rollback_quarantine(q, trash, tracked, reason)
+            }
+        }
+        Err(_) { return rf_rollback_quarantine(q, trash, tracked, "concurrent_write_detected") }
+    }
+    match rf_verify_quarantine_trash(trash, tracked, blobs, pointer) {
+        Ok(_) {}
+        Err(e) {
+            let _ = rf_command("mkdir", ["--", q], "/", "")
+            return rf_rollback_quarantine(q, trash, tracked, e)
+        }
+    }
+    for p in tracked {
+        match rf_file_identity(trash, trash, p) {
+            Ok(actual) {
+                if actual != blobs.get(p).unwrap_or("") {
+                    return Ok(f"trash_cleanup_failed: modified_tracked_file_detected [preserved staged_files={trash}]")
+                }
+            }
+            Err(e) { return Ok(f"trash_cleanup_failed: {e} [preserved staged_files={trash}]") }
+        }
+        match rf_command("unlink", ["--", p], trash, "") {
+            Ok(_) {}
+            Err(e) { return Ok(f"trash_cleanup_failed: {e} [preserved staged_files={trash}]") }
+        }
+    }
+    match rf_command("unlink", ["--", ".git"], trash, "") {
+        Ok(_) {}
+        Err(e) { return Ok(f"trash_cleanup_failed: {e} [preserved staged_files={trash}]") }
+    }
+    let _ = rf_command("find", [trash, "-depth", "-type", "d", "-exec", "rmdir", "--", "{}", ";"], "/", "")
+    match rf_promotion_lock("/", [trash]) {
+        Ok(out) {
+            if out == "" {
+                return Ok("")
+            }
+        }
+        Err(_) {}
+    }
+    return Ok(f"trash_cleanup_failed [preserved staged_files={trash}]")
 }
 
 priv fn rf_quarantine_integration(iw: IntegrationWorktree) -> Result<str, str> needs { fs, exec } {
@@ -1169,6 +1396,9 @@ priv fn rf_quarantine_integration(iw: IntegrationWorktree) -> Result<str, str> n
     }
     match rf_remove_quarantine(q) {
         Ok(out) {
+            if out.starts_with("trash_cleanup_failed") {
+                return Ok(out)
+            }
             if out.trim() != "" {
                 return rf_restore_quarantine(repo, wp, q, out.trim())
             }
@@ -1562,7 +1792,7 @@ priv fn rf_integrate_in_worktree(
         }
         Err(e) {
             let mut phase = "base_advance"
-            if e == "hard_timeout before promotion" {
+            if e.starts_with("hard_timeout") {
                 phase = "hard_timeout"
             } else if e.starts_with("dirty_after_verify") {
                 phase = "dirty_after_verify"
