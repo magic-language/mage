@@ -1318,6 +1318,11 @@ priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: 
         }
         let text = j_str_or(trimmed, "summary", j_str_or(trimmed, "text", j_str_or(trimmed, "result", j_str_or(trimmed, "response", ""))))
         if text != "" {
+            let u_obj = j_raw_or(trimmed, "usage", "{}")
+            let inp = clamp_usage(j_i64_or(u_obj, "input_tokens", j_i64_or(u_obj, "prompt_tokens", 0)))
+            let outp = clamp_usage(j_i64_or(u_obj, "output_tokens", j_i64_or(u_obj, "completion_tokens", 0)))
+            let cr = clamp_usage(j_i64_or(u_obj, "cache_read_tokens", 0))
+            let hit = compute_openai_cache_hit_pct(inp, cr)
             return Ok(make_turn_result(
                 protocol,
                 provider_name,
@@ -1325,8 +1330,8 @@ priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: 
                 "stop",
                 text,
                 [],
-                TokenUsage(input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0),
-                0,
+                TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: cr, cache_write_tokens: 0),
+                hit,
                 elapsed_ms,
                 200
             ))
@@ -1456,8 +1461,8 @@ fn cli_bridge_argv(route: ModelRoute, req: TurnRequest) -> (str, [str]) {
             args.push(route.model.trim())
         }
         args.push(prompt)
-    } else if base == "claude" or base == "gemini" {
-        if base == "claude" and route.model.trim() != "" {
+    } else if base == "claude" or base == "gemini" or base == "agy" {
+        if (base == "claude" or base == "agy") and route.model.trim() != "" {
             args.push("--model")
             args.push(route.model.trim())
         }
@@ -1525,7 +1530,7 @@ fn run_cli_bridge(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, Pro
             let elapsed = max(t1 - t0, 1)
             let parsed = if base == "codex" {
                 parse_codex_jsonl_result(route.provider, route.model, stdout, elapsed)
-            } else if base == "claude" or base == "gemini" {
+            } else if base == "claude" or base == "gemini" or base == "agy" {
                 parse_cli_result_ex("cli_bridge", route.provider, route.model, stdout, elapsed, true)
             } else {
                 parse_cli_result_ex("cli_bridge", route.provider, route.model, stdout, elapsed, false)

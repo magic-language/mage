@@ -6298,7 +6298,7 @@ priv fn team_worker_loop(
         }
 
         watchdog_update_worker(wd, worker_id, task.id, "refinery", rep.turns, rep.accepted_mutations, rep.cost_micro_usd, now_ms())
-        let ref_acquisition = if deadline_expired(merge_deadline_ms) {
+        let ref_acquisition: Result<i64, str> = if deadline_expired(merge_deadline_ms) {
             Err("hard_timeout")
         } else {
             coord_acquire_refinery_bounded(coord, deadline_timeout(300000, merge_deadline_ms))
@@ -6338,7 +6338,7 @@ priv fn team_worker_loop(
             if oracle_cmd.trim() == "" {
                 verify_wait_ms = if verify_cmd.trim() != "" { coord_acquire_build(coord) } else { 0 }
                 let tm0 = now_ms()
-                let iso_res = if deadline_expired(merge_deadline_ms) {
+                let iso_res: Result<IsolatedMergeResult, str> = if deadline_expired(merge_deadline_ms) {
                     Err("hard_timeout before integration")
                 } else {
                     integrate_branch_isolated_owned(repo_dir, base_branch, branch, task.id, verify_cmd, deadline_timeout(60000, merge_deadline_ms), task.owned_files, task.owned_files.len() == 0)
@@ -8040,21 +8040,29 @@ priv fn run_delegate_pool_worker(
                             }
                         }
                         if review_ok {
-                            match coord_acquire_refinery_bounded(coord, 300000) {
-                                Err(re) {
-                                    note = f"refinery_timeout: {re}"
-                                }
-                                Ok(_) {
-                                    match integrate_branch_isolated_owned(repo_dir, base_branch, branch, spec_task_id, verify_cmd, 60000, owned_files, owned_files.len() == 0) {
-                                        Ok(ir) {
-                                            ok_merge = ir.ok
-                                            note = if ir.ok { rr.submission } else { ir.error_msg }
-                                        }
-                                        Err(e) {
-                                            note = e
-                                        }
+                            if deadline_expired(rr.hard_deadline_ms) {
+                                note = "hard_timeout"
+                            } else {
+                                match coord_acquire_refinery_bounded(coord, deadline_timeout(300000, rr.hard_deadline_ms)) {
+                                    Err(re) {
+                                        note = if deadline_expired(rr.hard_deadline_ms) { "hard_timeout" } else { f"refinery_timeout: {re}" }
                                     }
-                                    coord_release_refinery(coord, ok_merge)
+                                    Ok(_) {
+                                        if deadline_expired(rr.hard_deadline_ms) {
+                                            note = "hard_timeout"
+                                        } else {
+                                            match integrate_branch_isolated_owned(repo_dir, base_branch, branch, spec_task_id, verify_cmd, deadline_timeout(60000, rr.hard_deadline_ms), owned_files, owned_files.len() == 0) {
+                                                Ok(ir) {
+                                                    ok_merge = ir.ok
+                                                    note = if ir.ok { rr.submission } else { ir.error_msg }
+                                                }
+                                                Err(e) {
+                                                    note = e
+                                                }
+                                            }
+                                        }
+                                        coord_release_refinery(coord, ok_merge)
+                                    }
                                 }
                             }
                         }
