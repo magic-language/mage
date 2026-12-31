@@ -203,6 +203,20 @@ fn classify_http_error(status: i64, retry_after_hdr: str, err_body: str, req_byt
     let preview = if err_body.len() > 300 { err_body[..300] } else { err_body }
     let ra_ms = parse_retry_after_ms(retry_after_hdr)
     let prov = extract_error_provider_name(err_body)
+    if status == 402 and err_body.contains("in_flight_budget_exhausted") {
+        let backoff = if ra_ms > 0 { ra_ms } else { 1500 }
+        return ProviderError(
+            kind: "retryable_rate_limit",
+            http_status: status,
+            retry_after_ms: backoff,
+            confirmed_pre_gen: true,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: t1,
+            provider_name: prov,
+            message: f"http_status_402_inflight: {preview}"
+        )
+    }
     if status == 429 {
         return ProviderError(
             kind: "retryable_rate_limit",
@@ -216,7 +230,20 @@ fn classify_http_error(status: i64, retry_after_hdr: str, err_body: str, req_byt
             message: f"http_status_429: {preview}"
         )
     }
-    if status == 503 or status == 529 {
+    if status == 503 {
+        return ProviderError(
+            kind: "retryable_server",
+            http_status: status,
+            retry_after_ms: ra_ms,
+            confirmed_pre_gen: true,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: t1,
+            provider_name: prov,
+            message: f"http_status_503: {preview}"
+        )
+    }
+    if status == 529 {
         return ProviderError(
             kind: "retryable_server",
             http_status: status,
@@ -226,7 +253,7 @@ fn classify_http_error(status: i64, retry_after_hdr: str, err_body: str, req_byt
             start_ms: t0,
             end_ms: t1,
             provider_name: prov,
-            message: f"http_status_{status}: {preview}"
+            message: f"http_status_529: {preview}"
         )
     }
     if status >= 500 {

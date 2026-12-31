@@ -493,7 +493,7 @@ test "adapters p0 529 overloaded is not confirmed_pre_gen and midstream errors a
     assert not e529.confirmed_pre_gen
     assert e529.kind == "retryable_server"
     let e503 = classify_http_error(503, "", "unavailable", 128, 100, 200)
-    assert not e503.confirmed_pre_gen
+    assert e503.confirmed_pre_gen
     let e429 = classify_http_error(429, "3", "slow down", 128, 100, 200)
     assert e429.confirmed_pre_gen
 
