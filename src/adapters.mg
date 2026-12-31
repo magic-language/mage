@@ -694,23 +694,20 @@ priv fn make_turn_result(
 }
 
 priv fn has_response_error(body: str) -> bool {
-    let error = j_raw_or(body, "error", "").trim()
-    return error != "" and error != "null" and j_str_or(body, "error", error).trim() != ""
+    let error = j_raw_or(body, "error", "null")
+    return error != "null"
 }
 
 priv fn responses_failure(body: str) -> str {
-    let status = j_str_or(body, "status", "")
-    if status == "failed" or status == "cancelled" or status == "incomplete" {
-        return f"adapters: responses status is {status}"
-    }
-    if has_response_error(body) {
-        return "adapters: responses contains an error"
+    let status = j_str_or(body, "status", "").trim().to_lower()
+    if status != "in_progress" and status != "queued" and blocked_adapter_status(status) {
+        return "adapters: responses status indicates failure or non-completion"
     }
     return ""
 }
 
 priv fn responses_error_event(kind: str) -> bool {
-    return kind == "error" or kind == "response.failed" or kind == "response.cancelled" or kind == "response.incomplete"
+    return kind == "error" or (kind.starts_with("response.") and kind != "response.in_progress" and kind != "response.queued" and blocked_adapter_status(kind[9..]))
 }
 
 priv fn has_uncompleted_status(body: str) -> bool {
@@ -729,6 +726,7 @@ priv fn completed_responses_payload(envelope: str, event_name: str) -> Result<st
     if responses_error_event(kind) or responses_error_event(event_name) {
         return Err("adapters: responses error event")
     }
+    validate_adapter_envelope(envelope, "error_only")?
     let failure = responses_failure(envelope)
     if failure != "" {
         return Err(failure)
@@ -749,36 +747,51 @@ priv fn completed_responses_payload(envelope: str, event_name: str) -> Result<st
         return Err("adapters: response.completed missing response payload")
     }
     validate_responses_status(response, true)?
-    let error = j_raw_or(response, "error", "").trim()
-    if error != "" and error != "null" {
-        return Err("adapters: response.completed payload contains an error")
-    }
     return Ok(response)
+}
+
+priv fn responses_sse_payload(payload: str, event_name: str, completed: bool) -> Result<str, str> {
+    if responses_error_event(event_name) {
+        return Err("adapters: responses error event")
+    }
+    if payload == "" or payload == "[DONE]" {
+        if event_name == "response.completed" {
+            return Err("adapters: response.completed missing response payload")
+        }
+        return Ok("")
+    }
+    if not json_valid(payload) or not payload.starts_with("{") {
+        return Err("adapters: responses sse malformed json event")
+    }
+    if completed {
+        return Err("adapters: responses sse activity after response.completed")
+    }
+    return completed_responses_payload(payload, event_name)
 }
 
 priv fn parse_responses_sse_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
     let mut completed_resp = ""
     let mut event_name = ""
-    for raw_line in body.lines() {
+    let mut data = ""
+    for raw_line in (body + "\n\n").lines() {
         let line = raw_line.trim()
         if line.starts_with("event:") {
             event_name = line[6..].trim()
         } else if line == "" {
-            event_name = ""
-        } else if line.starts_with("data:") {
-            let payload = line[5..].trim()
-            if payload == "" or payload == "[DONE]" {
-                continue
-            }
-            if not json_valid(payload) {
-                return Err("adapters: responses sse malformed json event")
-            }
-            let response = completed_responses_payload(payload, event_name)?
+            let response = responses_sse_payload(data.trim(), event_name, completed_resp != "")?
             if response != "" {
                 completed_resp = response
             }
+            event_name = ""
+            data = ""
+        } else if line.starts_with("data:") {
+            data = data + line[5..] + "\n"
         }
     }
+    return finish_responses_sse(provider_name, model, completed_resp, elapsed_ms)
+}
+
+priv fn finish_responses_sse(provider_name: str, model: str, completed_resp: str, elapsed_ms: i64) -> Result<TurnResult, str> {
     if completed_resp == "" {
         return Err("adapters: responses sse stream ended before response.completed")
     }
@@ -796,10 +809,7 @@ priv fn parse_responses_result(provider_name: str, model: str, body: str, elapse
         }
         return parse_responses_output(provider_name, model, response, elapsed_ms)
     }
-    let failure = responses_failure(body)
-    if failure != "" {
-        return Err(failure)
-    }
+    validate_adapter_envelope(body, "error_only")?
     validate_responses_status(body, true)?
     return parse_responses_output(provider_name, model, body, elapsed_ms)
 }
@@ -1111,25 +1121,17 @@ fn parse_adapter_response_body(
         return Ok(r)
     }
     if proto == "cli_bridge" {
-        return parse_cli_result_ex("cli_bridge", provider_name, model, trimmed, elapsed_ms, true)
+        return parse_cli_result_ex("cli_bridge", provider_name, model, body, elapsed_ms, true)
     }
     if not json_valid(trimmed) {
-        let clip = if trimmed.len() > 200 { trimmed[..200] } else { trimmed }
-        return Err(f"adapters: invalid json response: {clip}")
+        return Err("adapters: invalid json response")
     }
     if proto == "openai_responses" or proto == "openai_codex" {
         let mut r = parse_responses_result(provider_name, model, trimmed, elapsed_ms)?
         r.protocol = proto
         return Ok(r)
     }
-    match json_get_raw(trimmed, "error") {
-        Ok(err_raw) {
-            if err_raw != "null" and err_raw != "" {
-                return Err(f"provider_error: {err_raw}")
-            }
-        }
-        Err(_) {}
-    }
+    validate_adapter_envelope(trimmed, "error_only")?
     if proto == "anthropic_messages" {
         return parse_anthropic_result(provider_name, model, trimmed, elapsed_ms)
     }
@@ -1174,76 +1176,61 @@ priv fn extract_item_agent_text(item_obj: str) -> str {
 }
 
 fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms: i64) -> Result<TurnResult, str> {
-    let trimmed = raw.trim()
-    if trimmed == "" {
+    if raw.trim() == "" {
         return Err("adapters: codex cli jsonl output is empty")
     }
     let mut final_text = ""
-    let mut turn_completed = false
+    let mut saw_turn_completed = false
+    let mut line_no: i64 = 0
     let mut inp: i64 = 0
     let mut outp: i64 = 0
     let mut cached: i64 = 0
-    for raw_line in trimmed.lines() {
+    for raw_line in raw.split("\n") {
+        line_no += 1
         let line = raw_line.trim()
         if line == "" {
             continue
         }
         if not line.starts_with("{") or not json_valid(line) {
-            let clip = if line.len() > 160 { line[..160] } else { line }
-            return Err(f"adapters: unparseable codex jsonl line: {clip}")
+            return Err(f"codex_jsonl_parse_error: line {line_no} malformed_json")
         }
         let ev_type = j_str_or(line, "type", "")
-        if ev_type == "error" or ev_type == "turn.failed" or ev_type == "turn.cancelled" or ev_type == "turn.incomplete" or has_response_error(line) {
-            let err_obj = j_raw_or(line, "error", "")
-            let err_msg = if err_obj != "" and json_valid(err_obj) {
-                j_str_or(err_obj, "message", err_obj)
-            } else {
-                j_str_or(line, "message", line)
-            }
-            return Err(f"adapters: codex jsonl error event: {err_msg}")
+        let item = j_raw_or(line, "item", "")
+        let is_message = is_codex_message(ev_type)
+        if saw_turn_completed {
+            return Err("adapters: codex jsonl event after turn.completed")
         }
-        let turn = j_raw_or(line, "turn", "")
-        let response = j_raw_or(line, "response", "")
-        if has_response_error(turn) or has_response_error(response) {
-            return Err("adapters: codex jsonl turn or response contains an error")
+        if ev_type == "error" or (ev_type.starts_with("turn.") and blocked_adapter_status(ev_type[5..])) or (ev_type.starts_with("response.") and blocked_adapter_status(ev_type[9..])) or (ev_type.starts_with("item.") and blocked_adapter_status(ev_type[5..])) {
+            return Err("adapters: codex jsonl error or non-completion event")
         }
-        if has_uncompleted_status(line) or has_uncompleted_status(turn) or has_uncompleted_status(response) {
-            return Err("adapters: codex jsonl status must be completed when present")
-        }
-        let completion = if ev_type.starts_with("response.") { completed_responses_payload(line, "")? } else { "" }
-        if turn_completed and (ev_type == "turn.started" or ev_type.starts_with("item.") or ev_type == "agent_message") {
-            return Err("adapters: codex jsonl turn activity after turn.completed")
-        }
-        if ev_type == "item.completed" or ev_type == "item.updated" {
-            let item_obj = j_raw_or(line, "item", "")
-            if item_obj != "" and json_valid(item_obj) {
-                let itype = j_str_or(item_obj, "type", "")
-                if itype == "agent_message" or itype == "message" or itype == "assistant_message" {
-                    let txt = extract_item_agent_text(item_obj)
-                    if txt != "" {
-                        final_text = txt
-                    }
-                }
+        validate_adapter_envelope(line, "codex")?
+        if ev_type.starts_with("response.") {
+            let completion = completed_responses_payload(line, "")?
+            if completion != "" {
+                let usage = j_raw_or(completion, "usage", "{}")
+                inp = clamp_usage(j_i64_or(usage, "input_tokens", inp))
+                outp = clamp_usage(j_i64_or(usage, "output_tokens", outp))
+                cached = clamp_usage(j_i64_or(usage, "cached_input_tokens", j_i64_or(usage, "cached_tokens", cached)))
             }
-        } else if ev_type == "turn.completed" or completion != "" {
-            if ev_type == "turn.completed" {
-                turn_completed = true
+        } else if ev_type == "turn.completed" {
+            saw_turn_completed = true
+            let usage = j_raw_or(line, "usage", "{}")
+            inp = clamp_usage(j_i64_or(usage, "input_tokens", inp))
+            outp = clamp_usage(j_i64_or(usage, "output_tokens", outp))
+            cached = clamp_usage(j_i64_or(usage, "cached_input_tokens", j_i64_or(usage, "cached_tokens", cached)))
+        } else {
+            let mut text = ""
+            if is_message {
+                text = extract_item_agent_text(line)
+            } else if (ev_type == "item.completed" or (ev_type == "item.updated" and j_str_or(item, "status", "") == "completed")) and is_codex_message(j_str_or(item, "type", "")) {
+                text = extract_item_agent_text(item)
             }
-            let usage_source = if completion == "" { line } else { completion }
-            let usage_obj = j_raw_or(usage_source, "usage", "{}")
-            if usage_obj != "" and json_valid(usage_obj) {
-                inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", inp))
-                outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", outp))
-                cached = clamp_usage(j_i64_or(usage_obj, "cached_input_tokens", j_i64_or(usage_obj, "cached_tokens", cached)))
-            }
-        } else if ev_type == "agent_message" {
-            let txt = extract_item_agent_text(line)
-            if txt != "" {
-                final_text = txt
+            if text != "" {
+                final_text = text
             }
         }
     }
-    if not turn_completed {
+    if not saw_turn_completed {
         return Err("adapters: codex jsonl stream ended before turn.completed")
     }
     if final_text == "" {
@@ -1264,15 +1251,133 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
     ))
 }
 
-priv fn validate_cli_result(body: str) -> Result<void, str> {
-    if has_response_error(body) or j_raw_or(body, "is_error", "").trim() == "true" {
-        return Err("adapters: cli_bridge json output contains an error")
+priv fn adapter_json_ws(body: str, start: i64) -> i64 {
+    let mut pos = start
+    while pos < body.len() {
+        let b = body.byte_at(pos)
+        if b != 32 and b != 9 and b != 10 and b != 13 {
+            break
+        }
+        pos += 1
     }
-    let status = j_str_or(body, "status", j_raw_or(body, "status", "")).trim().to_lower()
-    if status != "" and status != "ok" and status != "success" and status != "completed" {
-        return Err(f"adapters: cli_bridge status is {status}")
+    return pos
+}
+
+priv fn adapter_json_scalar_end(body: str, start: i64) -> i64 {
+    let mut pos = start
+    if body.byte_at(pos) == 34 {
+        pos += 1
+        while pos < body.len() {
+            let b = body.byte_at(pos)
+            pos += 1
+            if b == 34 {
+                break
+            }
+            if b == 92 {
+                pos += 1
+            }
+        }
+    } else {
+        while pos < body.len() {
+            let b = body.byte_at(pos)
+            if b == 44 or b == 93 or b == 125 or b == 32 or b == 9 or b == 10 or b == 13 {
+                break
+            }
+            pos += 1
+        }
     }
+    return pos
+}
+
+priv fn terminal_cli_status(status: str) -> bool {
+    return status == "completed" or status == "ok" or status == "success" or status == "done"
+}
+
+priv fn blocked_adapter_status(status: str) -> bool {
+    return status == "failed" or status == "error" or status == "incomplete" or status == "cancelled" or status == "canceled" or status == "in_progress" or status == "queued" or status == "rejected" or status == "aborted"
+}
+
+priv fn cli_wrapper(kind: str) -> bool {
+    return kind == "response" or kind == "turn" or kind == "output" or kind == "outputs" or kind.starts_with("response.") or kind.starts_with("turn.") or kind.starts_with("output.")
+}
+
+priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, wrapper: bool) -> Result<i64, str> {
+    let first = body.byte_at(start)
+    if first != 123 and first != 91 {
+        return Ok(adapter_json_scalar_end(body, start))
+    }
+    if depth >= 16 {
+        return Err("adapters: json envelope exceeds nesting limit")
+    }
+    let mut pos = adapter_json_ws(body, start + 1)
+    let close = if first == 123 { 125 } else { 93 }
+    let mut strict_status = wrapper
+    let mut nonterminal_status = false
+    let mut noncompleted_status = false
+    let mut saw_type = false
+    let codex = policy == "codex"
+    while body.byte_at(pos) != close {
+        let mut key = ""
+        if first == 123 {
+            let key_end = adapter_json_scalar_end(body, pos)
+            key = json_parse_str(body[pos..key_end])?
+            pos = adapter_json_ws(body, adapter_json_ws(body, key_end) + 1)
+        }
+        let child_wrapper = if first == 91 { wrapper } else if codex { key == "item" or key == "turn" or key == "response" } else { cli_wrapper(key) }
+        let end = validate_adapter_value(body, pos, depth + 1, policy, child_wrapper)?
+        if key == "error" and body[pos..end] != "null" {
+            return Err("adapters: json envelope contains an error")
+        }
+        if policy != "error_only" {
+            if (key == "is_error" and body[pos..end] == "true") or ((key == "ok" or key == "success") and body[pos..end] == "false") {
+                return Err("adapters: json envelope contains a failure flag")
+            }
+            if key == "status" {
+                let status = json_parse_str(body[pos..end]).unwrap_or("").trim().to_lower()
+                if blocked_adapter_status(status) {
+                    return Err("adapters: json envelope status indicates failure or non-completion")
+                }
+                if not terminal_cli_status(status) {
+                    nonterminal_status = true
+                }
+                if json_parse_str(body[pos..end]).unwrap_or("") != "completed" {
+                    noncompleted_status = true
+                }
+            }
+            if codex and depth == 0 and key == "type" {
+                if saw_type {
+                    return Err("adapters: codex jsonl duplicate event type")
+                }
+                saw_type = true
+            }
+            if policy == "cli" and (key == "type" or key == "object") and cli_wrapper(json_parse_str(body[pos..end]).unwrap_or("").trim().to_lower()) {
+                strict_status = true
+            }
+        }
+        pos = adapter_json_ws(body, end)
+        if body.byte_at(pos) == 44 {
+            pos = adapter_json_ws(body, pos + 1)
+        }
+    }
+    if policy == "cli" and strict_status and nonterminal_status {
+        return Err("adapters: cli_bridge wrapper status must be terminal")
+    }
+    if codex and wrapper and noncompleted_status {
+        return Err("adapters: codex jsonl status must be completed when present")
+    }
+    return Ok(pos + 1)
+}
+
+priv fn validate_adapter_envelope(body: str, policy: str) -> Result<void, str> {
+    if has_response_error(body) {
+        return Err("adapters: json envelope contains an error")
+    }
+    let _end = validate_adapter_value(body, adapter_json_ws(body, 0), 0, policy, true)?
     return Ok()
+}
+
+priv fn is_codex_message(kind: str) -> bool {
+    return kind == "agent_message" or kind == "message" or kind == "assistant_message"
 }
 
 priv fn is_codex_jsonl_event(kind: str) -> bool {
@@ -1302,44 +1407,29 @@ priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: 
     if trimmed == "" {
         return Err("adapters: empty cli_bridge output")
     }
-    if trimmed.contains("\n") and not json_valid(trimmed) {
-        let mut has_json_lines = false
-        for ln in trimmed.lines() {
-            let t = ln.trim()
-            if t != "" {
-                if t.starts_with("{") {
-                    has_json_lines = true
-                }
-                break
-            }
-        }
-        if has_json_lines {
-            return parse_codex_jsonl_result(provider_name, model, trimmed, elapsed_ms)
-        }
+    let valid_json = json_valid(trimmed)
+    if not valid_json and trimmed.starts_with("{") and trimmed.contains("\n") {
+        return parse_codex_jsonl_result(provider_name, model, raw, elapsed_ms)
     }
-    if json_valid(trimmed) {
-        validate_cli_result(trimmed)?
+    if valid_json {
+        validate_adapter_envelope(trimmed, "cli")?
         let ev_type = j_str_or(trimmed, "type", "")
         if is_codex_jsonl_event(ev_type) {
-            return parse_codex_jsonl_result(provider_name, model, trimmed, elapsed_ms)
+            return parse_codex_jsonl_result(provider_name, model, raw, elapsed_ms)
         }
         if is_responses_json(trimmed) {
             return parse_responses_result(provider_name, model, trimmed, elapsed_ms)
         }
-        let inner = j_raw_or(trimmed, "output", "").trim()
-        if inner != "" and json_valid(inner) {
+        let inner = j_raw_or(trimmed, "output", "")
+        if inner != "" {
             if inner.starts_with("{") {
-                validate_cli_result(inner)?
                 if is_codex_jsonl_event(j_str_or(inner, "type", "")) {
                     return parse_codex_jsonl_result(provider_name, model, inner, elapsed_ms)
                 }
                 if is_responses_json(inner) {
                     return parse_responses_result(provider_name, model, inner, elapsed_ms)
                 }
-                match parse_any_json_result(protocol, provider_name, model, inner, elapsed_ms) {
-                    Ok(r) => return Ok(r)
-                    Err(_) {}
-                }
+                return parse_any_json_result(protocol, provider_name, model, inner, elapsed_ms)
             }
             let model_name = j_str_or(trimmed, "model", model)
             let usage_obj = j_raw_or(trimmed, "usage", "{}")
@@ -1389,9 +1479,8 @@ priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: 
         if strict_json {
             return Err("adapters: cli_bridge json output missing recognizable text or tool calls")
         }
-    } else if strict_json {
-        let clip = if trimmed.len() > 160 { trimmed[..160] } else { trimmed }
-        return Err(f"adapters: expected json cli_bridge output, got non-json: {clip}")
+    } else if strict_json or trimmed.starts_with("{") or trimmed.starts_with("[") {
+        return Err("adapters: malformed cli_bridge json output")
     }
     let outp = clamp_usage(i64(trimmed.len() / 4))
     return Ok(make_turn_result(
@@ -1560,11 +1649,9 @@ fn run_cli_bridge(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, Pro
             ))
         }
         Ok(tup) {
-            let (exit_code, stdout, stderr) = tup
+            let (exit_code, stdout, _stderr) = tup
             let t1 = now_ms()
             if exit_code != 0 {
-                let clip = if stderr.len() > 300 { stderr[..300] } else { stderr }
-                let clip2 = if stdout.len() > 200 { stdout[..200] } else { stdout }
                 return Err(ProviderError(
                     kind: "bad_request",
                     http_status: 0,
@@ -1574,11 +1661,11 @@ fn run_cli_bridge(route: ModelRoute, req: TurnRequest) -> Result<TurnResult, Pro
                     start_ms: t0,
                     end_ms: t1,
                     provider_name: route.provider,
-                    message: f"cli_bridge_exit_code={exit_code}: {clip} {clip2}"
+                    message: f"cli_bridge_exit_code={exit_code}"
                 ))
             }
             let elapsed = max(t1 - t0, 1)
-            let parsed = if base == "codex" {
+            let parsed: Result<TurnResult, str> = if base == "codex" {
                 parse_codex_jsonl_result(route.provider, route.model, stdout, elapsed)
             } else if base == "claude" or base == "gemini" or base == "agy" {
                 parse_cli_result_ex("cli_bridge", route.provider, route.model, stdout, elapsed, true)
@@ -1663,20 +1750,24 @@ priv fn turn_result_from_stream(
     )
 }
 
-priv fn drain_sse_trailer(stream: http.StreamResponse, deadline_ms: i64) needs { net, clock } {
-    let mut tries: i64 = 0
-    while tries < 4 {
-        let rem = min(max(deadline_ms - now_ms(), 1), 300)
-        match stream.read_chunk(4096, rem) {
-            Ok(b) {
-                if b.len() == 0 {
-                    return
-                }
-            }
-            Err(_) => return
-        }
-        tries += 1
+priv fn validate_provider_sse_event(event_name: str, data: str, allow_done: bool, completed: bool) -> Result<void, str> {
+    if event_name == "error" {
+        return Err("sse_provider_error")
     }
+    if data == "" or (allow_done and data == "[DONE]") {
+        return Ok()
+    }
+    if not data.starts_with("{") or not json_valid(data) {
+        return Err("sse_malformed_json")
+    }
+    if j_str_or(data, "type", "") == "error" {
+        return Err("sse_provider_error")
+    }
+    validate_adapter_envelope(data, "error_only")?
+    if completed {
+        return Err("sse_activity_after_completion")
+    }
+    return Ok()
 }
 
 fn call_http_adapter_with_account(
@@ -1756,6 +1847,7 @@ fn call_http_adapter_with_account(
             Err(_) => ""
         }
         let mut err = classify_http_error(http_status, ra_hdr, err_body, req_bytes, t0, now_ms())
+        err.message = if http_status == 402 and err.kind == "retryable_rate_limit" { "http_status_402_inflight" } else { f"http_status_{http_status}" }
         if err.provider_name == "" {
             err.provider_name = route.provider
         }
@@ -1764,9 +1856,8 @@ fn call_http_adapter_with_account(
     let ctype = stream.header("content-type").to_lower()
     if want_sse and ctype.contains("text/event-stream") {
         if proto == "openai_responses" or proto == "openai_codex" {
-            let sse_buf = StrBuf.new(2048)
+            let mut completed_response = ""
             let mut r_first_ms: i64 = -1
-            let mut r_done = false
             while true {
                 let rem = deadline_ms - now_ms()
                 if rem <= 0 {
@@ -1800,42 +1891,36 @@ fn call_http_adapter_with_account(
                     None => break
                     Some(ev) {
                         let d = ev.data.trim()
-                        if d == "" or d == "[DONE]" {
-                            if d == "[DONE]" {
-                                r_done = true
-                                break
+                        match responses_sse_payload(d, ev.event.trim(), completed_response != "") {
+                            Ok(response) {
+                                if response != "" {
+                                    completed_response = response
+                                }
                             }
-                            continue
+                            Err(e) => return Err(ProviderError(
+                                kind: midstream_error_kind(r_first_ms >= 0),
+                                http_status: http_status,
+                                retry_after_ms: 0,
+                                confirmed_pre_gen: false,
+                                request_bytes: req_bytes,
+                                start_ms: t0,
+                                end_ms: now_ms(),
+                                provider_name: route.provider,
+                                message: e
+                            ))
                         }
-                        if ev.event.trim() != "" {
-                            sse_buf.push("event: ")
-                            sse_buf.push(ev.event.trim())
-                            sse_buf.push("\n")
-                        }
-                        sse_buf.push("data: ")
-                        sse_buf.push(d)
-                        sse_buf.push("\n\n")
-                        if json_valid(d) {
-                            let ev_t = j_str_or(d, "type", "")
-                            if r_first_ms < 0 and (ev_t == "response.output_text.delta" or ev_t == "response.function_call_arguments.delta" or ev_t == "response.output_item.added" or ev_t == "response.output_item.done") {
-                                r_first_ms = now_ms()
-                            }
-                            let event_name = ev.event.trim()
-                            if ev_t == "response.completed" or event_name == "response.completed" or responses_error_event(ev_t) or responses_error_event(event_name) {
-                                r_done = true
-                                break
-                            }
+                        let ev_t = j_str_or(d, "type", "")
+                        if r_first_ms < 0 and (ev_t == "response.output_text.delta" or ev_t == "response.function_call_arguments.delta" or ev_t == "response.output_item.added" or ev_t == "response.output_item.done") {
+                            r_first_ms = now_ms()
                         }
                     }
                 }
             }
-            let _ = r_done
             let r_end = now_ms()
-            drain_sse_trailer(stream, deadline_ms)
             let r_total = max(r_end - t0, 1)
             let r_ttft = if r_first_ms >= 0 { max(r_first_ms - t0, 0) } else { r_total }
             let r_decode = if r_first_ms >= 0 { max(r_total - r_ttft, 1) } else { 1 }
-            match parse_responses_sse_result(route.provider, route.model, sse_buf.to_str(), r_total) {
+            match finish_responses_sse(route.provider, route.model, completed_response, r_total) {
                 Ok(r0) {
                     let mut r = r0
                     r.protocol = proto
@@ -1894,7 +1979,13 @@ fn call_http_adapter_with_account(
                 match maybe_ev {
                     None => break
                     Some(ev) {
-                        match anthropic_stream_acc_feed(mut aacc, ev.event, ev.data) {
+                        let name = ev.event.trim()
+                        let data = ev.data.trim()
+                        let fed: Result<bool, str> = match validate_provider_sse_event(name, data, false, aacc.saw_message_stop) {
+                            Ok(_) => anthropic_stream_acc_feed(mut aacc, name, data)
+                            Err(e) => Err(e)
+                        }
+                        match fed {
                             Err(feed_err) => return Err(ProviderError(
                                 kind: midstream_error_kind(a_first_ms >= 0),
                                 http_status: http_status,
@@ -1912,14 +2003,10 @@ fn call_http_adapter_with_account(
                                 }
                             }
                         }
-                        if aacc.saw_message_stop {
-                            break
-                        }
                     }
                 }
             }
             let a_end = now_ms()
-            drain_sse_trailer(stream, deadline_ms)
             let a_total = max(a_end - t0, 1)
             let a_ttft = if a_first_ms >= 0 { max(a_first_ms - t0, 0) } else { a_total }
             let a_decode = if a_first_ms >= 0 { max(a_total - a_ttft, 1) } else { 1 }
@@ -1973,21 +2060,12 @@ fn call_http_adapter_with_account(
             match maybe_ev {
                 None => break
                 Some(ev) {
-                    if ev.event == "error" {
-                        return Err(ProviderError(
-                            kind: midstream_error_kind(first_token_ms >= 0),
-                            http_status: http_status,
-                            retry_after_ms: 0,
-                            confirmed_pre_gen: false,
-                            request_bytes: req_bytes,
-                            start_ms: t0,
-                            end_ms: now_ms(),
-                            provider_name: route.provider,
-                            message: f"sse_event_error: {ev.data}"
-                        ))
-                    }
                     let d = ev.data.trim()
-                    match openai_stream_acc_feed(mut acc, d) {
+                    let fed: Result<bool, str> = match validate_provider_sse_event(ev.event.trim(), d, true, acc.saw_done) {
+                        Ok(_) => openai_stream_acc_feed(mut acc, d)
+                        Err(e) => Err(e)
+                    }
+                    match fed {
                         Err(feed_err) => return Err(ProviderError(
                             kind: midstream_error_kind(first_token_ms >= 0),
                             http_status: http_status,
@@ -2005,14 +2083,10 @@ fn call_http_adapter_with_account(
                             }
                         }
                     }
-                    if acc.saw_done {
-                        break
-                    }
                 }
             }
         }
         let end_ms = now_ms()
-        drain_sse_trailer(stream, deadline_ms)
         let total_ms = max(end_ms - t0, 1)
         let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
         let decode_ms = if first_token_ms >= 0 { max(total_ms - ttft_ms, 1) } else { 1 }

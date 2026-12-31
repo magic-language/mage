@@ -615,7 +615,7 @@ test "Responses and Codex reject contradictory completions before exposing outpu
     let output = r#"[{"type":"message","content":[{"type":"output_text","text":"partial"}]},{"type":"function_call","call_id":"fc_1","name":"read","arguments":"{}"}]"#
     let prefix = r#"{"type":"response.completed","response":{ "#
     let complete = r#""status":"completed","error":null,"output":"# + output + "}"
-    let valid = prefix + complete + r#", "status":"completed","error":""}"#
+    let valid = prefix + complete + r#", "status":"completed","error":null}"#
     let sse_prefix = "event: response.completed\ndata: "
     let cli_prefix = r#"{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}"# + "\n"
     let statuses = ["in_progress", "queued", "failed", "cancelled", "incomplete", ""]
@@ -656,7 +656,7 @@ test "Bare Responses JSON requires completed status and no error" {
     let output = r#""output":[{"type":"output_text","text":"partial"},{"type":"function_call","name":"read","arguments":"{}"}]}"#
     let missing = "{" + output
     let mut bodies = [missing]
-    for error in [r#""failed""#, r#"{"message":"failed"}"#, r#"["failed"]"#] {
+    for error in [r#""""#, r#""   ""#, r#""null""#, r#""failed""#, r#"{"message":"failed"}"#, r#"["failed"]"#, "{}", "[]", "false", "true", "0"] {
         bodies.push(r#"{"status":"completed","error":"# + error + "," + output)
     }
     for body in bodies {
@@ -684,16 +684,30 @@ test "Codex JSONL requires an uncontradicted terminal turn.completed" {
         item + "\n" + r#"{"type":"turn.completed","error":{"message":"failed"}}"#,
         item + "\n" + r#"{"type":"turn.completed","turn":{"error":["failed"]}}"#,
         r#"{"type":"thread.started","error":"failed"}"# + "\n" + ready,
+        r#"{"type":"thread.started","response":{"is_error":true}}"# + "\n" + ready,
         ready + "\n" + r#"{"type":"trailer","status":"failed"}"#,
+        ready + "\n" + r#"{"type":"trailer","payload":{"status":"ok"}}"#,
+        ready + "\n" + r#"{"type":"trailer","error":false}"#,
         ready + "\n" + item
     ]
-    for status in ["failed", "cancelled", "in_progress", "queued", "incomplete", ""] {
+    for status in ["failed", "error", "cancelled", "canceled", "in_progress", "queued", "incomplete", "rejected", "aborted", ""] {
         let field = "\"status\":\"" + status + "\""
-        let prefix = item + "\n" + r#"{"type":"turn.completed","#
+        let prefix = item + "\n" + r#"{"type":"turn.completed", "#
         failures.push(prefix + field + "}")
         failures.push(prefix + r#""turn":{"# + field + "}}")
         failures.push(prefix + r#""response":{"# + field + "}}")
-        failures.push(r#"{"type":"thread.started","# + field + "}\n" + ready)
+        failures.push(r#"{"type":"thread.started", "# + field + "}\n" + ready)
+        failures.push(r#"{"type":"agent_message","text":"CANARY", "# + field + "}\n" + complete)
+        for kind in ["item.completed", "item.updated", "item.started"] {
+            failures.push("{\"type\":\"" + kind + r#"","item":{"type":"agent_message","text":"CANARY", "# + field + "}}\n" + ready)
+        }
+    }
+    for token in [r#""""#, r#""   ""#, "{}", "[]", "false", "true", "0"] {
+        failures.push(r#"{"type":"thread.started","error":"# + token + "}\n" + ready)
+        failures.push(r#"{"type":"item.completed","item":{"type":"agent_message","text":"CANARY","error":"# + token + "}}\n" + complete)
+    }
+    for kind in ["response.in_progress", "turn.error", "turn.canceled", "turn.cancelled", "turn.failed", "turn.started", "item.updated", "error", "turn.completed"] {
+        failures.push(ready + "\n{\"type\":\"" + kind + "\"}")
     }
     for body in failures {
         assert parse_codex_jsonl_result("codex", "gpt-5", body, 100).is_err()
@@ -709,9 +723,25 @@ test "Codex JSONL requires an uncontradicted terminal turn.completed" {
     }
 }
 
+test "Codex malformed JSONL reports the physical line without disclosing payloads" {
+    let body = "\n" + r#"{"type":"thread.started"}"# + "\n\n" + r#"{"type":"item.completed","text":"CANARY_SECRET"#
+    for parsed in [parse_codex_jsonl_result("codex", "gpt-5", body, 100), parse_adapter_response_body("cli_bridge", "codex", "gpt-5", body, 100)] {
+        match parsed {
+            Ok(_) => assert false
+            Err(e) {
+                assert e == "codex_jsonl_parse_error: line 4 malformed_json"
+                assert not e.contains("CANARY_SECRET")
+            }
+        }
+    }
+}
+
 test "CLI envelopes reject failure markers before reading any output field" {
-    let mut markers = [r#""error":"failed""#, r#""error":{"message":"failed"}"#, r#""error":["failed"]"#, r#""is_error":true"#]
-    for status in ["failed", "error", "incomplete", "cancelled", "in_progress", "queued", "  FAILED  "] {
+    let mut markers = [r#""is_error":true"#, r#""ok":false"#, r#""success":false"#]
+    for token in [r#""""#, r#""   ""#, r#""failed""#, r#"{"message":"failed"}"#, r#"["failed"]"#, "{}", "[]", "false", "true", "0"] {
+        markers.push(r#""error":"# + token)
+    }
+    for status in ["failed", "error", "incomplete", "cancelled", "canceled", "in_progress", "queued", "rejected", "aborted", "  FAILED  "] {
         markers.push("\"status\":\"" + status + "\"")
     }
     for provider in ["agy", "generic"] {
@@ -723,7 +753,18 @@ test "CLI envelopes reject failure markers before reading any output field" {
             let nested = r#"{"output":{"response":"partial","# + marker + "}}"
             assert parse_adapter_response_body("cli_bridge", provider, "agent", nested, 100).is_err()
         }
-        for status in ["SUCCESS", " ok ", "Completed", ""] {
+        for body in [
+            r#"{"text":"CANARY","response":{"status":"failed","error":"boom"}}"#,
+            r#"{"output":[{"type":"message","status":"completed","text":"CANARY"},{"type":"response","status":"failed"}]}"#,
+            r#"{"text":"CANARY","output":{"output":[{"text":"CANARY"},{"status":"failed"}]}}"#,
+            r#"{"text":"CANARY","output":[{"status":"running"}]}"#,
+            r#"{"text":"CANARY","response":{"status":null}}"#,
+            r#"{"text":"CANARY","data":{"events":[{"turns":[{"success":false}]}]}}"#,
+            r#"{"text":"CANARY","error":null,"err\u006fr":"   "}"#
+        ] {
+            assert parse_adapter_response_body("cli_bridge", provider, "agent", body, 100).is_err()
+        }
+        for status in ["SUCCESS", " ok ", "Completed", "done"] {
             let body = "{\"status\":\"" + status + r#"","response":"OK","error":null,"is_error":false}"#
             let parsed = parse_adapter_response_body("cli_bridge", provider, "agent", body, 100)?
             assert parsed.assistant_text == "OK"

@@ -80,6 +80,22 @@ priv fn mock_sse_server(srv: i64, mode: str, report_ch: chan<str>) needs { net, 
         let _ = http_stream_write(conn, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n")
         let _ = http_stream_write(conn, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
         http_stream_end(conn)
+    } else if mode == "responses_bad" or mode == "chat_bad" or mode == "anthropic_bad" or mode == "chat_malformed" {
+        let _ = http_stream_start(conn, 200, "text/event-stream")
+        if mode == "responses_bad" {
+            let _ = http_stream_write(conn, "event: response.completed\ndata: " + r#"{"type":"response.completed","response":{"status":"completed","error":"   ","output":[{"type":"function_call","call_id":"call_1","name":"write","arguments":"{}"}]}}"# + "\n\n")
+        } else if mode == "anthropic_bad" {
+            let _ = http_stream_write(conn, "event: message_start\ndata: " + r#"{"type":"message_start","message":{"error":false,"usage":{"input_tokens":1}}}"# + "\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        } else {
+            let _ = http_stream_write(conn, "data: " + r#"{"choices":[{"delta":{"content":"partial"},"finish_reason":"stop"}]}"# + "\n\n")
+            if mode == "chat_malformed" {
+                let _ = http_stream_write(conn, "data: " + r#"{"choices":[{"text":"CANARY_SECRET"# + "\n\n")
+            } else {
+                let _ = http_stream_write(conn, "data: " + r#"{"choices":[],"error":""}"# + "\n\n")
+            }
+            let _ = http_stream_write(conn, "data: [DONE]\n\n")
+        }
+        http_stream_end(conn)
     } else if mode == "chat_json" {
         let json_resp = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"json fallback\"}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10}}"
         let _ = http_respond(conn, 200, "application/json", json_resp)
@@ -270,6 +286,37 @@ test "adapters call_http_adapter falls back to json body when content type is no
     assert rep.contains("stream_true=true")
 }
 
+test "adapters HTTP streams reject invalid envelopes without exposing payloads" with net, fake_clock(3500), async {
+    for mode in ["responses_bad", "chat_bad", "anthropic_bad", "chat_malformed"] {
+        let srv = http_listen("127.0.0.1:0")?
+        let port = http_local_port(srv)?
+        let proto = if mode == "responses_bad" { "openai_responses" } else if mode == "anthropic_bad" { "anthropic_messages" } else { "openai_chat" }
+        let route = stream_route(proto, "test", f"http://127.0.0.1:{port}")
+        let req = stream_request(true)
+        let payload = build_adapter_request_body(route, req)?
+        let ch: chan<str> = chan(1)
+        let mut result = uninit_result()
+        scope {
+            spawn mock_sse_server(srv, mode, ch)
+            result = call_http_adapter(route, req, "", payload, 15000, now_ms())
+        }
+        let _ = recv(ch)
+        http_close(srv)
+        match result {
+            Ok(_) => assert false
+            Err(e) {
+                assert e.http_status == 200
+                assert not e.message.contains("CANARY_SECRET")
+                if mode == "chat_malformed" {
+                    assert e.message.contains("sse_malformed_json")
+                } else {
+                    assert e.message.contains("json envelope contains an error")
+                }
+            }
+        }
+    }
+}
+
 test "adapters call_http_adapter returns Err with http status for non 200 sse requests" with net, fake_clock(4000), async {
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
@@ -292,7 +339,7 @@ test "adapters call_http_adapter returns Err with http status for non 200 sse re
         Err(e) {
             assert e.http_status == 429
             assert e.kind == "retryable_rate_limit"
-            assert e.message.contains("slow down")
+            assert e.message == "http_status_429"
         }
     }
 }
