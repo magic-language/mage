@@ -68,6 +68,32 @@ test "CLAUDE_CODE_OAUTH_TOKEN discovery rejects metered Anthropic keys" with fs 
     assert oauth.source == "env:CLAUDE_CODE_OAUTH_TOKEN"
     assert oauth.is_oauth
 }
+
+test "Claude and Pi OAuth discovery skip metered and invalid Anthropic credentials" with fs, env, exec, rand {
+    let root = f"/tmp/mage_oauth_invalid_{rand_u64()}"
+    fs_mkdir_all(f"{root}/.claude")?
+    fs_mkdir_all(f"{root}/.pi/agent")?
+    let claude = f"{root}/.claude/.credentials.json"
+    let pi = f"{root}/.pi/agent/auth.json"
+    for token in ["sk-ant-api03-metered-mock", "invalid-oauth-mock"] {
+        fs_write_text(claude, "{\"claudeAiOauth\":{\"accessToken\":\"" + token + "\",\"expiresAt\":500}}")?
+        fs_write_text(pi, "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"" + token + "\",\"expires\":500}}")?
+        for now in [100, 1000] {
+            let cred = discover_anthropic_oauth_in(root, now, false)
+            assert cred.token == ""
+            assert cred.source == ""
+            assert not cred.is_oauth
+            assert not cred.expired
+            assert discover_default_subscription_in(root, now, false) == ""
+        }
+    }
+    fs_write_text(pi, r#"{"anthropic":{"type":"oauth","access":"sk-ant-oat01-pi-fallback","expires":500}}"#)?
+    let fallback = discover_anthropic_oauth_with_env_token(root, 100, "sk-ant-api03-env-mock")
+    assert fallback.token == "sk-ant-oat01-pi-fallback"
+    assert fallback.source == "file:~/.pi/agent/auth.json"
+    let _ = exec_run("rm", ["-rf", root], "/tmp", 5000)
+}
+
 test "openai_codex and github_copilot config routes, endpoints, and codex responses payload" {
     let cfg = parse_config_toml("[routes.codex]\nprotocol = \"openai_codex\"\nmodel = \"gpt-5.4\"\n\n[routes.copilot]\nprotocol = \"github_copilot\"\nmodel = \"gpt-4.1\"\n")?
     let cr = resolve_role_route(cfg, "worker", "codex")

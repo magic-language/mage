@@ -119,7 +119,7 @@ fn discover_anthropic_oauth_with_env_token(home: str, now_unix_ms: i64, env_tok:
         let sub = oauth_j_raw(claude_raw, "claudeAiOauth")
         let tok = oauth_j_str(sub, "accessToken")
         let exp = oauth_j_i64(sub, "expiresAt")
-        if tok != "" {
+        if is_anthropic_oauth_token(tok) {
             if oauth_is_expired(exp, now_unix_ms) {
                 saw_expired = true
                 expired_src = "file:~/.claude/.credentials.json"
@@ -140,7 +140,7 @@ fn discover_anthropic_oauth_with_env_token(home: str, now_unix_ms: i64, env_tok:
         let sub = oauth_j_raw(pi_raw, "anthropic")
         let tok = oauth_j_str(sub, "access")
         let exp = oauth_j_i64(sub, "expires")
-        if tok != "" {
+        if is_anthropic_oauth_token(tok) {
             if oauth_is_expired(exp, now_unix_ms) {
                 saw_expired = true
                 if expired_src == "" {
