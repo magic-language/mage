@@ -1,4 +1,5 @@
 import ../src/refinery
+import ../src/oracle
 
 priv fn tgit(dir: str, git_args: [str], timeout_ms: i64) -> Result<(i64, str, str), str> needs { exec } {
     let env_map: Map<str, str> = {}
@@ -245,4 +246,133 @@ test "base branch advances via update-ref when another branch is checked out" wi
     let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
     assert br_rc == 0
     assert br_out.trim() == ""
+}
+
+test "clean linked worktree owning base branch is fast-forwarded on promotion" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_lwt_clean_{rand_u64()}"
+    init_test_repo(dir)?
+    let owner = f"/tmp/mage_test_rf_owner_clean_{rand_u64()}"
+    let _ = tgit_ok(dir, ["checkout", "-b", "dev_main"], 15000)?
+    let _ = tgit_ok(dir, ["worktree", "add", owner, "master"], 30000)?
+    let base_before = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+    let owner_head_before = tgit_ok(owner, ["rev-parse", "HEAD"], 10000)?
+    assert owner_head_before == base_before
+    let current_ref = tgit_ok(dir, ["symbolic-ref", "--short", "HEAD"], 10000)?
+    assert current_ref == "dev_main"
+    let dev_head_before = tgit_ok(dir, ["rev-parse", "HEAD"], 10000)?
+    assert dev_head_before == base_before
+
+    let res = integrate_branch_isolated(dir, "master", "worker", "task_lwt_clean", "test -f worker.txt", 60000)?
+    assert res.ok
+    assert res.failure_phase == ""
+    assert res.error_msg == ""
+    assert res.merged_sha != base_before
+
+    let base_after = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+    assert base_after == res.merged_sha
+    let owner_head_after = tgit_ok(owner, ["rev-parse", "HEAD"], 10000)?
+    assert owner_head_after == res.merged_sha
+    assert fs_exists(f"{owner}/worker.txt")?
+    let owner_status = tgit_ok(owner, ["status", "--porcelain"], 10000)?
+    assert owner_status == ""
+
+    let dev_ref_after = tgit_ok(dir, ["symbolic-ref", "--short", "HEAD"], 10000)?
+    assert dev_ref_after == "dev_main"
+    let dev_head_after = tgit_ok(dir, ["rev-parse", "HEAD"], 10000)?
+    assert dev_head_after == dev_head_before
+    assert not fs_exists(f"{dir}/worker.txt")?
+
+    let _ = tgit(dir, ["worktree", "remove", "--force", owner], 30000)?
+    let wt_list = tgit_ok(dir, ["worktree", "list", "--porcelain"], 15000)?
+    assert not wt_list.contains("mage_refinery_")
+    let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
+    assert br_rc == 0
+    assert br_out.trim() == ""
+}
+
+test "dirty linked worktree owning base branch rejects promotion" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_lwt_dirty_{rand_u64()}"
+    init_test_repo(dir)?
+    let owner = f"/tmp/mage_test_rf_owner_dirty_{rand_u64()}"
+    let _ = tgit_ok(dir, ["checkout", "-b", "dev_dirty"], 15000)?
+    let _ = tgit_ok(dir, ["worktree", "add", owner, "master"], 30000)?
+    let base_before = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+    fs_write_text(f"{owner}/base.txt", "owner uncommitted edit\n")?
+
+    let res = integrate_branch_isolated(dir, "master", "worker", "task_lwt_dirty", "true", 60000)?
+    assert not res.ok
+    assert res.failure_phase == "base_dirty"
+    assert res.error_msg.starts_with("base_dirty")
+    assert res.merged_sha != ""
+    assert res.conflicts == 0
+
+    let base_after = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+    assert base_after == base_before
+    let owner_head_after = tgit_ok(owner, ["rev-parse", "HEAD"], 10000)?
+    assert owner_head_after == base_before
+    let owner_content = fs_read_text(f"{owner}/base.txt")?
+    assert owner_content.contains("owner uncommitted edit")
+    assert not fs_exists(f"{owner}/worker.txt")?
+    let dev_ref_after = tgit_ok(dir, ["symbolic-ref", "--short", "HEAD"], 10000)?
+    assert dev_ref_after == "dev_dirty"
+
+    let _ = tgit(dir, ["worktree", "remove", "--force", owner], 30000)?
+    let wt_list = tgit_ok(dir, ["worktree", "list", "--porcelain"], 15000)?
+    assert not wt_list.contains("mage_refinery_")
+    let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
+    assert br_rc == 0
+    assert br_out.trim() == ""
+}
+
+test "unmodified baseline and failed test runs cannot replace a verified checkpoint" {
+    assert checkpoint_is_verified(17, true, 4)
+    assert not checkpoint_is_verified(0, false, 0)
+    assert not checkpoint_is_verified(-1, false, 3)
+    assert checkpoint_is_verified(-1, true, 3)
+    assert not checkpoint_is_verified(17, true, 0)
+
+    assert not should_replace_best(17, true, 4, 17, true, 0)
+    assert not should_replace_best(17, true, 4, 0, false, 0)
+    assert not should_replace_best(17, true, 4, -1, false, 0)
+    assert should_replace_best(-1, false, 0, 17, false, 1)
+    assert should_replace_best(17, true, 4, 18, true, 4)
+    assert not should_replace_best(17, true, 4, 12, false, 6)
+    assert partial_progress_beats(0, false, 1, 0, true, 1)
+    assert reflect_checkpoint_score(1, true, 1) > reflect_checkpoint_score(1, false, 1)
+
+    assert not is_better_checkpoint(17, true, 4, 17, true, 0)
+    assert not is_better_checkpoint(17, true, 4, 0, false, 0)
+    assert is_better_checkpoint(17, true, 4, 18, false, 4)
+
+    let verified = BestCheckpoint(
+        best_turn: 4,
+        best_mutations: 4,
+        best_test_pass_count: 17,
+        best_check_ok: true,
+        best_commit_sha: "sha_good",
+        updated_at_ms: 100
+    )
+    let baseline = BestCheckpoint(
+        best_turn: 1,
+        best_mutations: 0,
+        best_test_pass_count: 0,
+        best_check_ok: true,
+        best_commit_sha: "",
+        updated_at_ms: 50
+    )
+    let failed_run = BestCheckpoint(
+        best_turn: 6,
+        best_mutations: 5,
+        best_test_pass_count: 0,
+        best_check_ok: false,
+        best_commit_sha: "sha_bad",
+        updated_at_ms: 200
+    )
+    assert checkpoint_is_eligible(verified)
+    assert not checkpoint_is_eligible(baseline)
+    assert not checkpoint_is_eligible(failed_run)
+    assert not should_replace_best_checkpoint(verified, baseline)
+    assert not should_replace_best_checkpoint(verified, failed_run)
+    assert should_replace_best_checkpoint(baseline, verified)
+    assert should_replace_best_checkpoint(failed_run, verified)
 }
