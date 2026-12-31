@@ -101,6 +101,156 @@ fn oracle_is_complete(score: i64, total: i64, holdout_score: i64, holdout_total:
     return true
 }
 
+fn checkpoint_is_verified(test_passes: i64, check_ok: bool, mutations: i64) -> bool {
+    requires test_passes >= -1
+    requires mutations >= 0
+    if mutations <= 0 {
+        return false
+    }
+    if test_passes > 0 {
+        return true
+    }
+    return check_ok
+}
+
+fn reflect_checkpoint_score(test_passes: i64, check_ok: bool, mutations: i64) -> i64 {
+    requires test_passes >= -1
+    requires mutations >= 0
+    let cap_t = min(max(test_passes, 0), 100000000)
+    let cap_m = min(max(mutations, 0), 100000000)
+    let base = cap_t * 4 + cap_m * 2
+    if check_ok {
+        return base + 1
+    }
+    return base
+}
+
+fn partial_progress_beats(
+    prev_tests: i64,
+    prev_check_ok: bool,
+    prev_mutations: i64,
+    new_tests: i64,
+    new_check_ok: bool,
+    new_mutations: i64
+) -> bool {
+    requires prev_tests >= -1 and new_tests >= -1
+    requires prev_mutations >= 0 and new_mutations >= 0
+    let safe_prev_t = max(prev_tests, 0)
+    let safe_new_t = max(new_tests, 0)
+    let safe_prev_m = max(prev_mutations, 0)
+    let safe_new_m = max(new_mutations, 0)
+    if safe_new_t > safe_prev_t {
+        return true
+    }
+    if safe_new_t < safe_prev_t {
+        return false
+    }
+    if new_check_ok and not prev_check_ok {
+        return true
+    }
+    if prev_check_ok and not new_check_ok {
+        return false
+    }
+    return safe_new_m > safe_prev_m
+}
+
+fn should_replace_best(
+    prev_tests: i64,
+    prev_check_ok: bool,
+    prev_mutations: i64,
+    new_tests: i64,
+    new_check_ok: bool,
+    new_mutations: i64
+) -> bool {
+    requires prev_tests >= -1 and new_tests >= -1
+    requires prev_mutations >= 0 and new_mutations >= 0
+    ensures new_mutations <= 0 => not result
+    let safe_prev_m = max(prev_mutations, 0)
+    let safe_new_m = max(new_mutations, 0)
+    let safe_prev_t = max(prev_tests, -1)
+    let safe_new_t = max(new_tests, -1)
+    if safe_new_m <= 0 {
+        return false
+    }
+    let new_verified = checkpoint_is_verified(safe_new_t, new_check_ok, safe_new_m)
+    let prev_verified = checkpoint_is_verified(safe_prev_t, prev_check_ok, safe_prev_m)
+    if new_verified and not prev_verified {
+        return true
+    }
+    if prev_verified and not new_verified {
+        return false
+    }
+    if new_verified and prev_verified {
+        if safe_new_t > safe_prev_t {
+            return true
+        }
+        if safe_new_t < safe_prev_t {
+            return false
+        }
+        if safe_new_m > safe_prev_m {
+            return true
+        }
+        if safe_new_m < safe_prev_m {
+            return false
+        }
+        return new_check_ok and not prev_check_ok
+    }
+    return partial_progress_beats(safe_prev_t, prev_check_ok, safe_prev_m, safe_new_t, new_check_ok, safe_new_m)
+}
+
+priv fn checkpoint_from_fields(
+    turn: i64,
+    mutations: i64,
+    test_passes: i64,
+    check_ok: bool,
+    commit_sha: str,
+    updated_at_ms: i64
+) -> BestCheckpoint {
+    let safe_m = max(mutations, 0)
+    let safe_t = max(test_passes, -1)
+    let safe_ok = check_ok and checkpoint_is_verified(safe_t, check_ok, safe_m)
+    return BestCheckpoint(
+        best_turn: turn,
+        best_mutations: safe_m,
+        best_test_pass_count: max(safe_t, 0),
+        best_check_ok: safe_ok,
+        best_commit_sha: commit_sha,
+        updated_at_ms: updated_at_ms
+    )
+}
+
+fn checkpoint_is_eligible(cp: BestCheckpoint) -> bool {
+    return checkpoint_is_verified(cp.best_test_pass_count, cp.best_check_ok, cp.best_mutations)
+}
+
+fn should_replace_best_checkpoint(prev: BestCheckpoint, candidate: BestCheckpoint) -> bool {
+    requires candidate.best_mutations >= 0
+    requires prev.best_mutations >= 0
+    requires candidate.best_test_pass_count >= 0
+    requires prev.best_test_pass_count >= 0
+    return should_replace_best(
+        prev.best_test_pass_count,
+        prev.best_check_ok,
+        prev.best_mutations,
+        candidate.best_test_pass_count,
+        candidate.best_check_ok,
+        candidate.best_mutations
+    )
+}
+
+fn build_best_checkpoint(
+    turn: i64,
+    mutations: i64,
+    test_passes: i64,
+    check_ok: bool,
+    commit_sha: str,
+    updated_at_ms: i64
+) -> BestCheckpoint {
+    requires mutations >= 0
+    ensures result.best_mutations >= 0
+    return checkpoint_from_fields(turn, mutations, test_passes, check_ok, commit_sha, updated_at_ms)
+}
+
 fn is_better_checkpoint(
     prev_tests: i64,
     prev_check_ok: bool,
@@ -119,13 +269,7 @@ fn is_better_checkpoint(
     if new_tests < prev_tests {
         return false
     }
-    if new_check_ok and not prev_check_ok and new_mutations > 0 {
-        return true
-    }
-    if new_check_ok and new_mutations > prev_mutations {
-        return true
-    }
-    return false
+    return should_replace_best(prev_tests, prev_check_ok, prev_mutations, new_tests, new_check_ok, new_mutations)
 }
 
 priv fn fixture_in_list(xs: [str], target: str) -> bool {
