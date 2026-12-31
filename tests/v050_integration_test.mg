@@ -1493,3 +1493,188 @@ test "v050 G4 reserved preflight payload is byte identical to the transmitted wi
     }
     let _ = trace_handle
 }
+
+test "v050 read-root allowlists external directories for read search find_files outline while writes stay locked to owned_files" with fs, exec, env, fake_clock(150000), async, rand {
+    let dir = f"/tmp/mage_v050_readroot_{rand_u64()}"
+    let ext = f"/tmp/mage_v050_extrepo_{rand_u64()}"
+    fs_mkdir_all(f"{dir}/src")?
+    fs_mkdir_all(f"{ext}/pkg")?
+    fs_write_text(f"{dir}/src/local.mg", "fn local_fn() -> i64 {\n    return 1\n}\n")?
+    fs_write_text(f"{ext}/pkg/external.mg", "pub fn external_fn() -> i64 {\n    return 2\n}\n")?
+
+    let roots = collect_read_roots([ext], [], dir)
+    assert roots.len() == 1
+    assert roots[0] == ext
+    let saved = save_read_roots(dir, [ext])?
+    assert saved == 1
+    let loaded = load_read_roots(dir)
+    assert loaded.len() == 1
+    assert loaded[0] == ext
+
+    let coord = coordinator_new(200000, 20, 1, 1, 1)?
+    let mut revs: Map<str, str> = {}
+    let read_calls: [ToolCall] = [
+        ToolCall(id: "rr1", name: "read", input_json: f"{{\"path\":\"{ext}/pkg/external.mg\"}}"),
+        ToolCall(id: "rr2", name: "outline", input_json: f"{{\"path\":\"{ext}/pkg/external.mg\"}}"),
+        ToolCall(id: "rr3", name: "search", input_json: f"{{\"pattern\":\"external_fn\",\"path\":\"{ext}\"}}"),
+        ToolCall(id: "rr4", name: "find_files", input_json: f"{{\"pattern\":\"{ext}/pkg/*.mg\"}}")
+    ]
+    let outs = execute_tool_batch_with_state(dir, f"{dir}/.mage/spill", 1, read_calls, [], coord, mut revs, false, true, 0, 0)
+    assert outs.len() == 4
+    assert outs[0].ok
+    assert outs[0].output.contains("external_fn")
+    assert outs[1].ok
+    assert outs[1].output.contains("L1:")
+    assert outs[2].ok
+    assert outs[2].output.contains("external_fn")
+    assert outs[3].ok
+    assert outs[3].output.contains("external.mg")
+
+    let no_roots_dir = f"/tmp/mage_v050_noroot_{rand_u64()}"
+    fs_mkdir_all(f"{no_roots_dir}/src")?
+    let block_calls: [ToolCall] = [
+        ToolCall(id: "nb1", name: "read", input_json: f"{{\"path\":\"{ext}/pkg/external.mg\"}}")
+    ]
+    let mut revs2: Map<str, str> = {}
+    let coord2 = coordinator_new(200000, 20, 1, 1, 1)?
+    let blocked = execute_tool_batch_with_state(no_roots_dir, f"{no_roots_dir}/.mage/spill", 1, block_calls, [], coord2, mut revs2, false, true, 0, 0)
+    assert blocked.len() == 1
+
+    let mut revs3: Map<str, str> = {}
+    let owned_write: [ToolCall] = [
+        ToolCall(id: "ow1", name: "write", input_json: f"{{\"path\":\"{ext}/pkg/external.mg\",\"content\":\"fn x() -> i64 {{ return 9 }}\\n\"}}")
+    ]
+    let wout = execute_tool_batch_with_state(dir, f"{dir}/.mage/spill", 2, owned_write, ["src/local.mg"], coord, mut revs3, true, false, 1, 0)
+    assert wout.len() == 1
+    assert not wout[0].ok
+    assert wout[0].output.contains("owned_file_violation")
+    assert fs_read_text(f"{ext}/pkg/external.mg")?.contains("return 2")
+}
+
+test "v050 multi-hunk atomic edit applies sequentially on one revision check and rolls back on a bad hunk" with fs, exec, env, fake_clock(160000), async, rand {
+    let dir = f"/tmp/mage_v050_multihunk_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    let original = "fn alpha() -> i64 {\n    return 1\n}\n\nfn beta() -> i64 {\n    return 2\n}\n"
+    fs_write_text(f"{dir}/multi.mg", original)?
+    let coord = coordinator_new(200000, 20, 1, 1, 1)?
+    let rev = file_rev(original)
+
+    let mut revs: Map<str, str> = {}
+    let ok_calls: [ToolCall] = [
+        ToolCall(
+            id: "mh1",
+            name: "edit",
+            input_json: f"{{\"path\":\"multi.mg\",\"expected_rev\":\"{rev}\",\"edits\":[{{\"old_text\":\"return 1\",\"new_text\":\"return 11\"}},{{\"old_text\":\"return 2\",\"new_text\":\"return 22\"}}]}}"
+        )
+    ]
+    let outs = execute_tool_batch_with_state(dir, f"{dir}/.mage/spill", 1, ok_calls, ["multi.mg"], coord, mut revs, true, false, 1, 0)
+    assert outs.len() == 1
+    assert outs[0].ok
+    assert outs[0].output.contains("hunks=2")
+    let after = fs_read_text(f"{dir}/multi.mg")?
+    assert after.contains("return 11")
+    assert after.contains("return 22")
+    assert not after.contains("return 1\n")
+    assert not after.contains("return 2\n")
+
+    let snapshot = after
+    let rev2 = file_rev(snapshot)
+    let mut revs2: Map<str, str> = {}
+    let bad_calls: [ToolCall] = [
+        ToolCall(
+            id: "mh2",
+            name: "edit",
+            input_json: f"{{\"path\":\"multi.mg\",\"expected_rev\":\"{rev2}\",\"edits\":[{{\"old_text\":\"return 11\",\"new_text\":\"return 111\"}},{{\"old_text\":\"NO_SUCH_TEXT_999\",\"new_text\":\"nope\"}}]}}"
+        )
+    ]
+    let bad_outs = execute_tool_batch_with_state(dir, f"{dir}/.mage/spill", 2, bad_calls, ["multi.mg"], coord, mut revs2, true, false, 2, 0)
+    assert bad_outs.len() == 1
+    assert not bad_outs[0].ok
+    assert bad_outs[0].output.contains("atomic rollback")
+    assert fs_read_text(f"{dir}/multi.mg")? == snapshot
+}
+
+test "v050 identical-call loop detector blocks only repeated identical calls while distinct reads stay allowed" with fs, exec, env, fake_clock(170000), async, rand {
+    let dir = f"/tmp/mage_v050_loopdet_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/a.txt", "alpha\n")?
+    fs_write_text(f"{dir}/b.txt", "beta\n")?
+    fs_write_text(f"{dir}/c.txt", "gamma\n")?
+
+    let g0 = repeat_call_guard_new()
+    let k = make_repeat_call_key("read", "{\"path\":\"a.txt\"}")
+    let mut g = g0
+    assert repeat_call_guard_note(mut g, k) == 1
+    assert repeat_call_guard_note(mut g, k) == 2
+    assert not repeat_call_is_blocked(2)
+    assert repeat_call_guard_note(mut g, k) == 3
+    assert repeat_call_is_blocked(3)
+    assert make_repeat_call_key("read", "{\"path\":\"b.txt\"}") != k
+
+    let coord = coordinator_new(200000, 20, 1, 1, 1)?
+    let mut revs: Map<str, str> = {}
+    let distinct: [ToolCall] = [
+        ToolCall(id: "d1", name: "read", input_json: "{\"path\":\"a.txt\"}"),
+        ToolCall(id: "d2", name: "read", input_json: "{\"path\":\"b.txt\"}"),
+        ToolCall(id: "d3", name: "read", input_json: "{\"path\":\"c.txt\"}")
+    ]
+    let douts = execute_tool_batch_with_state(dir, f"{dir}/.mage/spill", 1, distinct, [], coord, mut revs, false, true, 0, 0)
+    assert douts.len() == 3
+    assert douts[0].ok
+    assert douts[1].ok
+    assert douts[2].ok
+    assert not douts[0].output.contains("identical_call_loop")
+
+    let repeated: [ToolCall] = [
+        ToolCall(id: "r1", name: "read", input_json: "{\"path\":\"a.txt\"}"),
+        ToolCall(id: "r2", name: "read", input_json: "{\"path\":\"a.txt\"}"),
+        ToolCall(id: "r3", name: "read", input_json: "{\"path\":\"a.txt\"}")
+    ]
+    let mut revs2: Map<str, str> = {}
+    let routs = execute_tool_batch_with_state(dir, f"{dir}/.mage/spill", 2, repeated, [], coord, mut revs2, false, true, 0, 0)
+    assert routs.len() == 3
+    assert routs[0].ok
+    assert routs[1].ok
+    assert not routs[2].ok
+    assert routs[2].output.contains("identical_call_loop")
+    assert repeat_call_guard_message("read", "{\"path\":\"a.txt\"}", 3).contains("identical_call_loop")
+    assert read_turn_soft_hint("read").contains("advisory")
+}
+
+test "v050 magic quick reference is injected only when magic.toml exists in the repo root" with fs, rand {
+    let dir = f"/tmp/mage_v050_quickref_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    assert magic_quick_reference_for_workdir(dir) == ""
+    fs_write_text(f"{dir}/magic.toml", "[package]\nname = \"demo\"\n")?
+    let qr = magic_quick_reference_for_workdir(dir)
+    assert qr.contains("Magic Quick Reference")
+    assert qr.contains("fn ")
+    assert qr.contains("struct ")
+    assert qr.contains("enum ")
+    assert qr.contains("Result<T, str>")
+    assert qr.contains("Option<T>")
+    assert qr.contains("match ")
+    assert qr.contains("let mut")
+    assert qr.contains("f\"")
+    assert qr.contains("needs { fs, exec, net, clock")
+    assert qr.contains("ZERO comments")
+    assert qr.contains("magic check --json")
+    assert qr.contains("magic test")
+    assert qr.len() < 3000
+}
+
+test "v050 tool_search_fast passes max-filesize and exclusion globs to rg" with fs, exec, rand {
+    let dir = f"/tmp/mage_v050_fastrg_{rand_u64()}"
+    fs_mkdir_all(f"{dir}/src")?
+    fs_mkdir_all(f"{dir}/.mage")?
+    fs_mkdir_all(f"{dir}/target")?
+    fs_write_text(f"{dir}/src/keep.mg", "needle_token here\n")?
+    fs_write_text(f"{dir}/.mage/spill.log", "needle_token hidden\n")?
+    fs_write_text(f"{dir}/target/out.txt", "needle_token hidden\n")?
+    let (out, m, _, _) = tool_search_fast(dir, "needle_token", "", "", 50)?
+    assert m == 1
+    assert out.contains("src/keep.mg:1:")
+    assert not out.contains("spill.log")
+    assert not out.contains("target/out.txt")
+}
+

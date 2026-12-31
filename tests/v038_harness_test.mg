@@ -256,3 +256,199 @@ test "v044 zero-hold terminal rejection relays wakeup to queued subscription wai
     assert max_turns_count == 2
     assert coord_provider_waiters_count(coord) == 0
 }
+
+priv fn max_turns_probe(coord: Mutex<Coordinator>, out: chan<str>, ready: chan<i64>) needs { clock, async } {
+    send(ready, 1)
+    match coord_acquire_provider_turn_ex(coord, 100, 50) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            let _ = coord_refund_provider_turn(coord, move lease)
+            send(out, "ok")
+        }
+        Err(e) => send(out, e)
+    }
+}
+
+test "v055 errored provider waiter leaves no phantom entry that steals a later wake" with fake_clock(1000), async {
+    let coord = coordinator_new(1000, 1, 4, 4, 1)?
+    let (lease1, _, _) = coord_acquire_provider_turn_ex(coord, 100, 50)?
+    let ready: chan<i64> = chan(2)
+    let out: chan<str> = chan(2)
+    scope {
+        spawn max_turns_probe(coord, out, ready)
+        let _ = recv(ready)
+        assert recv(out) == "max_turns_reached"
+        assert coord_provider_waiters_count(coord) == 0
+        let _ = coord_refund_provider_turn(coord, move lease1)
+    }
+    assert coord_provider_waiters_count(coord) == 0
+    let live: chan<str> = chan(2)
+    scope {
+        spawn live_budget_waiter(coord, live)
+    }
+    assert recv(live) == "ok"
+    assert coord_provider_waiters_count(coord) == 0
+}
+
+priv fn big_hold_budget_waiter(coord: Mutex<Coordinator>, ready: chan<i64>, out: chan<str>) needs { clock, async } {
+    send(ready, 1)
+    match coord_acquire_provider_turn_ex(coord, 700, 400) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            let _ = coord_refund_provider_turn(coord, move lease)
+            send(out, "ok")
+        }
+        Err(e) => send(out, e)
+    }
+}
+
+priv fn small_hold_permit_waiter(coord: Mutex<Coordinator>, ready: chan<i64>, out: chan<(str, i64)>) needs { clock, async } {
+    send(ready, 2)
+    let t0 = now_ms()
+    match coord_acquire_provider_turn_for_mode(coord, BillingMode.Subscription, 50, 5000) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            let dt = now_ms() - t0
+            let _ = coord_settle_provider_turn(coord, move lease, 0, false)
+            send(out, ("ok", dt))
+        }
+        Err(e) => send(out, (e, now_ms() - t0))
+    }
+}
+
+test "v055 released permit wakes permit waiters while budget queue stays stalled" with fake_clock(1000), async {
+    let coord = coordinator_new(1000, 10, 4, 1, 1)?
+    let (lease_a, _, _) = coord_acquire_provider_turn_ex(coord, 600, 100)?
+    let ready: chan<i64> = chan(4)
+    let out_b: chan<str> = chan(1)
+    let out_p: chan<(str, i64)> = chan(1)
+    scope {
+        spawn big_hold_budget_waiter(coord, ready, out_b)
+        let _ = recv(ready)
+        while coord_provider_waiters_count(coord) < 1 {
+            sleep_ms(1)
+        }
+        spawn small_hold_permit_waiter(coord, ready, out_p)
+        let _ = recv(ready)
+        while coord_provider_waiters_count(coord) < 2 {
+            sleep_ms(1)
+        }
+        let _ = coord_refund_provider_turn(coord, move lease_a)
+    }
+    let (pres, pdt) = recv(out_p)
+    assert pres == "ok"
+    assert pdt < 200
+    assert recv(out_b) == "ok"
+}
+
+test "v055 failed lease settle restores the reserved budget instead of leaking it" with fake_clock(1000), async {
+    let coord = coordinator_new(1000, 10, 4, 4, 1)?
+    let (lease_a, _, _) = coord_acquire_provider_turn_ex(coord, 400, 100)?
+    let snap_full = coord_snapshot(coord)
+    assert snap_full.reserved_units == 400
+    match coord_settle_provider_turn_ex(coord, move lease_a, 0, false) {
+        Ok(_) {}
+        Err(e) {
+            assert false
+        }
+    }
+    let snap_mid = coord_snapshot(coord)
+    assert snap_mid.reserved_units == 0
+    assert snap_mid.provider_inflight == 0
+    let (lease_c, _, _) = coord_acquire_provider_turn_ex(coord, 400, 100)?
+    match coord_settle_provider_turn_ex(coord, move lease_c, 400, false) {
+        Ok(_) {}
+        Err(e) {
+            assert false
+        }
+    }
+    let snap = coord_snapshot(coord)
+    assert snap.reserved_units == 0
+    assert snap.provider_inflight == 0
+    assert snap.spent_units == 400
+    assert snap.remaining_units == 600
+}
+
+test "v055 forfeit accounting is not double counted when the lease cannot be forfeited" with fake_clock(1000), async {
+    let coord = coordinator_new(1000, 10, 4, 4, 1)?
+    let (lease_a, _, _) = coord_acquire_provider_turn_ex(coord, 500, 100)?
+    let snap_before = coord_snapshot(coord)
+    assert snap_before.reserved_units == 500
+    match coord_forfeit_provider_retry_ex(coord, move lease_a) {
+        Ok(_) {}
+        Err(e) {
+            assert false
+        }
+    }
+    let snap = coord_snapshot(coord)
+    assert snap.reserved_units == 0
+    assert snap.provider_inflight == 0
+    assert snap.total_forfeited_units == 500
+    assert snap.total_ambiguous_forfeits == 1
+}
+
+priv fn refinery_waiter(coord: Mutex<Coordinator>, out: chan<str>) needs { clock, async } {
+    match coord_acquire_refinery_ex(coord, 60) {
+        Ok(_) {
+            coord_release_refinery(coord, true)
+            send(out, "acquired")
+        }
+        Err(e) => send(out, e)
+    }
+}
+
+test "v055 refinery acquire is bounded and double release is a no-op" with fake_clock(1000), async {
+    let coord = coordinator_new(1000, 10, 4, 4, 1)?
+    let _ = coord_acquire_refinery(coord)
+    let out: chan<str> = chan(1)
+    scope {
+        spawn refinery_waiter(coord, out)
+    }
+    assert recv(out) == "refinery_permit_timeout"
+    coord_release_refinery(coord, false)
+    coord_release_refinery(coord, false)
+    let snap = coord_snapshot(coord)
+    assert snap.total_merges_failed == 1
+    assert snap.total_merges_ok == 0
+    let mut acquired = false
+    match coord_acquire_refinery_ex(coord, 50) {
+        Ok(_) { acquired = true }
+        Err(_) { assert false }
+    }
+    assert acquired
+    coord_release_refinery(coord, true)
+    let snap2 = coord_snapshot(coord)
+    assert snap2.total_merges_ok == 1
+    assert snap2.total_merges_failed == 1
+}
+
+priv fn delegate_child_permits(coord: Mutex<Coordinator>, out: chan<str>) needs { clock, async } {
+    let mut i: i64 = 0
+    while i < 4 {
+        let got = match coord_acquire_worker_delegated(coord, 500) {
+            Ok(v) => v
+            Err(e) {
+                send(out, e)
+                return
+            }
+        }
+        coord_release_worker_delegated(coord, got == 1)
+        i += 1
+    }
+    send(out, "ok")
+}
+
+test "v055 delegated sub-agents do not deadlock on permits held by the parent" with fake_clock(1000), async {
+    let coord = coordinator_new(1000, 10, 1, 1, 1)?
+    let _ = coord_acquire_worker(coord)
+    assert coord_worker_permits_in_use(coord) == 1
+    assert coord_free_worker_permits(coord) == 0
+    let out: chan<str> = chan(1)
+    scope {
+        spawn delegate_child_permits(coord, out)
+    }
+    assert recv(out) == "ok"
+    coord_release_worker(coord)
+    assert coord_worker_permits_in_use(coord) == 0
+    assert coord_worker_nested_count(coord) == 0
+}

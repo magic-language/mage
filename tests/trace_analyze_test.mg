@@ -86,8 +86,8 @@ test "trace analyzer aggregates streamed turns, slow turns, providers, and rejec
     assert report.contains("Time split: LLM 39000 ms (98%) | Tools 575 ms (1%)")
     assert report.contains("Tokens: prompt=6000 cached=3300 (55% hit) output=13400 | cost=$0.0067")
     assert report.contains("Slow turns (>=30s): 1 (31000 ms, 79% of LLM time) | >=10k out: 1")
-    assert report.contains("  anthropic: turns=2 avg_tps=100 avg_ms=3000 max_ms=5000")
-    assert report.contains("  openrouter: turns=2 avg_tps=500 avg_ms=16500 max_ms=31000")
+    assert report.contains("  anthropic: turns=2 avg_tps=150 avg_ms=3000 max_ms=5000")
+    assert report.contains("  openrouter: turns=2 avg_tps=378 avg_ms=16500 max_ms=31000")
     assert report.contains("  policy_denied: 2")
     assert report.contains("  stale_rev: 1")
     assert not report.contains("http_500:")
@@ -119,7 +119,7 @@ test "trace analyzer reads trace files written by the trace writer" with fs, ran
     let report = analyze_trace_file(path)?
     assert report.contains("LLM turns: 1 (streamed: 1 / 100%, errors: 0)")
     assert report.contains("Time split: LLM 2000 ms (83%) | Tools 400 ms (16%)")
-    assert report.contains("  openrouter: turns=1 avg_tps=500 avg_ms=2000 max_ms=2000")
+    assert report.contains("  openrouter: turns=1 avg_tps=131 avg_ms=2000 max_ms=2000")
     let _ = fs_remove(path)
 }
 

@@ -18,6 +18,7 @@ struct ProviderResponse {
     assistant_text: str
     tool_calls: [ToolCall]
     raw_content_json: str
+    continuation: [str]
     usage: TokenUsage
     http_status: i64
     request_bytes: i64
@@ -67,6 +68,9 @@ struct AnthropicStreamAcc {
     block_ids: [str]
     block_names: [str]
     block_inputs: [str]
+    block_signatures: [str]
+    block_raw: [str]
+    block_extras: [str]
     chunk_blocks: [i64]
     chunk_texts: [str]
     stop_reason: str
@@ -76,6 +80,8 @@ struct AnthropicStreamAcc {
     output_tokens: i64
     cache_read_tokens: i64
     cache_write_tokens: i64
+    reasoning_chunks: i64
+    reasoning_chars: i64
 }
 
 fn compute_openai_cache_hit_pct(prompt_tokens: i64, cached_tokens: i64) -> i64 {
@@ -116,6 +122,13 @@ fn compute_decode_tps(output_tokens: i64, decode_ms: i64) -> i64 {
     }
     let denom = if decode_ms > 0 { decode_ms } else { 1 }
     return output_tokens * 1000 / denom
+}
+
+fn stream_error_kind(partial: bool) -> str {
+    if partial {
+        return "post_gen_fatal"
+    }
+    return "ambiguous_transport"
 }
 
 fn parse_retry_after_ms(header_val: str) -> i64 {
@@ -190,6 +203,20 @@ fn classify_http_error(status: i64, retry_after_hdr: str, err_body: str, req_byt
     let preview = if err_body.len() > 300 { err_body[..300] } else { err_body }
     let ra_ms = parse_retry_after_ms(retry_after_hdr)
     let prov = extract_error_provider_name(err_body)
+    if status == 402 and err_body.contains("in_flight_budget_exhausted") {
+        let backoff = if ra_ms > 0 { ra_ms } else { 1500 }
+        return ProviderError(
+            kind: "retryable_rate_limit",
+            http_status: status,
+            retry_after_ms: backoff,
+            confirmed_pre_gen: true,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: t1,
+            provider_name: prov,
+            message: f"http_status_402_inflight: {preview}"
+        )
+    }
     if status == 429 {
         return ProviderError(
             kind: "retryable_rate_limit",
@@ -203,7 +230,7 @@ fn classify_http_error(status: i64, retry_after_hdr: str, err_body: str, req_byt
             message: f"http_status_429: {preview}"
         )
     }
-    if status == 503 or status == 529 {
+    if status == 503 {
         return ProviderError(
             kind: "retryable_server",
             http_status: status,
@@ -213,7 +240,20 @@ fn classify_http_error(status: i64, retry_after_hdr: str, err_body: str, req_byt
             start_ms: t0,
             end_ms: t1,
             provider_name: prov,
-            message: f"http_status_{status}: {preview}"
+            message: f"http_status_503: {preview}"
+        )
+    }
+    if status == 529 {
+        return ProviderError(
+            kind: "retryable_server",
+            http_status: status,
+            retry_after_ms: ra_ms,
+            confirmed_pre_gen: false,
+            request_bytes: req_bytes,
+            start_ms: t0,
+            end_ms: t1,
+            provider_name: prov,
+            message: f"http_status_529: {preview}"
         )
     }
     if status >= 500 {
@@ -784,6 +824,7 @@ fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, 
         assistant_text: text,
         tool_calls: calls,
         raw_content_json: raw_msg,
+        continuation: [],
         usage: TokenUsage(
             input_tokens: safe_in,
             output_tokens: safe_out,
@@ -812,6 +853,9 @@ fn anthropic_stream_acc_new() -> AnthropicStreamAcc {
         block_ids: [],
         block_names: [],
         block_inputs: [],
+        block_signatures: [],
+        block_raw: [],
+        block_extras: [],
         chunk_blocks: [],
         chunk_texts: [],
         stop_reason: "",
@@ -820,7 +864,9 @@ fn anthropic_stream_acc_new() -> AnthropicStreamAcc {
         input_tokens: 0,
         output_tokens: 0,
         cache_read_tokens: 0,
-        cache_write_tokens: 0
+        cache_write_tokens: 0,
+        reasoning_chunks: 0,
+        reasoning_chars: 0
     )
 }
 
@@ -884,6 +930,9 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
             acc.block_ids.push("")
             acc.block_names.push("")
             acc.block_inputs.push("")
+            acc.block_signatures.push("")
+            acc.block_raw.push("")
+            acc.block_extras.push("")
         }
         match json_get_raw(trimmed, "content_block") {
             Ok(cb) {
@@ -911,6 +960,24 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
                         return Ok(true)
                     }
                 }
+                if btype == "thinking" or btype == "redacted_thinking" {
+                    let sig = match json_get_str(cb, "signature") { Ok(s) => s, Err(_) => "" }
+                    if sig != "" {
+                        acc.block_signatures[idx] = sig
+                    }
+                    let raw_data = match json_get_str(cb, "data") { Ok(s) => s, Err(_) => "" }
+                    if raw_data != "" {
+                        acc.block_extras[idx] = raw_data
+                    }
+                    let t = match json_get_str(cb, "thinking") { Ok(s) => s, Err(_) => "" }
+                    if t != "" {
+                        acc.chunk_blocks.push(idx)
+                        acc.chunk_texts.push(t)
+                        acc.reasoning_chunks = acc.reasoning_chunks + 1
+                        acc.reasoning_chars = acc.reasoning_chars + t.len()
+                        return Ok(true)
+                    }
+                }
             }
             Err(_) {}
         }
@@ -923,6 +990,9 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
             acc.block_ids.push("")
             acc.block_names.push("")
             acc.block_inputs.push("")
+            acc.block_signatures.push("")
+            acc.block_raw.push("")
+            acc.block_extras.push("")
         }
         match json_get_raw(trimmed, "delta") {
             Ok(d) {
@@ -944,6 +1014,19 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
                 } else if dtype == "thinking_delta" {
                     let th = match json_get_str(d, "thinking") { Ok(s) => s, Err(_) => "" }
                     if th != "" {
+                        acc.chunk_blocks.push(idx)
+                        acc.chunk_texts.push(th)
+                        acc.reasoning_chunks = acc.reasoning_chunks + 1
+                        acc.reasoning_chars = acc.reasoning_chars + th.len()
+                        return Ok(true)
+                    }
+                } else if dtype == "signature_delta" {
+                    let sg = match json_get_str(d, "signature") { Ok(s) => s, Err(_) => "" }
+                    if sg != "" {
+                        if acc.block_types[idx] != "thinking" and acc.block_types[idx] != "redacted_thinking" {
+                            acc.block_types[idx] = "thinking"
+                        }
+                        acc.block_signatures[idx] = acc.block_signatures[idx] + sg
                         return Ok(true)
                     }
                 }
@@ -1017,11 +1100,35 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
     let raw_buf = StrBuf.new(512)
     raw_buf.push("[")
     let mut calls: [ToolCall] = []
+    let mut thinking_blocks: [str] = []
     let mut emitted: i64 = 0
     let mut i: i64 = 0
     while i < nblocks {
         let bt = acc.block_types[i]
-        if bt == "text" {
+        if bt == "thinking" {
+            let th_txt = assembled[i]
+            let sig = acc.block_signatures[i]
+            if th_txt != "" or sig != "" {
+                let blk = f"{{\"type\":\"thinking\",\"thinking\":{json_escape(th_txt)},\"signature\":{json_escape(sig)}}}"
+                thinking_blocks.push(blk)
+                if emitted > 0 {
+                    raw_buf.push(",")
+                }
+                raw_buf.push(blk)
+                emitted += 1
+            }
+        } else if bt == "redacted_thinking" {
+            let data = acc.block_extras[i]
+            if data != "" {
+                let blk = f"{{\"type\":\"redacted_thinking\",\"data\":{json_escape(data)}}}"
+                thinking_blocks.push(blk)
+                if emitted > 0 {
+                    raw_buf.push(",")
+                }
+                raw_buf.push(blk)
+                emitted += 1
+            }
+        } else if bt == "text" {
             let txt = assembled[i]
             if text_buf.len() > 0 {
                 text_buf.push("\n")
@@ -1061,7 +1168,10 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
         i += 1
     }
     raw_buf.push("]")
-    let eff_stop = if acc.stop_reason != "" { acc.stop_reason } else if calls.len() > 0 { "tool_use" } else { "end_turn" }
+    let mut eff_stop = if acc.stop_reason != "" { acc.stop_reason } else if calls.len() > 0 { "tool_use" } else { "end_turn" }
+    if eff_stop == "max_tokens" {
+        eff_stop = "length"
+    }
     let safe_in = clamp(acc.input_tokens, 0, 100000000)
     let safe_out = clamp(acc.output_tokens, 0, 100000000)
     let safe_cr = clamp(acc.cache_read_tokens, 0, 100000000)
@@ -1074,6 +1184,7 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
         assistant_text: text_buf.to_str(),
         tool_calls: calls,
         raw_content_json: raw_buf.to_str(),
+        continuation: thinking_blocks,
         usage: TokenUsage(
             input_tokens: safe_in,
             output_tokens: safe_out,
@@ -1091,8 +1202,8 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
         cache_hit_pct: hit_pct,
         provider_name: "Anthropic",
         was_streamed: true,
-        reasoning_chunks: 0,
-        reasoning_chars: 0
+        reasoning_chunks: acc.reasoning_chunks,
+        reasoning_chars: acc.reasoning_chars
     ))
 }
 
@@ -1117,6 +1228,9 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
 
     let text_buf = StrBuf.new(256)
     let mut calls: [ToolCall] = []
+    let mut thinking_blocks: [str] = []
+    let mut reasoning_chars: i64 = 0
+    let mut reasoning_chunks: i64 = 0
     for blk in blocks {
         let kind = match json_get_str(blk, "type") {
             Ok(k) => k
@@ -1132,6 +1246,21 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
                 }
                 Err(_) {}
             }
+        } else if kind == "thinking" {
+            let th = match json_get_str(blk, "thinking") { Ok(s) => s, Err(_) => "" }
+            let sig = match json_get_str(blk, "signature") { Ok(s) => s, Err(_) => "" }
+            if th != "" {
+                reasoning_chars = reasoning_chars + th.len()
+                reasoning_chunks = reasoning_chunks + 1
+            }
+            if th != "" or sig != "" {
+                thinking_blocks.push(f"{{\"type\":\"thinking\",\"thinking\":{json_escape(th)},\"signature\":{json_escape(sig)}}}")
+            }
+        } else if kind == "redacted_thinking" {
+            let data = match json_get_str(blk, "data") { Ok(s) => s, Err(_) => "" }
+            if data != "" {
+                thinking_blocks.push(f"{{\"type\":\"redacted_thinking\",\"data\":{json_escape(data)}}}")
+            }
         } else if kind == "tool_use" {
             let id = json_get_str(blk, "id")?
             let name = json_get_str(blk, "name")?
@@ -1142,6 +1271,7 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
             calls.push(ToolCall(id: id, name: name, input_json: input_json))
         }
     }
+    let eff_stop = if stop_reason == "max_tokens" { "length" } else { stop_reason }
 
     let mut inp: i64 = 0
     let mut outp: i64 = 0
@@ -1164,10 +1294,11 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
     let hit_pct = compute_anthropic_cache_hit_pct(safe_in, safe_cr, safe_cw)
 
     return Ok(ProviderResponse(
-        stop_reason: stop_reason,
+        stop_reason: eff_stop,
         assistant_text: text_buf.to_str(),
         tool_calls: calls,
         raw_content_json: raw_content,
+        continuation: thinking_blocks,
         usage: TokenUsage(
             input_tokens: safe_in,
             output_tokens: safe_out,
@@ -1185,8 +1316,8 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
         cache_hit_pct: hit_pct,
         provider_name: "Anthropic",
         was_streamed: false,
-        reasoning_chunks: 0,
-        reasoning_chars: 0
+        reasoning_chunks: reasoning_chunks,
+        reasoning_chars: reasoning_chars
     ))
 }
 
@@ -1278,6 +1409,7 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
         assistant_text: assistant_text,
         tool_calls: calls,
         raw_content_json: msg,
+        continuation: [],
         usage: TokenUsage(
             input_tokens: safe_in,
             output_tokens: safe_out,
@@ -1417,7 +1549,7 @@ priv fn execute_provider_http(
                         if ev.event == "error" {
                             let ev_prov = if acc.provider_name != "" { acc.provider_name } else { extract_error_provider_name(ev.data) }
                             return Err(ProviderError(
-                                kind: "ambiguous_transport",
+                                kind: stream_error_kind(first_token_ms >= 0),
                                 http_status: stream.status,
                                 retry_after_ms: 0,
                                 confirmed_pre_gen: false,
@@ -1433,7 +1565,7 @@ priv fn execute_provider_http(
                             Err(feed_err) {
                                 let ev_prov = if acc.provider_name != "" { acc.provider_name } else { extract_error_provider_name(d) }
                                 return Err(ProviderError(
-                                    kind: "ambiguous_transport",
+                                    kind: stream_error_kind(first_token_ms >= 0),
                                     http_status: stream.status,
                                     retry_after_ms: 0,
                                     confirmed_pre_gen: false,
@@ -1524,7 +1656,7 @@ priv fn execute_provider_http(
                     Some(ev) {
                         match anthropic_stream_acc_feed(mut acc, ev.event, ev.data) {
                             Err(feed_err) => return Err(ProviderError(
-                                kind: "ambiguous_transport",
+                                kind: stream_error_kind(first_token_ms >= 0),
                                 http_status: stream.status,
                                 retry_after_ms: 0,
                                 confirmed_pre_gen: false,

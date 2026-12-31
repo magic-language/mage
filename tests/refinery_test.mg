@@ -376,3 +376,217 @@ test "unmodified baseline and failed test runs cannot replace a verified checkpo
     assert should_replace_best_checkpoint(baseline, verified)
     assert should_replace_best_checkpoint(failed_run, verified)
 }
+
+priv fn make_symlink(link_path: str, target: str) -> Result<void, str> needs { exec } {
+    let env_map: Map<str, str> = {}
+    let (rc, _, err) = exec_run_ex("ln", ["-s", target, link_path], "/tmp", env_map, "", 10000)?
+    if rc != 0 {
+        return Err(f"ln -s failed (rc={rc}): {err.trim()}")
+    }
+    return Ok()
+}
+
+test "owned path predicate rejects escapes and accepts in-scope paths" {
+    let owned = ["src/", "docs/readme.md"]
+    assert is_path_owned_strict("src/a.mg", owned, false)
+    assert is_path_owned_strict("src/deep/b.mg", owned, false)
+    assert is_path_owned_strict("docs/readme.md", owned, false)
+    assert not is_path_owned_strict("docs/other.md", owned, false)
+    assert not is_path_owned_strict("src", owned, false)
+    assert not is_path_owned_strict("../src/a.mg", owned, false)
+    assert not is_path_owned_strict("/src/a.mg", owned, false)
+    assert not is_path_owned_strict("src\\a.mg", owned, false)
+
+    assert symlink_target_escapes_repo("src/link", "/tmp/outside")
+    assert symlink_target_escapes_repo("src/link", "../../outside")
+    assert symlink_target_escapes_repo("link", "../outside")
+    assert symlink_target_escapes_repo("src/link", "../..")
+    assert not symlink_target_escapes_repo("src/link", "..")
+    assert symlink_target_escapes_repo("src/link", "")
+    assert not symlink_target_escapes_repo("src/link", "sub/../../outside")
+    assert symlink_target_escapes_repo("src/link", "sub/../../../outside")
+    assert not symlink_target_escapes_repo("src/link", "target.mg")
+    assert not symlink_target_escapes_repo("src/link", "./target.mg")
+    assert not symlink_target_escapes_repo("src/link", "../other/target.mg")
+    assert not symlink_target_escapes_repo("src/deep/link", "../../target.mg")
+}
+
+test "rename name-status ownership check validates source and destination paths" {
+    let owned = ["src/"]
+    let bad = "R100\tdocs/design.md\tsrc/stolen.mg\n"
+    assert verify_diff_name_status_ownership(bad, owned, false).is_err()
+    assert verify_rename_contract_scope(bad).is_ok()
+
+    let good = "R100\tsrc/old.mg\tsrc/new.mg\n"
+    assert verify_diff_name_status_ownership(good, owned, false).is_ok()
+
+    let mixed = "M\tsrc/ok.mg\nR100\tdocs/design.md\tsrc/stolen.mg\nD\tREADME.md\n"
+    let paths = parse_git_name_status_paths(mixed)
+    assert paths.len() == 4
+    assert verify_diff_name_status_ownership(mixed, owned, false).is_err()
+
+    let contract = "R100\tsrc/magic.toml\tsrc/sub/magic.toml\n"
+    assert verify_rename_contract_scope(contract).is_err()
+    let contract_dst = "R100\tdocs/notes.md\tsrc/types.mg\n"
+    assert verify_rename_contract_scope(contract_dst).is_err()
+
+    let renames = parse_git_name_status_renames(mixed)
+    assert renames.len() == 1
+    assert renames[0][0] == "docs/design.md"
+    assert renames[0][1] == "src/stolen.mg"
+}
+
+test "committed directory symlink pointing outside the repo is rejected" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_symdir_{rand_u64()}"
+    let outside = f"/tmp/mage_test_rf_outside_dir_{rand_u64()}"
+    init_test_repo(dir)?
+    fs_mkdir_all(outside)?
+    let _ = tgit(dir, ["checkout", "-b", "sym_worker"], 15000)?
+    make_symlink(f"{dir}/out", outside)?
+    let _ = tgit(dir, ["add", "-A"], 10000)?
+    let _ = tgit(dir, ["commit", "-m", "add escaping dir symlink"], 15000)?
+    let _ = tgit(dir, ["checkout", "master"], 15000)?
+    let head_before = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+
+    let res = integrate_branch_isolated_owned(dir, "master", "sym_worker", "task_symdir", "true", 60000, ["out", "out/leaked.txt"], false)?
+    assert not res.ok
+    assert res.failure_phase == "symlink_escape"
+    assert res.error_msg.starts_with("symlink_escape")
+    assert res.error_msg.contains("out")
+
+    let head_after = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+    assert head_after == head_before
+    assert fs_exists(f"{dir}/out")? == false
+    let wt_list = tgit_ok(dir, ["worktree", "list", "--porcelain"], 15000)?
+    assert not wt_list.contains("mage_refinery_")
+    let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
+    assert br_rc == 0
+    assert br_out.trim() == ""
+}
+
+test "committed file symlink pointing outside the repo is rejected" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_symfile_{rand_u64()}"
+    let outside_file = f"/tmp/mage_test_rf_outside_file_{rand_u64()}.txt"
+    init_test_repo(dir)?
+    fs_write_text(outside_file, "outside payload\n")?
+    let _ = tgit(dir, ["checkout", "-b", "symf_worker"], 15000)?
+    make_symlink(f"{dir}/owned_link.mg", outside_file)?
+    let _ = tgit(dir, ["add", "-A"], 10000)?
+    let _ = tgit(dir, ["commit", "-m", "add escaping file symlink"], 15000)?
+    let _ = tgit(dir, ["checkout", "master"], 15000)?
+    let head_before = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+
+    let res = integrate_branch_isolated_owned(dir, "master", "symf_worker", "task_symfile", "true", 60000, ["owned_link.mg"], false)?
+    assert not res.ok
+    assert res.failure_phase == "symlink_escape"
+    assert res.error_msg.contains("owned_link.mg")
+
+    let head_after = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+    assert head_after == head_before
+    let outside_now = fs_read_text(outside_file)?
+    assert outside_now.contains("outside payload")
+    let wt_list = tgit_ok(dir, ["worktree", "list", "--porcelain"], 15000)?
+    assert not wt_list.contains("mage_refinery_")
+    let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
+    assert br_rc == 0
+    assert br_out.trim() == ""
+}
+
+test "in-scope relative symlink in the change set is still accepted" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_symok_{rand_u64()}"
+    init_test_repo(dir)?
+    let _ = tgit(dir, ["checkout", "-b", "symok_worker"], 15000)?
+    fs_mkdir_all(f"{dir}/src")?
+    fs_write_text(f"{dir}/src/target.mg", "fn ok() -> i64 { return 1 }\n")?
+    make_symlink(f"{dir}/src/alias.mg", "target.mg")?
+    let _ = tgit(dir, ["add", "-A"], 10000)?
+    let _ = tgit(dir, ["commit", "-m", "add relative symlink"], 15000)?
+    let _ = tgit(dir, ["checkout", "master"], 15000)?
+
+    let res = integrate_branch_isolated_owned(dir, "master", "symok_worker", "task_symok", "true", 60000, ["src/"], false)?
+    assert res.ok
+    assert res.failure_phase == ""
+    assert fs_exists(f"{dir}/src/alias.mg")?
+    let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
+    assert br_rc == 0
+    assert br_out.trim() == ""
+}
+
+test "rename laundering out-of-scope content into an owned path is rejected" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_rename_{rand_u64()}"
+    init_test_repo(dir)?
+    fs_mkdir_all(f"{dir}/docs")?
+    fs_mkdir_all(f"{dir}/src")?
+    fs_write_text(f"{dir}/docs/design.md", "secret design notes\n")?
+    fs_write_text(f"{dir}/src/keep.mg", "fn keep() -> i64 { return 1 }\n")?
+    let _ = tgit(dir, ["add", "-A"], 10000)?
+    let _ = tgit(dir, ["commit", "-m", "docs and src baseline"], 15000)?
+    let _ = tgit(dir, ["checkout", "-b", "rename_worker"], 15000)?
+    let _ = tgit(dir, ["mv", "docs/design.md", "src/simple.txt"], 10000)?
+    let _ = tgit(dir, ["commit", "-m", "rename out of scope into owned scope"], 15000)?
+    let _ = tgit(dir, ["checkout", "master"], 15000)?
+    let head_before = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+
+    let res = integrate_branch_isolated_owned(dir, "master", "rename_worker", "task_rename", "true", 60000, ["src/"], false)?
+    assert not res.ok
+    assert res.failure_phase == "rename_ownership_violation"
+    assert res.error_msg.contains("docs/design.md")
+
+    let head_after = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+    assert head_after == head_before
+    assert fs_exists(f"{dir}/docs/design.md")?
+    assert fs_exists(f"{dir}/src/simple.txt")? == false
+    let wt_list = tgit_ok(dir, ["worktree", "list", "--porcelain"], 15000)?
+    assert not wt_list.contains("mage_refinery_")
+    let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
+    assert br_rc == 0
+    assert br_out.trim() == ""
+}
+
+test "rename within owned scope is accepted and promoted" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_test_rf_rename_ok_{rand_u64()}"
+    init_test_repo(dir)?
+    fs_mkdir_all(f"{dir}/src")?
+    fs_write_text(f"{dir}/src/old.mg", "fn moved() -> i64 { return 7 }\n")?
+    let _ = tgit(dir, ["add", "-A"], 10000)?
+    let _ = tgit(dir, ["commit", "-m", "src baseline"], 15000)?
+    let _ = tgit(dir, ["checkout", "-b", "rename_ok_worker"], 15000)?
+    let _ = tgit(dir, ["mv", "src/old.mg", "src/new.mg"], 10000)?
+    let _ = tgit(dir, ["commit", "-m", "rename inside owned scope"], 15000)?
+    let _ = tgit(dir, ["checkout", "master"], 15000)?
+    let head_before = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+
+    let res = integrate_branch_isolated_owned(dir, "master", "rename_ok_worker", "task_rename_ok", "true", 60000, ["src/"], false)?
+    assert res.ok
+    assert res.failure_phase == ""
+    let head_after = tgit_ok(dir, ["rev-parse", "refs/heads/master"], 10000)?
+    assert head_after == res.merged_sha
+    assert head_after != head_before
+    assert fs_exists(f"{dir}/src/new.mg")?
+    assert fs_exists(f"{dir}/src/old.mg")? == false
+    let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
+    assert br_rc == 0
+    assert br_out.trim() == ""
+}
+
+test "cleanup reports failures instead of silently ignoring them" with fs, exec, rand {
+    let dir = f"/tmp/mage_test_rf_cleanup_{rand_u64()}"
+    init_test_repo(dir)?
+    let iw = create_integration_worktree(dir, "master", "run_cleanup")?
+    let wt_head = tgit_ok(iw.worktree_path, ["rev-parse", "HEAD"], 10000)?
+    let _ = tgit(dir, ["checkout", "-b", "cleanup_side", wt_head], 15000)?
+    let _ = tgit(dir, ["branch", "-D", iw.temp_branch], 15000)?
+    cleanup_integration_worktree(iw)?
+    assert fs_exists(iw.worktree_path)? == false
+    let _ = tgit(dir, ["branch", "-D", "cleanup_side"], 15000)?
+
+    let iw2 = create_integration_worktree(dir, "master", "run_cleanup_again")?
+    assert iw2.worktree_path != iw.worktree_path
+    cleanup_integration_worktree(iw2)?
+    assert fs_exists(iw2.worktree_path)? == false
+    let wt_list = tgit_ok(dir, ["worktree", "list", "--porcelain"], 15000)?
+    assert not wt_list.contains("mage_refinery_")
+    let (br_rc, br_out, _) = tgit(dir, ["branch", "--list", "mage/integrate/*"], 15000)?
+    assert br_rc == 0
+    assert br_out.trim() == ""
+}

@@ -219,6 +219,58 @@ fn parse_peer_review_verdict(raw_text: str) -> Result<PeerReviewVerdict, str> {
     ))
 }
 
+fn peer_review_default_max_tokens() -> i64 {
+    return 16384
+}
+
+fn peer_review_empty_diff_reason() -> str {
+    return "peer_review_empty_diff: no reviewable change in diff (no tracked or untracked changes); refusing to auto-approve an empty review"
+}
+
+fn peer_review_empty_diff_outcome() -> PeerReviewOutcome {
+    return peer_review_error_outcome(peer_review_empty_diff_reason(), 0, true, 0, 0)
+}
+
+fn peer_review_diff_is_empty(diff_text: str) -> bool {
+    if diff_text.trim() == "" {
+        return true
+    }
+    return false
+}
+
+fn peer_review_diff_touches_ignore_rules(diff_text: str) -> bool {
+    for line in diff_text.lines() {
+        let l = line.trim()
+        if not l.starts_with("diff --git ") {
+            continue
+        }
+        if l.contains(".gitignore") or l.contains(".git/info/exclude") or l.contains(".gitattributes") {
+            return true
+        }
+    }
+    return false
+}
+
+fn peer_review_diff_guard(diff_text: str) -> Result<bool, str> {
+    if peer_review_diff_is_empty(diff_text) {
+        return Err(peer_review_empty_diff_reason())
+    }
+    if peer_review_diff_touches_ignore_rules(diff_text) {
+        return Err("peer_review_ignore_rules_touched: diff modifies git ignore/attribute rules; refusing to review a self-shielded change")
+    }
+    return Ok(true)
+}
+
+fn peer_review_partial_blocks_merge(v: PeerReviewVerdict, is_partial: bool) -> bool {
+    if not is_partial {
+        return false
+    }
+    if v.verdict == "reject" {
+        return false
+    }
+    return true
+}
+
 fn apply_partial_review_policy(v: PeerReviewVerdict, is_partial: bool) -> PeerReviewVerdict {
     if not is_partial {
         return v
@@ -244,9 +296,42 @@ fn apply_partial_review_policy(v: PeerReviewVerdict, is_partial: bool) -> PeerRe
     )
 }
 
+fn peer_review_partial_block_reason(v: PeerReviewVerdict, is_partial: bool) -> str {
+    if not peer_review_partial_blocks_merge(v, is_partial) {
+        return ""
+    }
+    let r = v.reason.trim()
+    if r == "" {
+        return "peer_review_partial_diff: diff exceeded the 48KB review cap and the truncated review cannot approve a merge"
+    }
+    return f"peer_review_partial_diff: {r}"
+}
+
+fn peer_review_merge_blocked(v: PeerReviewVerdict, is_partial: bool) -> bool {
+    if not v.approve {
+        return true
+    }
+    if is_partial {
+        return true
+    }
+    if v.partial_review {
+        return true
+    }
+    return peer_review_partial_blocks_merge(v, is_partial)
+}
+
 fn parse_peer_review_verdict_ex(raw_text: str, is_partial: bool) -> Result<PeerReviewVerdict, str> {
     let base = parse_peer_review_verdict(raw_text)?
     return Ok(apply_partial_review_policy(base, is_partial))
+}
+
+fn parse_peer_review_verdict_strict(raw_text: str, is_partial: bool) -> Result<PeerReviewVerdict, str> {
+    let base = parse_peer_review_verdict(raw_text)?
+    let applied = apply_partial_review_policy(base, is_partial)
+    if peer_review_partial_blocks_merge(base, is_partial) {
+        return Err(peer_review_partial_block_reason(applied, is_partial))
+    }
+    return Ok(applied)
 }
 
 fn format_review_feedback_prompt(cycle: i64, v: PeerReviewVerdict) -> str {

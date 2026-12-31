@@ -296,10 +296,12 @@ test "adapters cli_bridge argv construction and output parsing" {
     )
     let (cl_bin, cl_args) = cli_bridge_argv(claude_route, req)
     assert cl_bin == "claude"
-    assert cl_args.len() == 4
-    assert cl_args[0] == "-p"
-    assert cl_args[2] == "--output-format"
-    assert cl_args[3] == "json"
+    assert cl_args.len() == 6
+    assert cl_args[0] == "--model"
+    assert cl_args[1] == "sonnet"
+    assert cl_args[2] == "-p"
+    assert cl_args[4] == "--output-format"
+    assert cl_args[5] == "json"
 
     let gem_route = ModelRoute(
         name: "gm",
@@ -402,4 +404,138 @@ test "adapters anthropic stream retains content_block_start tool input with zero
     assert resp.tool_calls[0].name == "write"
     assert resp.tool_calls[0].input_json.contains("notes.txt")
     assert resp.tool_calls[0].input_json.contains("keep me")
+}
+
+test "adapters p0 replay anthropic thinking and redacted_thinking blocks both paths" {
+    let route = ModelRoute(
+        name: "claude",
+        protocol: "anthropic_messages",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        base_url: "https://api.anthropic.com/v1/messages",
+        api_key_env: "ANTHROPIC_API_KEY",
+        billing_mode: "api_metered",
+        cli_bin: "",
+        max_tokens: 4096,
+        timeout_ms: 60000
+    )
+    let body = r#"{"stop_reason":"end_turn","content":[{"type":"thinking","thinking":"weighing options","signature":"sig_abc"},{"type":"redacted_thinking","data":"enc_payload"},{"type":"text","text":"done"}],"usage":{"input_tokens":10,"output_tokens":5}}"#
+    let parsed = parse_adapter_response_body("anthropic_messages", "anthropic", "claude-sonnet-4", body, 100)?
+    assert parsed.continuation.len() == 2
+    assert parsed.continuation[0].contains("sig_abc")
+    assert parsed.continuation[1].contains("enc_payload")
+
+    let req = TurnRequest(
+        system_prompt: "You are Mage.",
+        messages: [
+            CanonicalMessage(role: "user", content: "go on", tool_call_id: "", tool_calls: [], continuation: []),
+            CanonicalMessage(role: "assistant", content: "done", tool_call_id: "", tool_calls: [], continuation: parsed.continuation)
+        ],
+        tools: [],
+        max_tokens: 512,
+        timeout_ms: 15000,
+        stream: false,
+        provider_ignore: [],
+        workdir: "."
+    )
+    let replay = build_adapter_request_body(route, req)?
+    assert json_valid(replay)
+    assert replay.contains("\"type\":\"thinking\"")
+    assert replay.contains("sig_abc")
+    assert replay.contains("\"type\":\"redacted_thinking\"")
+    assert replay.contains("enc_payload")
+    assert replay.contains("weighing options")
+
+    let mut acc = anthropic_stream_acc_new()
+    let s0 = r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#
+    let d0 = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"weighing options"}}"#
+    let sg = r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_stream"}}"#
+    let s1 = r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"enc_stream"}}"#
+    let d1 = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#
+    let stop = r#"{"type":"message_stop"}"#
+    assert not anthropic_stream_acc_feed(mut acc, "content_block_start", s0)?
+    assert anthropic_stream_acc_feed(mut acc, "content_block_delta", d0)?
+    assert anthropic_stream_acc_feed(mut acc, "content_block_delta", sg)?
+    assert not anthropic_stream_acc_feed(mut acc, "content_block_start", s1)?
+    assert not anthropic_stream_acc_feed(mut acc, "message_delta", d1)?
+    assert not anthropic_stream_acc_feed(mut acc, "message_stop", stop)?
+    let sresp = anthropic_stream_acc_finish(acc, 5, 10, 20)?
+    assert sresp.continuation.len() == 2
+    assert sresp.continuation[0].contains("\"type\":\"thinking\"")
+    assert sresp.continuation[0].contains("sig_stream")
+    assert sresp.continuation[1].contains("\"type\":\"redacted_thinking\"")
+    assert sresp.continuation[1].contains("enc_stream")
+    assert sresp.assistant_text == ""
+    assert sresp.reasoning_chars == 16
+    assert sresp.reasoning_chunks >= 1
+}
+
+test "adapters p0 responses stream preserves reasoning continuation" {
+    let sse = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"enc_r\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"enc_r\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n"
+    let parsed = parse_adapter_response_body("openai_responses", "openai", "gpt-5", sse, 200)?
+    assert parsed.was_streamed
+    assert parsed.stop_reason == "stop"
+    assert parsed.assistant_text == "ok"
+    assert parsed.continuation.len() == 1
+    assert parsed.continuation[0].contains("enc_r")
+
+    let sse_only = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"enc_r\"}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n"
+    let streamed = parse_adapter_response_body("openai_responses", "openai", "gpt-5", sse_only, 200)?
+    assert streamed.was_streamed
+    assert streamed.continuation.len() == 1
+    let plain = parse_adapter_response_body("openai_responses", "openai", "gpt-5", r#"{"status":"completed","output":[{"type":"reasoning","encrypted_content":"enc_r"},{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":4}}"#, 200)?
+    assert plain.continuation.len() == 1
+    assert plain.continuation[0].contains("enc_r")
+    assert streamed.continuation[0] == plain.continuation[0]
+}
+
+test "adapters p0 529 overloaded is not confirmed_pre_gen and midstream errors are post_gen_fatal" {
+    let e529 = classify_http_error(529, "", r#"{"error":{"message":"overloaded"}}"#, 128, 100, 200)
+    assert e529.http_status == 529
+    assert not e529.confirmed_pre_gen
+    assert e529.kind == "retryable_server"
+    let e503 = classify_http_error(503, "", "unavailable", 128, 100, 200)
+    assert e503.confirmed_pre_gen
+    let e429 = classify_http_error(429, "3", "slow down", 128, 100, 200)
+    assert e429.confirmed_pre_gen
+
+    assert midstream_error_kind(true) == "post_gen_fatal"
+    assert midstream_error_kind(false) == "ambiguous_transport"
+    assert stream_error_kind(true) == "post_gen_fatal"
+    assert stream_error_kind(false) == "ambiguous_transport"
+}
+
+test "adapters p0 anthropic max_tokens normalizes to length on both paths" {
+    let body = r#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"truncated"},{"type":"tool_use","id":"toolu_1","name":"write","input":{"path":"a.txt"}}],"usage":{"input_tokens":50,"output_tokens":4096}}"#
+    let parsed = parse_adapter_response_body("anthropic_messages", "anthropic", "claude-sonnet-4", body, 300)?
+    assert parsed.stop_reason == "length"
+    assert parsed.stop_reason != "max_tokens"
+
+    let mut acc = anthropic_stream_acc_new()
+    let s0 = r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+    let d0 = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half a thought"}}"#
+    let t0 = r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_trunc","name":"write","input":{}}}"#
+    let pj = r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.tx"}}"#
+    let md = r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":4096}}"#
+    let stop = r#"{"type":"message_stop"}"#
+    assert not anthropic_stream_acc_feed(mut acc, "content_block_start", s0)?
+    assert anthropic_stream_acc_feed(mut acc, "content_block_delta", d0)?
+    assert anthropic_stream_acc_feed(mut acc, "content_block_start", t0)?
+    assert anthropic_stream_acc_feed(mut acc, "content_block_delta", pj)?
+    assert not anthropic_stream_acc_feed(mut acc, "message_delta", md)?
+    assert not anthropic_stream_acc_feed(mut acc, "message_stop", stop)?
+    let sresp = anthropic_stream_acc_finish(acc, 5, 10, 20)?
+    assert sresp.stop_reason == "length"
+    assert sresp.assistant_text == "half a thought"
+    assert sresp.tool_calls.len() == 0
+}
+
+test "adapters p0 endpoint normalization appends chat completions to bare v1 base urls" {
+    assert adapter_endpoint("openai_chat", "https://api.openai.com/v1", "gpt-4.1") == "https://api.openai.com/v1/chat/completions"
+    assert adapter_endpoint("openrouter", "https://openrouter.ai/api/v1", "deepseek/deepseek-chat") == "https://openrouter.ai/api/v1/chat/completions"
+    assert adapter_endpoint("openai_chat", "https://api.openai.com/api/v1/", "gpt-4.1") == "https://api.openai.com/api/v1/chat/completions"
+    assert adapter_endpoint("local", "http://127.0.0.1:11434/v1", "qwen3") == "http://127.0.0.1:11434/v1/chat/completions"
+    assert adapter_endpoint("openai_chat", "https://api.openai.com/v1/chat/completions", "gpt-4.1") == "https://api.openai.com/v1/chat/completions"
+    assert adapter_endpoint("openai_chat", "https://api.openai.com", "gpt-4.1") == "https://api.openai.com/v1/chat/completions"
+    assert adapter_endpoint("openai_responses", "https://api.openai.com/v1", "gpt-5") == "https://api.openai.com/v1/responses"
 }

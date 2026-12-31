@@ -247,6 +247,45 @@ priv fn parse_json_str_list(obj: str, key: str) -> [str] {
     return out
 }
 
+fn parse_edit_hunks(input_json: str) -> Result<[(str, str)], str> {
+    let items = match json_get_raw(input_json, "edits") {
+        Ok(arr_raw) => json_array_items(arr_raw)?,
+        Err(_) => return Err("edit: missing required `edits` array")
+    }
+    if items.len() == 0 {
+        return Err("edit: `edits` array cannot be empty")
+    }
+    let mut out: [(str, str)] = []
+    let mut n: i64 = 0
+    for item in items {
+        n += 1
+        let mut h_old = ""
+        match json_get_str(item, "old_text") {
+            Ok(v) => h_old = v,
+            Err(_) => match json_get_str(item, "old_str") {
+                Ok(v2) => h_old = v2,
+                Err(_) => {}
+            }
+        }
+        let mut h_new = ""
+        match json_get_str(item, "new_text") {
+            Ok(nv) => h_new = nv,
+            Err(_) => match json_get_str(item, "new_str") {
+                Ok(nv2) => h_new = nv2,
+                Err(_) => match json_get_str(item, "replacement") {
+                    Ok(nv3) => h_new = nv3,
+                    Err(_) => {}
+                }
+            }
+        }
+        if h_old == "" {
+            return Err(f"edit: edits[{n - 1}] missing non-empty old_text")
+        }
+        out.push((h_old, h_new))
+    }
+    return Ok(out)
+}
+
 priv fn extract_rev_token(text: str) -> str {
     let idx = text.find("rev=")
     if idx < 0 {
@@ -290,6 +329,169 @@ fn is_readonly_exploration_tool(name: str) -> bool {
 
 fn is_read_only_tool(name: str) -> bool {
     return is_readonly_exploration_tool(name) or name == "artifact" or name == "lsp_info"
+}
+
+fn make_repeat_call_key(name: str, input_json: str) -> str {
+    let base = f"{name}:::{input_json.trim()}"
+    return sha256_hex(base)
+}
+
+struct RepeatCallGuard {
+    last_key: str
+    repeat_count: i64
+}
+
+fn repeat_call_guard_new() -> RepeatCallGuard {
+    return RepeatCallGuard(last_key: "", repeat_count: 0)
+}
+
+fn repeat_call_guard_note(mut g: RepeatCallGuard, key: str) -> i64 {
+    if key == "" {
+        g.last_key = ""
+        g.repeat_count = 0
+        return 0
+    }
+    if g.last_key == key {
+        g.repeat_count = g.repeat_count + 1
+        return g.repeat_count
+    }
+    g.last_key = key
+    g.repeat_count = 1
+    return 1
+}
+
+fn repeat_call_is_blocked(repeat_count: i64) -> bool {
+    return repeat_count >= 3
+}
+
+fn repeat_call_guard_message(name: str, args_preview: str, repeat_count: i64) -> str {
+    let clipped = if args_preview.len() > 200 { args_preview[..200] + "..." } else { args_preview }
+    return f"identical_call_loop: you already called `{name}` with identical args {repeat_count} times in a row. This is a genuine loop, not exploration, so the call was blocked. Change your approach: edit a file, change the arguments, read a DIFFERENT file, run verification, or call submit. args={clipped}"
+}
+
+fn read_turn_soft_hint(repeat_name: str) -> str {
+    if repeat_name != "" {
+        return f"advisory: you have repeated `{repeat_name}` with identical arguments. Reading many distinct files is fine; repeating one call is not."
+    }
+    return "advisory: reading many distinct files is fine; only an identical repeated tool call blocks. Land an edit or run verification when you have enough context."
+}
+
+fn normalize_read_root_raw(raw: str) -> str {
+    let mut p = raw.trim()
+    if p == "" {
+        return ""
+    }
+    let mut q = p
+    if q.starts_with("./") {
+        q = q[2..]
+    }
+    while q.ends_with("/") and q.len() > 1 {
+        q = q[..q.len() - 1]
+    }
+    if q == "." {
+        return ""
+    }
+    return q
+}
+
+
+fn magic_quick_reference_text() -> str {
+    let sb = StrBuf.new(1400)
+    sb.push("\n\n## Magic Quick Reference (repo uses magic.toml)")
+    sb.push("\n- Function: `fn name(x: i64) -> i64 { ... }`; private helpers: `priv fn`.")
+    sb.push("\n- Struct: `struct Name { field: str }`; Enum: `enum Tag { A\n    B(i64)\n}`.")
+    sb.push("\n- Results and options: `Result<T, str>`, `Option<T>`, propagate with `?`.")
+    sb.push("\n- Match: `match value { Ok(v) { ... }\n    Err(e) { ... }\n}`; `Some(x)` / `None {}` for options.")
+    sb.push("\n- Mutability is explicit: `let mut n: i64 = 0`, and pass `mut n` at call sites that mutate.")
+    sb.push("\n- Format strings: `f\"count={n}\"` (interpolation only, no printf).")
+    sb.push("\n- Capabilities are declared per function: `needs { fs, exec, net, clock }` (plus `env`, `io`, `async`, `rand` when needed).")
+    sb.push("\n- ZERO comments in .mg code: no `//` and no `/* */`. Never write comments in Magic source.")
+    sb.push("\n- Verify with `magic check --json` and `magic test`; tests are `test \"name\" with fs, exec { ... }`.")
+    return sb.to_str()
+}
+
+fn magic_quick_reference_for_workdir(workdir: str) -> str needs { fs } {
+    let exists = match fs_exists(f"{workdir}/magic.toml") {
+        Ok(v) => v,
+        Err(_) => false
+    }
+    if not exists {
+        return ""
+    }
+    return magic_quick_reference_text()
+}
+
+fn collect_read_roots(cli_roots: [str], recipe_roots: [str], workdir: str) -> [str] {
+    let mut out: [str] = []
+    let wd_trim = workdir.trim()
+    let base_wd = if wd_trim == "" { "." } else { wd_trim }
+    for raw in cli_roots {
+        let norm = normalize_read_root_raw(raw)
+        if norm == "" {
+            continue
+        }
+        let mut abs_p = norm
+        if not abs_p.starts_with("/") {
+            abs_p = f"{base_wd}/{abs_p}"
+        }
+        let mut seen = false
+        for ex in out {
+            if ex == abs_p {
+                seen = true
+            }
+        }
+        if not seen {
+            out.push(abs_p)
+        }
+    }
+    for raw in recipe_roots {
+        let norm = normalize_read_root_raw(raw)
+        if norm == "" {
+            continue
+        }
+        let mut abs_r = norm
+        if not abs_r.starts_with("/") {
+            abs_r = f"{base_wd}/{abs_r}"
+        }
+        let mut seen2 = false
+        for ex2 in out {
+            if ex2 == abs_r {
+                seen2 = true
+            }
+        }
+        if not seen2 {
+            out.push(abs_r)
+        }
+    }
+    return out
+}
+
+fn save_read_roots(workdir: str, roots: [str]) -> Result<i64, str> needs { fs } {
+    let eff = collect_read_roots(roots, [], workdir)
+    if eff.len() == 0 {
+        return Ok(0)
+    }
+    let path = f"{workdir}/.mage/read_roots.txt"
+    let dir = f"{workdir}/.mage"
+    fs_mkdir_all(dir)?
+    let _ = fs_write_text(path, str_join(eff, "\n"))?
+    return Ok(eff.len())
+}
+
+fn load_read_roots(workdir: str) -> [str] needs { fs } {
+    let path = f"{workdir}/.mage/read_roots.txt"
+    let exists = match fs_exists(path) {
+        Ok(v) => v
+        Err(_) => false
+    }
+    if not exists {
+        return []
+    }
+    let raw = match fs_read_text(path) {
+        Ok(t) => t
+        Err(_) => ""
+    }
+    return read_roots_split(raw)
 }
 
 fn compute_route_cache_hit_pct(proto: str, input_tokens: i64, cache_read_tokens: i64, cache_write_tokens: i64) -> i64 {
@@ -675,6 +877,12 @@ priv fn empty_outcome(cat: str, t0: i64, t1: i64) -> ToolExecOutcome {
 }
 
 priv fn dispatch_read_only_tool(coord: Mutex<Coordinator>, workdir: str, spill_dir: str, tc: ToolCall) -> ToolExecOutcome needs { fs, exec, env, clock, async } {
+    let none_roots: [str] = []
+    return dispatch_read_only_tool_ex(coord, workdir, spill_dir, tc, none_roots)
+}
+
+priv fn dispatch_read_only_tool_ex(coord: Mutex<Coordinator>, workdir: str, spill_dir: str, tc: ToolCall, read_roots: [str]) -> ToolExecOutcome needs { fs, exec, env, clock, async } {
+    let eff_roots = if read_roots.len() > 0 { read_roots } else { load_read_roots(workdir) }
     let t0 = now_ms()
     let mut matches: i64 = 0
     let mut files_scanned: i64 = 0
@@ -685,14 +893,14 @@ priv fn dispatch_read_only_tool(coord: Mutex<Coordinator>, workdir: str, spill_d
         let path = parse_json_str_or(tc.input_json, "path", "")
         let start_line = parse_json_i64_or(tc.input_json, "start_line", 1)
         let max_lines = parse_json_i64_or(tc.input_json, "max_lines", 400)
-        res = tool_read(workdir, path, start_line, max_lines)
+        res = tool_read_ex(workdir, path, start_line, max_lines, eff_roots)
     } else if tc.name == "search" or tc.name == "grep" {
         let pattern = parse_json_str_or(tc.input_json, "pattern", "")
         let path_filter = parse_json_str_or(tc.input_json, "path", "")
         let glob_filter = parse_json_str_or(tc.input_json, "glob", "")
         let max_matches = parse_json_i64_or(tc.input_json, "max_matches", 50)
         q_wait = coord_acquire_os_io(coord)
-        match tool_search_fast(workdir, pattern, path_filter, glob_filter, max_matches) {
+        match tool_search_fast_ex(workdir, pattern, path_filter, glob_filter, max_matches, eff_roots) {
             Ok(tup) {
                 let (out, m, fs_cnt, bs_cnt) = tup
                 matches = m
@@ -709,12 +917,12 @@ priv fn dispatch_read_only_tool(coord: Mutex<Coordinator>, workdir: str, spill_d
         let pattern = parse_json_str_or(tc.input_json, "pattern", "")
         let max_files = parse_json_i64_or(tc.input_json, "max_files", 200)
         q_wait = coord_acquire_os_io(coord)
-        res = tool_find_files(workdir, pattern, max_files)
+        res = tool_find_files_ex(workdir, pattern, max_files, eff_roots)
         coord_release_os_io(coord)
     } else if tc.name == "outline" {
         let path = parse_json_str_or(tc.input_json, "path", "")
         let max_symbols = parse_json_i64_or(tc.input_json, "max_symbols", 200)
-        res = tool_outline(workdir, path, max_symbols)
+        res = tool_outline_ex(workdir, path, max_symbols, eff_roots)
     } else if tc.name == "lsp_info" {
         let path = parse_json_str_or(tc.input_json, "path", "")
         let action = parse_json_str_or(tc.input_json, "action", "detect")
@@ -723,7 +931,7 @@ priv fn dispatch_read_only_tool(coord: Mutex<Coordinator>, workdir: str, spill_d
         res = tool_lsp_info(workdir, path, action, line, col)
     } else if tc.name == "list_dir" {
         let path = parse_json_str_or(tc.input_json, "path", ".")
-        res = tool_list_dir(workdir, path)
+        res = tool_list_dir_ex(workdir, path, eff_roots)
     } else if tc.name == "artifact" {
         let name = parse_json_str_or(tc.input_json, "artifact", "")
         let start_line = parse_json_i64_or(tc.input_json, "start_line", 1)
@@ -780,15 +988,34 @@ priv fn dispatch_read_only_tool(coord: Mutex<Coordinator>, workdir: str, spill_d
     }
 }
 
+priv fn read_roots_join(roots: [str]) -> str {
+    return str_join(roots, "\n")
+}
+
+priv fn read_roots_split(raw: str) -> [str] {
+    let mut out: [str] = []
+    if raw == "" {
+        return out
+    }
+    for p in raw.split("\n") {
+        if p != "" {
+            out.push(p)
+        }
+    }
+    return out
+}
+
 priv fn read_only_worker(
     idx: i64,
     coord: Mutex<Coordinator>,
     workdir: str,
     spill_dir: str,
     tc: ToolCall,
+    read_roots_joined: str,
     ch: Channel<(i64, ToolExecOutcome)>
 ) needs { fs, exec, env, clock, async } {
-    let out = dispatch_read_only_tool(coord, workdir, spill_dir, tc)
+    let roots = read_roots_split(read_roots_joined)
+    let out = dispatch_read_only_tool_ex(coord, workdir, spill_dir, tc, roots)
     send(ch, (idx, out))
 }
 
@@ -933,7 +1160,21 @@ priv fn dispatch_mutating_tool(
         let expected_sha = parse_json_str_or(tc.input_json, "expected_sha256", "")
         let expected_rev = parse_json_str_or(tc.input_json, "expected_rev", "")
         let mut res: Result<str, str> = Err("edit: missing arguments")
-        if start_anchor != "" {
+        let mut has_edits_arg = false
+        match json_get_raw(tc.input_json, "edits") {
+            Ok(_) => has_edits_arg = true,
+            Err(_) => {}
+        }
+        if has_edits_arg {
+            let mut mver = if expected_rev != "" { expected_rev } else { expected_sha }
+            if mver == "" {
+                mver = resolve_known_rev(known_revs, path)
+            }
+            res = match parse_edit_hunks(tc.input_json) {
+                Ok(hunks) => tool_edit_multi_hunks(workdir, path, mver, hunks),
+                Err(e) => Err(e)
+            }
+        } else if start_anchor != "" {
             let mut has_rep = false
             let mut rep = ""
             match json_get_str(tc.input_json, "replacement") {
@@ -1808,6 +2049,46 @@ fn execute_tool_batch_with_jobs_ext(
     turns_since_mutation: i64,
     plug_reg: PluginRegistry
 ) -> [ToolExecOutcome] needs { fs, exec, env, clock, async } {
+    let none_roots: [str] = []
+    let mut g = repeat_call_guard_new()
+    return execute_tool_batch_with_jobs_ext2(
+        workdir,
+        spill_dir,
+        step_id,
+        calls,
+        owned_files,
+        allow_unrestricted,
+        coord,
+        mut known_revs,
+        mut job_reg,
+        is_team_mode,
+        allow_noop,
+        accepted_mutations,
+        turns_since_mutation,
+        plug_reg,
+        none_roots,
+        mut g
+    )
+}
+
+fn execute_tool_batch_with_jobs_ext2(
+    workdir: str,
+    spill_dir: str,
+    step_id: i64,
+    calls: [ToolCall],
+    owned_files: [str],
+    allow_unrestricted: bool,
+    coord: Mutex<Coordinator>,
+    mut known_revs: Map<str, str>,
+    mut job_reg: JobRegistry,
+    is_team_mode: bool,
+    allow_noop: bool,
+    accepted_mutations: i64,
+    turns_since_mutation: i64,
+    plug_reg: PluginRegistry,
+    read_roots: [str],
+    mut guard: RepeatCallGuard
+) -> [ToolExecOutcome] needs { fs, exec, env, clock, async } {
     let n = calls.len()
     let mut outcomes: [ToolExecOutcome] = []
     let mut init_i: i64 = 0
@@ -1841,25 +2122,48 @@ fn execute_tool_batch_with_jobs_ext(
                 }
                 h_idx += 1
             }
-            let count = runnable.len()
-            if count >= 2 {
-                let ch: Channel<(i64, ToolExecOutcome)> = chan(count)
+            let mut count: i64 = 0
+            while count < runnable.len() {
+                let rc = calls[runnable[count]]
+                let ckey = make_repeat_call_key(rc.name, rc.input_json)
+                let rcnt = repeat_call_guard_note(mut guard, ckey)
+                if repeat_call_is_blocked(rcnt) {
+                    let bt0 = now_ms()
+                    let mut lbo = empty_outcome("read", bt0, bt0)
+                    lbo.ok = false
+                    lbo.output = repeat_call_guard_message(rc.name, rc.input_json, rcnt)
+                    lbo.exit_code = 1
+                    outcomes[runnable[count]] = lbo
+                    runnable[count] = -1
+                }
+                count += 1
+            }
+            let mut live_runnable: [i64] = []
+            for ri in runnable {
+                if ri >= 0 {
+                    live_runnable.push(ri)
+                }
+            }
+            let count2 = live_runnable.len()
+            if count2 >= 2 {
+                let ch: Channel<(i64, ToolExecOutcome)> = chan(count2)
+                let roots_joined = read_roots_join(read_roots)
                 scope {
-                    for orig_j in runnable {
-                        spawn read_only_worker(orig_j, coord, workdir, spill_dir, calls[orig_j], ch)
+                    for orig_j in live_runnable {
+                        spawn read_only_worker(orig_j, coord, workdir, spill_dir, calls[orig_j], roots_joined, ch)
                     }
                 }
                 let mut collected: i64 = 0
-                while collected < count {
+                while collected < count2 {
                     let (orig_idx, out) = recv(ch)
                     if orig_idx >= 0 and orig_idx < n {
                         outcomes[orig_idx] = out
                     }
                     collected += 1
                 }
-            } else if count == 1 {
-                let only_idx = runnable[0]
-                outcomes[only_idx] = dispatch_read_only_tool(coord, workdir, spill_dir, calls[only_idx])
+            } else if count2 == 1 {
+                let only_idx = live_runnable[0]
+                outcomes[only_idx] = dispatch_read_only_tool_ex(coord, workdir, spill_dir, calls[only_idx], read_roots)
             }
             let mut r_idx = start
             while r_idx < i {
@@ -1958,8 +2262,14 @@ fn execute_tool_batch_with_state(
     turns_since_mutation: i64
 ) -> [ToolExecOutcome] needs { fs, exec, env, clock, async } {
     let mut tmp_jobs = job_registry_new(f"{spill_dir}/jobs")
+    let plug_reg = match plugins_load_dir(workdir) {
+        Ok(r) => r,
+        Err(_) => plugin_registry_empty()
+    }
+    let roots = load_read_roots(workdir)
+    let mut guard = repeat_call_guard_new()
     let allow_unrestricted = not is_team_mode
-    let res = execute_tool_batch_with_jobs(
+    let res = execute_tool_batch_with_jobs_ext2(
         workdir,
         spill_dir,
         step_id,
@@ -1972,7 +2282,10 @@ fn execute_tool_batch_with_state(
         is_team_mode,
         allow_noop,
         accepted_mutations,
-        turns_since_mutation
+        turns_since_mutation,
+        plug_reg,
+        roots,
+        mut guard
     )
     let _ = job_cleanup_all(mut tmp_jobs)
     return res
@@ -3508,6 +3821,8 @@ fn run_agent_worker_wd(
     let sup_interval = resolve_supervisor_interval()
     let mut consecutive_readonly_turns: i64 = 0
     let mut readonly_nudge_sent = false
+    let wd_read_roots = load_read_roots(workdir)
+    let mut wd_call_guard = repeat_call_guard_new()
 
     let worker_t0 = now_ms()
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
@@ -4055,7 +4370,7 @@ fn run_agent_worker_wd(
 
         let mut outcomes: [ToolExecOutcome] = []
         if not batch_has_mcp {
-            outcomes = execute_tool_batch_with_jobs_ext(
+            outcomes = execute_tool_batch_with_jobs_ext2(
                 workdir,
                 spill_dir,
                 turns_done,
@@ -4069,11 +4384,13 @@ fn run_agent_worker_wd(
                 allow_noop,
                 accepted_mutations,
                 turns_since_mutation,
-                plug_reg
+                plug_reg,
+                wd_read_roots,
+                mut wd_call_guard
             )
         } else {
             let reg_out = if regular_wd_calls.len() > 0 {
-                execute_tool_batch_with_jobs_ext(
+                execute_tool_batch_with_jobs_ext2(
                     workdir,
                     spill_dir,
                     turns_done,
@@ -4087,7 +4404,9 @@ fn run_agent_worker_wd(
                     allow_noop,
                     accepted_mutations,
                     turns_since_mutation,
-                    plug_reg
+                    plug_reg,
+                    wd_read_roots,
+                    mut wd_call_guard
                 )
             } else {
                 []
@@ -4743,6 +5062,7 @@ struct WorkerJob {
     extra_turns: i64
     contract_summary: str
     allow_contract_edit: bool
+    read_roots: [str]
 }
 
 fn build_worker_task_prompt(task: QueuedTeamTask, verify_cmd: str) -> str {
@@ -5350,6 +5670,7 @@ priv fn team_worker_loop(
             continue
         }
 
+        let _ = save_read_roots(wt_path, job.read_roots)
         let mut full_prompt = build_worker_task_prompt(task, verify_cmd)
         if resumed_from != "" {
             full_prompt = full_prompt + build_resume_context(wt_path)
@@ -6023,6 +6344,7 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     let mut cli_resume_worktree = ""
     let mut cli_extra_turns: i64 = 0
     let mut trace_path = ""
+    let mut cli_read_roots: [str] = []
 
     let mut i: i64 = 1
     while i < argv.len() {
@@ -6075,6 +6397,8 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
             cli_resume_worktree = val
         } else if flag == "--extra-turns" {
             cli_extra_turns = match val.parse_i64() { Some(n) => n, None => return Err("invalid --extra-turns") }
+        } else if flag == "--read-root" {
+            cli_read_roots = merge_str_lists(cli_read_roots, [val])
         } else if flag == "--trace" {
             trace_path = val
         } else {
@@ -6115,6 +6439,8 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     let eff_provider_ignore = merge_str_lists(recipe.provider_ignore, cli_provider_ignore)
     let eff_resume_root = if cli_resume_worktree != "" { cli_resume_worktree } else { recipe.resume_worktree }
     let eff_extra_turns = if cli_extra_turns > 0 { cli_extra_turns } else { recipe.extra_turns }
+    let recipe_read_roots = parse_json_str_list(raw_recipe, "read_roots")
+    let eff_read_roots = collect_read_roots(cli_read_roots, recipe_read_roots, recipe.repo_dir)
 
     let (base_branch, base_sha) = configure_repo_magic_merge(recipe.repo_dir)?
 
@@ -6163,7 +6489,8 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
             resume_worktree: t_resume,
             extra_turns: t_extra,
             contract_summary: t.prompt,
-            allow_contract_edit: true
+            allow_contract_edit: true,
+            read_roots: eff_read_roots
         )))
     }
     let mut s_i: i64 = 0
@@ -6411,7 +6738,8 @@ fn run_repair_core_with_routes(
                 resume_worktree: "",
                 extra_turns: 0,
                 contract_summary: f"Repair cluster {cl.id}: {cl.summary}",
-                allow_contract_edit: cl.allow_contract_edit
+                allow_contract_edit: cl.allow_contract_edit,
+                read_roots: []
             )))
         }
         let mut si: i64 = 0
@@ -6933,6 +7261,7 @@ fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, cloc
     let mut budget_wait_ms: i64 = 30000
     let mut provider_ignore: [str] = []
     let mut trace_path = ""
+    let mut cli_read_roots: [str] = []
 
     let mut i: i64 = 1
     while i < argv.len() {
@@ -6977,6 +7306,8 @@ fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, cloc
             }
         } else if flag == "--provider-ignore" {
             provider_ignore = merge_str_lists(provider_ignore, parse_csv_list(val))
+        } else if flag == "--read-root" {
+            cli_read_roots = merge_str_lists(cli_read_roots, [val])
         } else if flag == "--trace" {
             trace_path = val
         } else {
@@ -7005,6 +7336,7 @@ fn cmd_run(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, cloc
     }
 
     let eff_task = if resume_worktree != "" { task + build_resume_context(workdir) } else { task }
+    let _ = save_read_roots(workdir, cli_read_roots)
     let t0 = now_ms()
     let budget_micro = max(budget_cents, 0) * 10000
     let coord = coordinator_new(budget_micro, coord_turn_limit_for_max_turns(max_turns, 2), 1, 1, 1)?
@@ -7564,7 +7896,7 @@ fn run_agent_worker_route_with_jobs(
 
     let (plug_reg, mcp_servers) = load_workspace_extensions(workdir)
     let tools_list = route_tools_with_extensions(allow_delegate, plug_reg, mcp_servers)
-    let sys_prompt = canonical_system_prompt()
+    let sys_prompt = canonical_system_prompt() + magic_quick_reference_for_workdir(workdir)
     let compact_overhead = compaction_overhead_tokens(sys_prompt, tools_list, eff_max_tokens)
     if compact_trigger_pct >= 20 and compact_trigger_pct <= 95 {
         compact_cfg = CompactConfig(
@@ -7594,6 +7926,8 @@ fn run_agent_worker_route_with_jobs(
     }
     let mut consecutive_readonly_turns: i64 = 0
     let mut readonly_nudge_sent = false
+    let loop_read_roots = load_read_roots(workdir)
+    let mut call_guard = repeat_call_guard_new()
 
     let mut failure_history: [str] = []
     let mut completed_steps: [str] = []
@@ -7909,17 +8243,23 @@ fn run_agent_worker_route_with_jobs(
 
         let serial_msgs = route_canonical_messages_to_compact_json(history)
         let msgs_tokens_est = estimate_messages_tokens(serial_msgs)
-        let avail_tokens = max(compact_cfg.context_limit_tokens - compact_overhead, 1024)
-        if msgs_tokens_est + compact_overhead > compact_cfg.context_limit_tokens {
-            let tight_cfg = CompactConfig(
-                context_limit_tokens: avail_tokens,
-                trigger_pct: compact_cfg.trigger_pct,
-                keep_recent_messages: compact_cfg.keep_recent_messages,
-                max_summary_chars: compact_cfg.max_summary_chars
-            )
-            compact_cfg = tight_cfg
+        let mut comp_res: Result<CompactResult, str> = Err("context_limit_exceeded: overhead exceeds context window")
+        if compact_overhead >= compact_cfg.context_limit_tokens {
+            comp_res = Err(f"context_limit_exceeded: overhead={compact_overhead} limit={compact_cfg.context_limit_tokens}")
+        } else {
+            let avail_tokens = max(compact_cfg.context_limit_tokens - compact_overhead, 1024)
+            if msgs_tokens_est + compact_overhead > compact_cfg.context_limit_tokens {
+                let tight_cfg = CompactConfig(
+                    context_limit_tokens: avail_tokens,
+                    trigger_pct: compact_cfg.trigger_pct,
+                    keep_recent_messages: compact_cfg.keep_recent_messages,
+                    max_summary_chars: compact_cfg.max_summary_chars
+                )
+                compact_cfg = tight_cfg
+            }
+            comp_res = compact_messages_strict(serial_msgs, compact_cfg)
         }
-        match compact_messages_strict(serial_msgs, compact_cfg) {
+        match comp_res {
             Ok(comp) {
                 if comp.compacted {
                     history = compact_json_to_canonical_messages(comp.messages_json)
@@ -8306,7 +8646,7 @@ fn run_agent_worker_route_with_jobs(
                         break
                     }
                 }
-                let span_out = execute_tool_batch_with_jobs_ext(
+                let span_out = execute_tool_batch_with_jobs_ext2(
                     workdir,
                     spill_dir,
                     turns_done,
@@ -8320,7 +8660,9 @@ fn run_agent_worker_route_with_jobs(
                     guard_allow_noop,
                     accepted_mutations,
                     turns_since_mutation,
-                    plug_reg
+                    plug_reg,
+                    loop_read_roots,
+                    mut call_guard
                 )
                 for so in span_out {
                     outcomes.push(so)
@@ -8441,7 +8783,7 @@ fn run_agent_worker_route_with_jobs(
                 continue
             }
             let single_call: [ToolCall] = [tc_ord]
-            let single_out = execute_tool_batch_with_jobs_ext(
+            let single_out = execute_tool_batch_with_jobs_ext2(
                 workdir,
                 spill_dir,
                 turns_done,
@@ -8455,7 +8797,9 @@ fn run_agent_worker_route_with_jobs(
                 guard_allow_noop,
                 accepted_mutations,
                 turns_since_mutation,
-                plug_reg
+                plug_reg,
+                loop_read_roots,
+                mut call_guard
             )
             for so in single_out {
                 outcomes.push(so)

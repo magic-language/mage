@@ -1,5 +1,6 @@
 import ../src/billing
 import ../src/watchdog
+import ../src/review
 
 test "billing and watchdog scaffold compiles" {
     assert allows_zero_hold(BillingMode.Subscription)
@@ -418,4 +419,116 @@ test "watchdog route list exposes every excluded route independently" {
     assert not watchdog_is_route_excluded(wd, "gemini", "google", "gemini-2.5-pro", 3060)
     assert not watchdog_is_route_excluded(wd, "openai_chat", "openai", "gpt-5", 3060)
     assert not watchdog_is_route_excluded(wd, "openai_responses", "openai", "gpt-4.1", 3060)
+}
+
+test "watchdog exclusions recorded as bare provider names are enforced by route lookups" {
+    let wd = watchdog_new(1000, 4, [], 90000, 60000)
+    let _ = watchdog_record_provider_err(wd, "SlowVendor", "http_status_503", 2000)
+    let _ = watchdog_record_provider_err(wd, "SlowVendor", "http_status_503", 2010)
+    let trip = watchdog_record_provider_err(wd, "SlowVendor", "http_status_503", 2020)
+    assert trip.is_some()
+
+    assert watchdog_is_route_excluded(wd, "anthropic_messages", "SlowVendor", "claude-sonnet-4", 2030)
+    assert watchdog_is_route_excluded(wd, "openai_chat", "SlowVendor", "gpt-4.1", 2030)
+    assert watchdog_route_exclusion_keys("anthropic_messages", "SlowVendor", "claude-sonnet-4").len() == 2
+
+    assert not watchdog_is_route_excluded(wd, "anthropic_messages", "other", "claude-sonnet-4", 2030)
+    assert not watchdog_is_route_excluded(wd, "openai_chat", "openai", "gpt-4.1", 2030)
+}
+
+test "watchdog openrouter vendor prefix exclusion matches the dispatched route" {
+    let wd = watchdog_new(1000, 4, [], 90000, 60000)
+    let _ = watchdog_record_provider_err(wd, "deepseek", "http_status_503", 3000)
+    let _ = watchdog_record_provider_err(wd, "deepseek", "http_status_503", 3010)
+    let trip = watchdog_record_provider_err(wd, "deepseek", "http_status_503", 3020)
+    assert trip.is_some()
+
+    assert watchdog_is_route_excluded(wd, "openrouter", "openrouter", "deepseek/deepseek-chat", 3030)
+    assert watchdog_is_route_excluded(wd, "openrouter", "openrouter", "deepseek/deepseek-reasoner", 3030)
+    assert not watchdog_is_route_excluded(wd, "openrouter", "openrouter", "openai/gpt-5", 3030)
+    assert not watchdog_is_route_excluded(wd, "openai_chat", "openai", "gpt-5", 3030)
+}
+
+test "watchdog route exclusion keys are symmetric between record and lookup" {
+    let wd = watchdog_new(1000, 4, [], 90000, 60000)
+    let _ = watchdog_record_route_err(wd, "openai_chat", "openai", "gpt-4.1", "http_status_503", 4000)
+    let _ = watchdog_record_route_err(wd, "openai_chat", "openai", "gpt-4.1", "http_status_503", 4010)
+    let trip = watchdog_record_route_err(wd, "openai_chat", "openai", "gpt-4.1", "http_status_503", 4020)
+    assert trip.is_some()
+    assert watchdog_is_route_excluded(wd, "openai_chat", "openai", "gpt-4.1", 4030)
+    assert not watchdog_is_route_excluded(wd, "openai_chat", "openai", "gpt-5", 4030)
+    let keys = watchdog_route_exclusion_keys("openai_chat", "OpenAI", " GPT-4.1 ")
+    assert keys.len() == 2
+    assert keys[0] == "openai_chat|openai|gpt-4.1"
+    assert keys[1] == "openai"
+    assert watchdog_route_exclusion_keys("", "", "").len() == 0
+}
+
+test "non-streaming turns reporting decode_tps zero never trip the circuit breaker" {
+    assert not is_slow_provider_turn(150, 0)
+    assert not is_slow_provider_turn(500, 0)
+    assert is_slow_provider_turn(100, 179)
+    assert provider_tps_sample_valid(0, 0)
+    assert not provider_tps_sample_valid(0, 150)
+    assert provider_tps_sample_valid(120, 150)
+
+    let wd = watchdog_new(1000, 4, [], 90000, 60000)
+    let r1 = watchdog_record_provider_ok(wd, "NoStreamProv", 500, 0, 150, 2000)
+    assert r1 == None
+    let r2 = watchdog_record_provider_ok(wd, "NoStreamProv", 800, 0, 400, 2100)
+    assert r2 == None
+    let r3 = watchdog_record_provider_ok(wd, "NoStreamProv", 900, 0, 400, 2200)
+    assert r3 == None
+    assert not watchdog_is_route_excluded(wd, "openai_chat", "NoStreamProv", "gpt-4.1", 2300)
+    let tel = watchdog_provider_telemetry_snapshot(wd)
+    let mut found = false
+    for p in tel {
+        if p.provider_name == "NoStreamProv" {
+            found = true
+            assert not p.excluded
+            assert p.slow_count == 0
+        }
+    }
+    assert found
+}
+
+test "empty and truncated diffs can never be approved as a full code review" {
+    assert peer_review_diff_is_empty("")
+    assert peer_review_diff_is_empty("   \n\t\n ")
+    assert not peer_review_diff_is_empty("diff --git a/x.mg b/x.mg\n+a\n")
+    assert peer_review_diff_guard("").is_err()
+    let empty_err = peer_review_diff_guard("   ")
+    assert empty_err.is_err()
+    let empty_outcome = peer_review_empty_diff_outcome()
+    assert not empty_outcome.ok
+    assert not empty_outcome.verdict.approve
+    assert empty_outcome.verdict.verdict == "error"
+    assert empty_outcome.error_msg.contains("peer_review_empty_diff")
+    assert empty_outcome.error_msg == peer_review_empty_diff_reason()
+
+    let ignore_diff = "diff --git a/.gitignore b/.gitignore\n+node_modules\n"
+    assert peer_review_diff_touches_ignore_rules(ignore_diff)
+    assert peer_review_diff_guard(ignore_diff).is_err()
+    let real_diff = "diff --git a/src/x.mg b/src/x.mg\n+let a = 1\n"
+    assert not peer_review_diff_touches_ignore_rules(real_diff)
+    assert peer_review_diff_guard(real_diff).is_ok()
+
+    let approve_json = "{\"verdict\":\"approve\",\"reason\":\"looks fine\",\"issues\":[]}"
+    let full = parse_peer_review_verdict_strict(approve_json, false)?
+    assert full.approve
+    assert not peer_review_merge_blocked(full, false)
+
+    assert parse_peer_review_verdict_strict(approve_json, true).is_err()
+    let truncated = parse_peer_review_verdict_ex(approve_json, true)?
+    assert not truncated.approve
+    assert truncated.partial_review
+    assert peer_review_merge_blocked(truncated, true)
+    assert peer_review_partial_blocks_merge(full, true)
+
+    let reject_json = "{\"verdict\":\"reject\",\"reason\":\"swallows errors\",\"issues\":[\"x\"]}"
+    let partial_reject = parse_peer_review_verdict_strict(reject_json, true)?
+    assert not partial_reject.approve
+    assert partial_reject.verdict == "reject"
+
+    assert peer_review_default_max_tokens() == 16384
 }

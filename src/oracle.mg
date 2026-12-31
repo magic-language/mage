@@ -614,3 +614,142 @@ fn validate_oracle_exec_and_parse(exit_code: i64, raw_stdout: str, raw_stderr: s
     }
     return Ok(rep)
 }
+
+fn symlink_target_escapes_repo(link_rel_path: str, target: str) -> bool {
+    if owned_path_is_unsafe(link_rel_path) {
+        return true
+    }
+    let link_norm = normalize_owned_path(link_rel_path)
+    let link_path = link_norm.0
+    if link_path == "" {
+        return true
+    }
+    let mut t = target
+    while t.len() > 0 {
+        let b = t.byte_at(t.len() - 1)
+        if b == 10 or b == 13 {
+            t = t[..t.len() - 1]
+            continue
+        }
+        break
+    }
+    if t == "" {
+        return true
+    }
+    if t.starts_with("/") or t.starts_with("\\") or t.starts_with("~") or t.contains("\\") {
+        return true
+    }
+    let mut i: i64 = 0
+    while i < t.len() {
+        if t.byte_at(i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    let mut depth: i64 = -1
+    for seg in link_path.split("/") {
+        if seg == "" or seg == "." {
+            continue
+        }
+        depth += 1
+    }
+    if depth < 0 {
+        return true
+    }
+    for seg in t.split("/") {
+        if seg == "" or seg == "." {
+            continue
+        }
+        if seg == ".." {
+            depth -= 1
+            if depth < 0 {
+                return true
+            }
+            continue
+        }
+        depth += 1
+    }
+    return false
+}
+
+fn parse_git_name_status_paths(raw: str) -> [str] {
+    let mut out: [str] = []
+    for line in raw.lines() {
+        let mut t = line
+        if t.ends_with("\r") {
+            t = t[..t.len() - 1]
+        }
+        if t.trim() == "" {
+            continue
+        }
+        let tab = t.find("\t")
+        if tab < 0 {
+            continue
+        }
+        let rest = t[tab + 1..]
+        for part in rest.split("\t") {
+            if part != "" {
+                out.push(part)
+            }
+        }
+    }
+    return out
+}
+
+fn parse_git_name_status_renames(raw: str) -> [[str]] {
+    let mut out: [[str]] = []
+    for line in raw.lines() {
+        let mut t = line
+        if t.ends_with("\r") {
+            t = t[..t.len() - 1]
+        }
+        if t.trim() == "" {
+            continue
+        }
+        let tab = t.find("\t")
+        if tab < 0 {
+            continue
+        }
+        let status = t[..tab].trim()
+        if not status.starts_with("R") and not status.starts_with("C") {
+            continue
+        }
+        let rest = t[tab + 1..]
+        let mut pair: [str] = []
+        for part in rest.split("\t") {
+            if part != "" {
+                pair.push(part)
+            }
+        }
+        if pair.len() >= 2 {
+            let mut entry: [str] = []
+            entry.push(pair[0])
+            entry.push(pair[1])
+            out.push(entry)
+        }
+    }
+    return out
+}
+
+fn verify_diff_name_status_ownership(raw: str, owned_files: [str], allow_unrestricted: bool) -> Result<void, str> {
+    let paths = parse_git_name_status_paths(raw)
+    for p in paths {
+        if not is_path_owned_strict(p, owned_files, allow_unrestricted) {
+            let allowed = str_join(owned_files, ", ")
+            return Err(f"rename_ownership_violation: changed path `{p}` is outside owned_files [{allowed}]")
+        }
+    }
+    return Ok()
+}
+
+fn verify_rename_contract_scope(raw: str) -> Result<void, str> {
+    let renames = parse_git_name_status_renames(raw)
+    for pair in renames {
+        let src = pair[0]
+        let dst = pair[1]
+        if is_shared_contract_file(src) or is_shared_contract_file(dst) {
+            return Err(f"rename_ownership_violation: shared contract file cannot be relocated ({src} -> {dst})")
+        }
+    }
+    return Ok()
+}

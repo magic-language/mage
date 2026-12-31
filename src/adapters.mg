@@ -351,7 +351,25 @@ priv fn anthropic_messages_json(messages: [CanonicalMessage]) -> str {
             let sb = StrBuf.new(256)
             sb.push("{\"role\":\"assistant\",\"content\":[")
             let mut first = true
+            for citem in m.continuation {
+                let ct = citem.trim()
+                if ct == "" or not json_valid(ct) {
+                    continue
+                }
+                let ck = j_str_or(ct, "type", "")
+                if ck != "thinking" and ck != "redacted_thinking" {
+                    continue
+                }
+                if not first {
+                    sb.push(",")
+                }
+                sb.push(ct)
+                first = false
+            }
             if m.content.trim() != "" {
+                if not first {
+                    sb.push(",")
+                }
                 sb.push(f"{{\"type\":\"text\",\"text\":{json_escape(m.content)}}}")
                 first = false
             }
@@ -893,6 +911,7 @@ priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapse
     }
     let text_buf = StrBuf.new(256)
     let mut calls: [ToolCall] = []
+    let mut continuation: [str] = []
     for blk in blocks {
         let kind = j_str_or(blk, "type", "")
         if kind == "text" {
@@ -901,6 +920,17 @@ priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapse
                 text_buf.push("\n")
             }
             text_buf.push(t)
+        } else if kind == "thinking" {
+            let th = j_str_or(blk, "thinking", "")
+            let sig = j_str_or(blk, "signature", "")
+            if (th != "" or sig != "") and json_valid(blk) {
+                continuation.push(blk)
+            }
+        } else if kind == "redacted_thinking" {
+            let data = j_str_or(blk, "data", "")
+            if data != "" and json_valid(blk) {
+                continuation.push(blk)
+            }
         } else if kind == "tool_use" {
             let id = j_str_or(blk, "id", "toolu_0")
             let nm = j_str_or(blk, "name", "")
@@ -913,24 +943,27 @@ priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapse
             }
         }
     }
-    let stop_reason = j_str_or(body, "stop_reason", "end_turn")
+    let raw_stop = j_str_or(body, "stop_reason", "end_turn")
+    let stop_reason = if raw_stop == "max_tokens" { "length" } else { raw_stop }
     let usage_obj = j_raw_or(body, "usage", "{}")
     let inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", 0))
     let outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", 0))
     let cr = clamp_usage(j_i64_or(usage_obj, "cache_read_input_tokens", 0))
     let cw = clamp_usage(j_i64_or(usage_obj, "cache_creation_input_tokens", 0))
     let hit_pct = compute_anthropic_cache_hit_pct(inp, cr, cw)
-    return Ok(make_turn_result(
+    return Ok(make_turn_result_ex(
         "anthropic_messages",
         provider_name,
         model,
         stop_reason,
         text_buf.to_str(),
         calls,
+        continuation,
         TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: cr, cache_write_tokens: cw),
         hit_pct,
         elapsed_ms,
-        200
+        200,
+        false
     ))
 }
 
@@ -1354,6 +1387,10 @@ fn cli_bridge_argv(route: ModelRoute, req: TurnRequest) -> (str, [str]) {
         }
         args.push(prompt)
     } else if base == "claude" or base == "gemini" {
+        if base == "claude" and route.model.trim() != "" {
+            args.push("--model")
+            args.push(route.model.trim())
+        }
         args.push("-p")
         args.push(prompt)
         args.push("--output-format")
@@ -1461,6 +1498,13 @@ priv fn read_stream_all_text_deadline(stream: http.StreamResponse, deadline_ms: 
     return bytes_to_str(buf)
 }
 
+fn midstream_error_kind(partial: bool) -> str {
+    if partial {
+        return "post_gen_fatal"
+    }
+    return "ambiguous_transport"
+}
+
 priv fn turn_result_from_stream(
     protocol: str,
     provider_name: str,
@@ -1482,7 +1526,7 @@ priv fn turn_result_from_stream(
         stop_reason: resp.stop_reason,
         assistant_text: resp.assistant_text,
         tool_calls: resp.tool_calls,
-        continuation: [],
+        continuation: resp.continuation,
         usage: resp.usage,
         ttft_ms: safe_ttft,
         total_ms: safe_total,
@@ -1528,7 +1572,12 @@ fn call_http_adapter(
         headers.set("accept", "text/event-stream, application/json")
     }
     if proto == "anthropic_messages" {
-        headers.set("x-api-key", api_key)
+        if api_key.starts_with("sk-ant-oat") {
+            headers.set("authorization", f"Bearer {api_key}")
+            headers.set("anthropic-beta", "oauth-2025-04-20,claude-code-20250219")
+        } else {
+            headers.set("x-api-key", api_key)
+        }
         headers.set("anthropic-version", "2023-06-01")
     } else if proto == "gemini" {
         headers.set("x-goog-api-key", api_key)
@@ -1604,7 +1653,7 @@ fn call_http_adapter(
                     Some(ev) {
                         match anthropic_stream_acc_feed(mut aacc, ev.event, ev.data) {
                             Err(feed_err) => return Err(ProviderError(
-                                kind: "ambiguous_transport",
+                                kind: midstream_error_kind(a_first_ms >= 0),
                                 http_status: http_status,
                                 retry_after_ms: 0,
                                 confirmed_pre_gen: false,
@@ -1683,7 +1732,7 @@ fn call_http_adapter(
                 Some(ev) {
                     if ev.event == "error" {
                         return Err(ProviderError(
-                            kind: "ambiguous_transport",
+                            kind: midstream_error_kind(first_token_ms >= 0),
                             http_status: http_status,
                             retry_after_ms: 0,
                             confirmed_pre_gen: false,
@@ -1697,7 +1746,7 @@ fn call_http_adapter(
                     let d = ev.data.trim()
                     match openai_stream_acc_feed(mut acc, d) {
                         Err(feed_err) => return Err(ProviderError(
-                            kind: "ambiguous_transport",
+                            kind: midstream_error_kind(first_token_ms >= 0),
                             http_status: http_status,
                             retry_after_ms: 0,
                             confirmed_pre_gen: false,
@@ -1772,7 +1821,7 @@ fn call_http_adapter(
     }
 }
 
-priv fn adapter_endpoint(proto: str, base_url: str, model: str) -> str {
+fn adapter_endpoint(proto: str, base_url: str, model: str) -> str {
     let b = base_url.trim()
     let mut end = b.len()
     while end > 1 and b.byte_at(end - 1) == 47 {
@@ -1810,7 +1859,7 @@ priv fn adapter_endpoint(proto: str, base_url: str, model: str) -> str {
     if base.ends_with("/chat/completions") {
         return base
     }
-    if base.ends_with("/v1") {
+    if base.ends_with("/v1") or base.ends_with("/api/v1") {
         return f"{base}/chat/completions"
     }
     return f"{base}/v1/chat/completions"

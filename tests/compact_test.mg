@@ -119,7 +119,8 @@ test "compact compresses middle and preserves first and tail" {
     assert res.summary_text.len() <= cfg.max_summary_chars
     assert res.summary_text.contains("Compacted 16")
     assert res.messages_json[1].contains("[compacted_history]")
-    assert res.messages_json[1].contains("\"role\":\"user\"")
+    assert res.messages_json[1].contains("\"role\":\"assistant\"")
+    assert not res.messages_json[0].contains("\"role\":\"user\"") or not res.messages_json[1].contains("\"role\":\"user\"")
     let mut k = 0
     while k < res.messages_json.len() {
         assert json_valid(res.messages_json[k])
@@ -277,7 +278,7 @@ test "compact backstep keeps tool chain intact and respects index one floor" {
 }
 
 test "compact flags exceeds_limit and strict wrapper rejects irreducible over-limit context" {
-    let tiny = ct_cfg(50, 50, 2, 256)
+    let tiny = ct_cfg(12, 50, 2, 256)
     let huge_first = [ct_msg("user", ct_pad("huge_prompt", 40))]
     let res1 = compact_messages(huge_first, tiny)
     assert res1.exceeds_limit
@@ -391,4 +392,229 @@ test "overhead aware compaction accounts for system prompt tools and reserved ou
     assert clamp_compact_trigger_pct_runtime(20) == 20
     assert clamp_compact_trigger_pct_runtime(95) == 95
     assert clamp_compact_trigger_pct_runtime(100) == 95
+}
+
+priv fn ct_role_of(msg_json: str) -> str {
+    match json_get_str(msg_json, "role") {
+        Ok(r) => return r
+        Err(_) => return ""
+    }
+}
+
+priv fn ct_assert_no_double_user(msgs: [str]) -> bool {
+    let mut i = 1
+    while i < msgs.len() {
+        if ct_role_of(msgs[i - 1]) == "user" and ct_role_of(msgs[i]) == "user" {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+test "p0 one compaction never emits two consecutive user turns" {
+    let cfg = ct_cfg(400, 50, 3, 512)
+    let mut msgs: [str] = []
+    msgs.push(ct_msg("user", "TASK head"))
+    msgs.push(ct_msg("assistant", ct_pad("a1", 10)))
+    msgs.push(ct_msg("assistant", ct_pad("a2", 10)))
+    msgs.push(ct_msg("user", ct_pad("u1", 10)))
+    msgs.push(ct_msg("assistant", ct_pad("a3", 10)))
+    msgs.push(ct_msg("user", ct_pad("tail", 10)))
+    msgs.push(ct_msg("assistant", ct_pad("tail2", 10)))
+    assert needs_compaction(msgs, cfg)
+    let res = compact_messages(msgs, cfg)
+    assert res.compacted
+    assert ct_assert_no_double_user(res.messages_json)
+    let mut k = 0
+    while k < res.messages_json.len() {
+        assert json_valid(res.messages_json[k])
+        k += 1
+    }
+    assert res.messages_json[1].contains("[compacted_history]")
+    assert ct_role_of(res.messages_json[1]) == "assistant"
+
+    let cfg2 = ct_cfg(400, 50, 3, 512)
+    let mut two_user: [str] = []
+    two_user.push(ct_msg("user", "TASK head"))
+    two_user.push(ct_msg("user", ct_pad("u-second", 10)))
+    two_user.push(ct_msg("assistant", ct_pad("a1", 10)))
+    two_user.push(ct_msg("assistant", ct_pad("a2", 10)))
+    two_user.push(ct_msg("assistant", ct_pad("a3", 10)))
+    two_user.push(ct_msg("user", ct_pad("tail-u", 10)))
+    assert needs_compaction(two_user, cfg2)
+    let res2 = compact_messages(two_user, cfg2)
+    assert res2.compacted
+    assert ct_assert_no_double_user(res2.messages_json)
+    assert res2.messages_json[0] == two_user[0]
+    assert ct_role_of(res2.messages_json[1]) == "assistant"
+}
+
+test "p0 unnamed or duplicate tool call ids never collide on round trip" {
+    let cfg = ct_cfg(100000, 75, 6, 4096)
+    let asst1 = f"{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{}}\"}}}}]}}"
+    let tool1 = f"{{\"role\":\"tool\",\"tool_call_id\":\"\",\"content\":\"out-1\"}}"
+    let asst2 = f"{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"call_0\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{}}\"}}}}]}}"
+    let tool2 = f"{{\"role\":\"tool\",\"tool_call_id\":\"call_0\",\"content\":\"out-2\"}}"
+    let asst3 = f"{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"call_0\",\"type\":\"function\",\"function\":{{\"name\":\"grep\",\"arguments\":\"{{}}\"}}}}]}}"
+    let tool3 = f"{{\"role\":\"tool\",\"tool_call_id\":\"call_0\",\"content\":\"out-3\"}}"
+    let msgs = [ct_msg("user", "go"), asst1, tool1, asst2, tool2, asst3, tool3]
+    let res = compact_messages(msgs, cfg)
+    assert res.compacted
+    assert res.messages_json.len() == msgs.len()
+    let mut call_ids: [str] = []
+    let mut result_ids: [str] = []
+    let mut k = 0
+    while k < res.messages_json.len() {
+        assert json_valid(res.messages_json[k])
+        let m = res.messages_json[k]
+        if ct_role_of(m) == "tool" {
+            let cid = json_get_str(m, "tool_call_id")?
+            assert cid != ""
+            let mut j = 0
+            while j < result_ids.len() {
+                assert result_ids[j] != cid
+                j += 1
+            }
+            result_ids.push(cid)
+        }
+        if ct_role_of(m) == "assistant" {
+            match json_get_raw(m, "tool_calls") {
+                Ok(raw) {
+                    let items = json_array_items(raw)?
+                    assert items.len() == 1
+                    let cid = json_get_str(items[0], "id")?
+                    assert cid != ""
+                    let mut j = 0
+                    while j < call_ids.len() {
+                        assert call_ids[j] != cid
+                        j += 1
+                    }
+                    call_ids.push(cid)
+                }
+                Err(_) {}
+            }
+        }
+        k += 1
+    }
+    assert call_ids.len() == 3
+    assert result_ids.len() == 3
+    let mut a = 0
+    while a < result_ids.len() {
+        let mut found = 0
+        let mut b = 0
+        while b < call_ids.len() {
+            if call_ids[b] == result_ids[a] {
+                found += 1
+            }
+            b += 1
+        }
+        assert found == 1
+        a += 1
+    }
+    let mut c = 0
+    while c < call_ids.len() {
+        let mut found = 0
+        let mut d = 0
+        while d < result_ids.len() {
+            if result_ids[d] == call_ids[c] {
+                found += 1
+            }
+            d += 1
+        }
+        assert found <= 1
+        c += 1
+    }
+}
+
+test "p0 prior compaction summary survives repeated compaction" {
+    let cfg = ct_cfg(600, 50, 3, 2048)
+    let mut msgs: [str] = []
+    msgs.push(ct_msg("user", "original task statement"))
+    msgs.push(ct_msg("assistant", "MARKER-KEEP-1 " + ct_pad("old-a", 10)))
+    msgs.push(ct_msg("user", ct_pad("old-u", 10)))
+    msgs.push(ct_msg("assistant", ct_pad("old-a2", 10)))
+    msgs.push(ct_msg("user", ct_pad("old-u2", 10)))
+    msgs.push(ct_msg("assistant", ct_pad("old-a3", 10)))
+    assert needs_compaction(msgs, cfg)
+    let first = compact_messages(msgs, cfg)
+    assert first.compacted
+    assert first.summary_text.starts_with("[compacted_history]")
+    assert first.summary_text.contains("MARKER-KEEP-1")
+
+    let mut round2: [str] = []
+    for m in first.messages_json {
+        round2.push(m)
+    }
+    let mut i = 0
+    while i < 8 {
+        round2.push(ct_msg("assistant", ct_pad(f"fresh-a{i}", 10)))
+        round2.push(ct_msg("user", ct_pad(f"fresh-u{i}", 10)))
+        i += 1
+    }
+    assert needs_compaction(round2, cfg)
+    let second = compact_messages(round2, cfg)
+    assert second.compacted
+    assert second.summary_text.starts_with("[compacted_history]")
+    assert second.summary_text.len() <= cfg.max_summary_chars
+    assert second.summary_text.contains("Compacted")
+    assert second.summary_text.contains("MARKER-KEEP-1")
+    assert ct_assert_no_double_user(second.messages_json)
+    let mut k = 0
+    while k < second.messages_json.len() {
+        assert json_valid(second.messages_json[k])
+        k += 1
+    }
+    assert second.tokens_after < second.tokens_before
+}
+
+test "p0 oversized index zero message is bounded instead of fatal" {
+    let tiny = ct_cfg(60, 50, 2, 256)
+    let huge_first = [ct_msg("user", ct_pad("huge_prompt", 200))]
+    let res = compact_messages(huge_first, tiny)
+    assert res.compacted
+    assert json_valid(res.messages_json[0])
+    assert res.messages_json.len() == 1
+    assert res.tokens_after < res.tokens_before
+    assert res.messages_json[0].len() < huge_first[0].len() / 4
+    let tight = ct_cfg(300, 50, 1, 256)
+    let two = [ct_msg("user", ct_pad("head", 60)), ct_msg("assistant", ct_pad("body", 60))]
+    let res3 = compact_messages(two, tight)
+    assert res3.compacted
+    assert not res3.exceeds_limit
+    let mut q = 0
+    while q < res3.messages_json.len() {
+        assert json_valid(res3.messages_json[q])
+        q += 1
+    }
+    let strict = compact_messages_strict(two, tight)
+    assert strict.is_ok()
+    let sys_first = [f"{{\"role\":\"system\",\"content\":{json_escape(ct_pad(\"sys\", 200))}}}"]
+    let res2 = compact_messages(sys_first, tiny)
+    assert res2.compacted
+    assert res2.tokens_after < res2.tokens_before
+    assert not res2.exceeds_limit
+    assert json_get_str(res2.messages_json[0], "role")? == "system"
+}
+
+test "p1 truncation preserves responses continuation items" {
+    let cfg = ct_cfg(60, 50, 3, 256)
+    let reasoning = f"{{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":{json_escape(ct_pad(\"thinking\", 40))}}}"
+    let asst = f"{{\"role\":\"assistant\",\"content\":{json_escape(ct_pad(\"answer\", 60))},\"continuation\":[{json_escape(reasoning)}]}}"
+    let msgs = [ct_msg("user", "task"), asst]
+    let res = compact_messages(msgs, cfg)
+    assert res.compacted
+    let out = res.messages_json[1]
+    assert json_valid(out)
+    assert out.contains("\"continuation\"")
+    assert out.contains("rs_1")
+    assert out.contains("[truncated_for_context_limit]")
+    match json_get_raw(out, "continuation") {
+        Ok(raw) {
+            let items = json_array_items(raw)?
+            assert items.len() == 1
+            assert items[0].contains("rs_1")
+        }
+        Err(_) => assert false
+    }
 }

@@ -454,3 +454,208 @@ test "strict loader accepts clean repo and rejects dirty repo" with fs {
     assert loose.tools.len() == 1
     assert loose.errors.len() == 1
 }
+
+test "fail_closed hook blocks when the command cannot be executed" with fs, exec {
+    let repo = mk_repo("t21")
+    write_file(repo + "/.mage/hooks/a.json", "{\"event\":\"pre_tool\",\"name\":\"missing_bin\",\"command\":\"/nonexistent/mage_hook_binary_xyz\",\"fail_closed\":true}")
+    let reg = match plugins_load_dir(repo) {
+        Ok(r) => {
+            r
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            plugin_registry_empty()
+        }
+    }
+    assert reg.hooks.len() == 1
+    let out = match plugins_run_hooks(reg, "pre_tool", "{}", repo) {
+        Ok(v) => {
+            v
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            []
+        }
+    }
+    assert out.len() == 1
+    assert out[0].hook_name == "missing_bin"
+    assert out[0].blocked
+    assert not out[0].ok
+    assert not out[0].ran
+    assert out[0].err_msg.len() > 0
+    assert out[0].stderr.len() > 0
+    assert plugins_hook_block_reason(out[0]).contains("exec failed")
+    assert plugins_hooks_have_fail_closed(reg, "pre_tool")
+}
+
+test "fail_closed hook blocks on timeout and reports it" with fs, exec {
+    let repo = mk_repo("t22")
+    write_file(repo + "/.mage/hooks/a.json", "{\"event\":\"pre_tool\",\"name\":\"slow_gate\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"sleep 3\"],\"timeout_ms\":100,\"fail_closed\":true}")
+    let reg = match plugins_load_dir(repo) {
+        Ok(r) => {
+            r
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            plugin_registry_empty()
+        }
+    }
+    let out = match plugins_run_hooks(reg, "pre_tool", "{}", repo) {
+        Ok(v) => {
+            v
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            []
+        }
+    }
+    assert out.len() == 1
+    assert out[0].blocked
+    assert not out[0].ok
+    assert out[0].timed_out
+    assert out[0].err_msg.contains("timed out")
+    assert plugins_hook_block_reason(out[0]).contains("timed out")
+}
+
+test "exec failure without fail_closed never reports passed" with fs, exec {
+    let repo = mk_repo("t23")
+    write_file(repo + "/.mage/hooks/a.json", "{\"event\":\"post_edit\",\"name\":\"ghost\",\"command\":\"/nonexistent/mage_hook_binary_xyz\"}")
+    let reg = match plugins_load_dir(repo) {
+        Ok(r) => {
+            r
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            plugin_registry_empty()
+        }
+    }
+    let out = match plugins_run_hooks(reg, "post_edit", "{}", repo) {
+        Ok(v) => {
+            v
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            []
+        }
+    }
+    assert out.len() == 1
+    assert not out[0].ok
+    assert not out[0].ran
+    assert not out[0].blocked
+    assert out[0].err_msg.len() > 0
+}
+
+test "malformed hook file never disables the remaining hook set" with fs, exec {
+    let repo = mk_repo("t24")
+    write_file(repo + "/.mage/hooks/a_broken.json", "{\"event\":\"pre_tool\",")
+    write_file(repo + "/.mage/hooks/b_badtimeout.json", "{\"event\":\"pre_tool\",\"name\":\"badto\",\"command\":\"/bin/true\",\"timeout_ms\":\"soon\"}")
+    write_file(repo + "/.mage/hooks/c_guard.json", "{\"event\":\"pre_tool\",\"name\":\"guard\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"exit 9\"],\"fail_closed\":true}")
+    write_file(repo + "/.mage/hooks/d_badevent.json", "{\"event\":\"nope\",\"name\":\"x\",\"command\":\"/bin/true\"}")
+    let reg = match plugins_load_dir(repo) {
+        Ok(r) => {
+            r
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            plugin_registry_empty()
+        }
+    }
+    assert reg.hooks.len() == 1
+    assert reg.hooks[0].name == "guard"
+    assert reg.errors.len() >= 3
+    let out = match plugins_run_hooks(reg, "pre_tool", "{}", repo) {
+        Ok(v) => {
+            v
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            []
+        }
+    }
+    assert out.len() == 1
+    assert out[0].hook_name == "guard"
+    assert out[0].blocked
+    assert out[0].ran
+    assert out[0].exit_code == 9
+}
+
+test "gate error reason blocks only when a fail_closed hook exists" with fs {
+    let repo = mk_repo("t25")
+    write_file(repo + "/.mage/hooks/a.json", "{\"event\":\"pre_tool\",\"name\":\"open_gate\",\"command\":\"/bin/true\"}")
+    let reg = match plugins_load_dir(repo) {
+        Ok(r) => {
+            r
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            plugin_registry_empty()
+        }
+    }
+    assert not plugins_hooks_have_fail_closed(reg, "pre_tool")
+    assert plugins_gate_error_reason(reg, "pre_tool", "boom") == ""
+    let repo2 = mk_repo("t26")
+    write_file(repo2 + "/.mage/hooks/a.json", "{\"event\":\"pre_tool\",\"name\":\"closed_gate\",\"command\":\"/bin/true\",\"fail_closed\":true}")
+    let reg2 = match plugins_load_dir(repo2) {
+        Ok(r) => {
+            r
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            plugin_registry_empty()
+        }
+    }
+    let reason = plugins_gate_error_reason(reg2, "pre_tool", "boom")
+    assert reason.contains("hook_gate_error")
+    assert reason.contains("boom")
+}
+
+test "plugin tool names colliding with builtins are rejected individually" with fs {
+    let names = ["find_files", "outline", "lsp_info", "artifact", "list_dir", "job_start", "job_status", "job_logs", "job_kill", "job_list", "magic_check", "shell_open", "mcp__srv__tool"]
+    let mut i = 0
+    while i < names.len() {
+        let n = names[i]
+        assert plugins_is_reserved(n)
+        assert plugins_name_collides_with_builtin(n)
+        i = i + 1
+    }
+    assert not plugins_is_reserved("my_custom_tool")
+    assert not plugins_name_collides_with_builtin("my_custom_tool")
+    let repo = mk_repo("t27")
+    let mut k = 0
+    while k < names.len() {
+        write_file(repo + "/.mage/tools/collide_" + f"{k}" + ".json", "{\"name\":\"" + names[k] + "\",\"command\":\"/bin/true\"}")
+        k = k + 1
+    }
+    write_file(repo + "/.mage/tools/ok_tool.json", "{\"name\":\"ok_tool\",\"command\":\"/bin/true\"}")
+    let reg = match plugins_load_dir(repo) {
+        Ok(r) => {
+            r
+        }
+        Err(e) => {
+            let _ = e
+            assert false
+            plugin_registry_empty()
+        }
+    }
+    assert reg.tools.len() == 1
+    assert reg.tools[0].name == "ok_tool"
+    assert reg.errors.len() == names.len()
+    let mut m = 0
+    while m < reg.errors.len() {
+        assert reg.errors[m].contains("is reserved")
+        m = m + 1
+    }
+    assert plugins_find_tool(reg, "outline").is_err()
+    assert plugins_find_tool(reg, "job_start").is_err()
+    assert plugins_load_dir_strict(repo).is_err()
+}

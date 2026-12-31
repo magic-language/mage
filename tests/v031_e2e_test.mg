@@ -1475,7 +1475,7 @@ test "e2e v032 P1-2: truncated peer review stop_reason rejected, content hashing
         api_key_env: "",
         billing_mode: "api_metered",
         cli_bin: "",
-        max_tokens: 512,
+        max_tokens: 200000,
         timeout_ms: 5000
     )
     let coord_ov = coordinator_new(5000000, 10, 1, 1, 1)?

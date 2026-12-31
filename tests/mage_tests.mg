@@ -318,7 +318,9 @@ test "P1 G5 only 429/503/529 are confirmed_pre_gen while ambiguous 5xx stay unco
     let g503 = classify_http_error(503, "", "overloaded", 100, 10, 20)
     assert g503.kind == "retryable_server" and g503.confirmed_pre_gen
     let g529 = classify_http_error(529, "", "overloaded", 100, 10, 20)
-    assert g529.kind == "retryable_server" and g529.confirmed_pre_gen
+    assert g529.kind == "retryable_server" and not g529.confirmed_pre_gen
+    let g402_if = classify_http_error(402, "", "{\"reason\":\"in_flight_budget_exhausted\"}", 100, 10, 20)
+    assert g402_if.kind == "retryable_rate_limit" and g402_if.confirmed_pre_gen
     let g500 = classify_http_error(500, "", "internal server error", 100, 10, 20)
     assert g500.kind == "retryable_server" and not g500.confirmed_pre_gen
     let g502 = classify_http_error(502, "", "bad gateway", 100, 10, 20)
