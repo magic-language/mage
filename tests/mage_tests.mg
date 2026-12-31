@@ -312,6 +312,23 @@ test "provider HTTP error classification, Retry-After parsing, and OpenAI cache_
     assert parsed.usage.cache_read_tokens == 300
 }
 
+test "P1 G5 only 429/503/529 are confirmed_pre_gen while ambiguous 5xx stay unconfirmed" {
+    let g429 = classify_http_error(429, "1", "rate limited", 100, 10, 20)
+    assert g429.kind == "retryable_rate_limit" and g429.confirmed_pre_gen
+    let g503 = classify_http_error(503, "", "overloaded", 100, 10, 20)
+    assert g503.kind == "retryable_server" and g503.confirmed_pre_gen
+    let g529 = classify_http_error(529, "", "overloaded", 100, 10, 20)
+    assert g529.kind == "retryable_server" and g529.confirmed_pre_gen
+    let g500 = classify_http_error(500, "", "internal server error", 100, 10, 20)
+    assert g500.kind == "retryable_server" and not g500.confirmed_pre_gen
+    let g502 = classify_http_error(502, "", "bad gateway", 100, 10, 20)
+    assert g502.kind == "retryable_server" and not g502.confirmed_pre_gen
+    let g504 = classify_http_error(504, "", "gateway timeout", 100, 10, 20)
+    assert g504.kind == "retryable_server" and not g504.confirmed_pre_gen
+    let g599 = classify_http_error(599, "", "unexpected 5xx", 100, 10, 20)
+    assert g599.kind == "retryable_server" and not g599.confirmed_pre_gen
+}
+
 test "OpenAI SSE streaming parser enforces terminal marker, rejects malformed/error/truncated chunks" {
     let mut acc = openai_stream_acc_new()
     let c1 = r#"{"provider":"DeepSeek","choices":[{"index":0,"delta":{"role":"assistant","content":"Checking "}}]}"#
