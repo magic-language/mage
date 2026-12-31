@@ -1010,9 +1010,11 @@ test "e2e planner/reviewer role wiring, unknown metered model pricing_known=fals
 test "e2e interactive repl reads stdin line by line and handles slash commands" with fs, exec, env, rand {
     let dir = f"/tmp/mage_e2e_repl_{rand_u64()}"
     fs_mkdir_all(dir)?
-    let bin = "/home/ubuntu/.t3/projects/exp-lab/mage/mage"
+    let (root_rc, root, _) = exec_run("pwd", ["-P"], ".", 5000)?
+    assert root_rc == 0
+    assert fs_exists(f"{root.trim()}/magic.toml")?
     let env_map: Map<str, str> = {}
-    let (rc, out, err) = exec_run_ex(bin, ["repl", "--dir", dir], dir, env_map, "/help\n/status\n/clear\n/exit\n", 10000)?
+    let (rc, out, err) = exec_run_ex(resolve_magic_bin(), ["run", "src/main.mg", "--", "repl", "--dir", dir], root.trim(), env_map, "/help\n/status\n/clear\n/exit\n", 20000)?
     assert rc == 0
     assert err == "" or not err.contains("panic")
     assert out.contains("interactive session")
