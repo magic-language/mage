@@ -287,3 +287,131 @@ test "watchdog route recording ignores empty keys and exposes excluded route lis
     assert watchdog_is_route_excluded(wd, "openai_chat", "openai", "gpt-5", 2130)
     assert not watchdog_is_route_excluded(wd, "openai_chat", "openai", "gpt-5", 7000)
 }
+
+test "billing charge records preserve request identity and clamp negatives per mode" {
+    let sub_neg = compute_turn_charge(BillingMode.Subscription, "anthropic", "claude-opus-4", -10, -20, -30, -40)
+    assert sub_neg.input_tokens == 0
+    assert sub_neg.output_tokens == 0
+    assert sub_neg.cache_read_tokens == 0
+    assert sub_neg.cache_write_tokens == 0
+    assert sub_neg.cost_micro_usd == 0
+    assert sub_neg.pricing_known
+    assert sub_neg.note == "subscription_included"
+
+    let loc_neg = compute_turn_charge(BillingMode.LocalFree, "local", "", -1, -1, -1, -1)
+    assert loc_neg.cost_micro_usd == 0
+    assert loc_neg.price_version == "local"
+    assert loc_neg.note == "local_free"
+    assert loc_neg.model == ""
+
+    let unk_neg = compute_turn_charge(BillingMode.Unknown, "", "", -5, -5, -5, -5)
+    assert not unk_neg.pricing_known
+    assert unk_neg.cost_micro_usd == 0
+    assert unk_neg.price_version == "unpriced"
+    assert unk_neg.note == "unknown_billing_mode"
+    assert unk_neg.billing_mode == BillingMode.Unknown
+}
+
+test "metered charge math scales linearly and rounds up to whole micro-USD" {
+    let one = compute_turn_charge(BillingMode.ApiMetered, "openai", "gpt-4o-mini", 1, 0, 0, 0)
+    assert one.cost_micro_usd == 1
+    let two = compute_turn_charge(BillingMode.ApiMetered, "openai", "gpt-4o-mini", 2, 0, 0, 0)
+    assert two.cost_micro_usd == 1
+    let seven = compute_turn_charge(BillingMode.ApiMetered, "openai", "gpt-4o-mini", 7, 0, 0, 0)
+    assert seven.cost_micro_usd == 2
+
+    let big = compute_turn_charge(BillingMode.ApiMetered, "anthropic", "claude-opus-4", 100000, 20000, 50000, 10000)
+    assert big.cost_micro_usd == 2362500
+    assert big.pricing_known
+    assert big.price_version == "2026-04-v1"
+
+    let all_cache = compute_turn_charge(BillingMode.ApiMetered, "anthropic", "claude-sonnet-4", 900, 0, 900, 0)
+    assert all_cache.cost_micro_usd == 270
+    assert all_cache.pricing_known
+
+    let cache_only = compute_turn_charge(BillingMode.ApiMetered, "anthropic", "claude-sonnet-4", 0, 0, 1000, 1000)
+    assert cache_only.cost_micro_usd == 4050
+}
+
+test "lookup_model_price resolves openrouter and deepseek aliases with provider hints" {
+    let ds_via_openrouter = lookup_model_price("openrouter", "deepseek/deepseek-v4.1-flash")?
+    assert ds_via_openrouter.model_prefix == "deepseek-v4.1-flash"
+    assert ds_via_openrouter.provider == "deepseek"
+    assert ds_via_openrouter.price_version == "2026-04-v1"
+
+    let ds_reasoner_upper = lookup_model_price("DeepSeek", "  DeepSeek/DeepSeek-Reasoner  ")?
+    assert ds_reasoner_upper.model_prefix == "deepseek-reasoner"
+    assert ds_reasoner_upper.output_nano_per_tok == 2190
+
+    let gpt5_nested = lookup_model_price("openrouter", "openai/gpt-5-mini")?
+    assert gpt5_nested.provider == "openai"
+    assert gpt5_nested.model_prefix == "gpt-5"
+
+    let gemini = lookup_model_price("google_ai", "models/gemini-2.5-pro-001")?
+    assert gemini.provider == "google"
+    assert gemini.model_prefix == "gemini-2.5-pro"
+
+    assert lookup_model_price("openai", "gpt-5x").is_none()
+    assert lookup_model_price("openai", "o").is_none()
+    assert lookup_model_price("openai", "gpt-4").is_none()
+}
+
+test "watchdog route keys isolate model-only and protocol-only segments" {
+    assert watchdog_route_key("", "openai", "gpt-5") == "_|openai|gpt-5"
+    assert watchdog_route_key("openai_chat", "", "gpt-5") == "openai_chat|_|gpt-5"
+    assert watchdog_route_key("openai_chat", "openai", "   ") == "openai_chat|openai|_"
+    assert watchdog_route_key("openai_chat", "openai", "gpt-5") == watchdog_route_key("OpenAI_Chat", "OpenAI", "GPT-5")
+    assert watchdog_route_key("openai_chat", "openai", "gpt-5") != watchdog_route_key("openai_chat", "openrouter", "gpt-5")
+}
+
+test "watchdog route cooldown expiry restores eligibility and re-trips on fresh strikes" {
+    let wd = watchdog_new(1000, 4, [], 90000, 3000)
+    let _ = watchdog_record_route_err(wd, "openai_responses", "openai", "gpt-5", "http_status_503", 1000)
+    let _ = watchdog_record_route_err(wd, "openai_responses", "openai", "gpt-5", "http_status_503", 1010)
+    let trip = watchdog_record_route_err(wd, "openai_responses", "openai", "gpt-5", "http_status_503", 1020)
+    assert trip.is_some()
+    assert watchdog_is_route_excluded(wd, "openai_responses", "openai", "gpt-5", 1020)
+    assert watchdog_is_route_excluded(wd, "openai_responses", "openai", "gpt-5", 4019)
+    assert not watchdog_is_route_excluded(wd, "openai_responses", "openai", "gpt-5", 4020)
+
+    let ignored_after = watchdog_get_ignored_providers(wd, 4020)
+    assert ignored_after.len() == 0
+
+    assert watchdog_record_route_err(wd, "openai_responses", "openai", "gpt-5", "http_status_503", 4030) == None
+    assert watchdog_record_route_err(wd, "openai_responses", "openai", "gpt-5", "http_status_503", 4040) == None
+    let retrip = watchdog_record_route_err(wd, "openai_responses", "openai", "gpt-5", "http_status_503", 4050)
+    assert retrip.is_some()
+    assert watchdog_is_route_excluded(wd, "openai_responses", "openai", "gpt-5", 4060)
+    assert not watchdog_is_route_excluded(wd, "anthropic_messages", "anthropic", "claude-sonnet-4", 4060)
+}
+
+test "watchdog route ok resets accumulated error strikes on the same route only" {
+    let wd = watchdog_new(1000, 4, [], 90000, 60000)
+    assert watchdog_record_route_err(wd, "openai_chat", "openai", "gpt-4.1", "http_status_500", 2000) == None
+    assert watchdog_record_route_err(wd, "openai_chat", "openai", "gpt-4.1", "http_status_500", 2010) == None
+    assert watchdog_record_route_ok(wd, "openai_chat", "openai", "gpt-4.1", 400, 500, 150, 2020) == None
+    assert watchdog_record_route_err(wd, "openai_chat", "openai", "gpt-4.1", "http_status_500", 2030) == None
+    assert watchdog_record_route_err(wd, "openai_chat", "openai", "gpt-4.1", "http_status_500", 2040) == None
+    assert not watchdog_is_route_excluded(wd, "openai_chat", "openai", "gpt-4.1", 2050)
+    let trip = watchdog_record_route_err(wd, "openai_chat", "openai", "gpt-4.1", "http_status_500", 2060)
+    assert trip.is_some()
+    assert watchdog_is_route_excluded(wd, "openai_chat", "openai", "gpt-4.1", 2070)
+}
+
+test "watchdog route list exposes every excluded route independently" {
+    let wd = watchdog_new(1000, 4, [], 90000, 60000)
+    let _ = watchdog_record_route_ok(wd, "gemini", "google", "gemini-2.5-pro", 300, 400, 200, 2990)
+    let _ = watchdog_record_route_err(wd, "openai_chat", "openai", "gpt-4.1", "http_status_503", 3000)
+    let _ = watchdog_record_route_err(wd, "openai_chat", "openai", "gpt-4.1", "http_status_503", 3010)
+    let _ = watchdog_record_route_err(wd, "openai_chat", "openai", "gpt-4.1", "http_status_503", 3020)
+    let _ = watchdog_record_route_err(wd, "anthropic_messages", "anthropic", "claude-sonnet-4", "http_status_503", 3030)
+    let _ = watchdog_record_route_err(wd, "anthropic_messages", "anthropic", "claude-sonnet-4", "http_status_503", 3040)
+    let _ = watchdog_record_route_err(wd, "anthropic_messages", "anthropic", "claude-sonnet-4", "http_status_503", 3050)
+    let ignored = watchdog_get_ignored_providers(wd, 3060)
+    assert ignored.len() == 2
+    assert watchdog_is_route_excluded(wd, "openai_chat", "openai", "gpt-4.1", 3060)
+    assert watchdog_is_route_excluded(wd, "anthropic_messages", "anthropic", "claude-sonnet-4", 3060)
+    assert not watchdog_is_route_excluded(wd, "gemini", "google", "gemini-2.5-pro", 3060)
+    assert not watchdog_is_route_excluded(wd, "openai_chat", "openai", "gpt-5", 3060)
+    assert not watchdog_is_route_excluded(wd, "openai_responses", "openai", "gpt-4.1", 3060)
+}
