@@ -380,6 +380,72 @@ test "v055 released permit wakes permit waiters while budget queue stays stalled
     assert recv(out_b) == "ok"
 }
 
+priv fn mixed_budget_provider_worker(coord: Mutex<Coordinator>, hold: i64, done: chan<bool>) needs { clock, async } {
+    match coord_acquire_provider_turn_ex(coord, hold, 5000) {
+        Ok(tup) {
+            let (lease, _, _) = tup
+            let settled = coord_settle_provider_turn(coord, move lease, hold, false)
+            send(done, settled.is_ok())
+        }
+        Err(_) => send(done, false)
+    }
+}
+
+test "v059 mixed budget waiter relays the single provider wake to all smaller holds" with fake_clock(1000), async {
+    let small_count = 20
+    let coord = coordinator_new(130, 100, 100, 2, 1)?
+    let (held, _, _) = coord_acquire_provider_turn_ex(coord, 60, 100)?
+    let (released, _, _) = match coord_acquire_provider_turn_ex(coord, 10, 100) {
+        Ok(tup) => tup
+        Err(_) {
+            let _ = coord_refund_provider_turn(coord, move held)
+            assert false
+            return
+        }
+    }
+    let large_done: chan<bool> = chan(1)
+    let small_done: chan<bool> = chan(small_count)
+    let poll: chan<bool> = chan(1)
+    scope {
+        spawn mixed_budget_provider_worker(coord, 60, large_done)
+        let large_queue_deadline = clock_us() + 200000
+        while coord_provider_waiters_count(coord) < 1 and clock_us() < large_queue_deadline {
+            let _ = recv_timeout(poll, 1)
+        }
+        assert coord_provider_waiters_count(coord) == 1
+        for i in range(small_count) {
+            spawn mixed_budget_provider_worker(coord, 1, small_done)
+        }
+        let small_queue_deadline = clock_us() + 200000
+        while coord_provider_waiters_count(coord) < small_count + 1 and clock_us() < small_queue_deadline {
+            let _ = recv_timeout(poll, 1)
+        }
+        assert coord_provider_waiters_count(coord) == small_count + 1
+        assert coord_budget_waiters_count(coord) == 0
+        let available = coord_settle_provider_turn(coord, move released, 40, false)
+        match available {
+            Ok(units) { assert units == 30 }
+            Err(_) { assert false }
+        }
+        for i in range(small_count) {
+            assert recv(small_done)
+        }
+        let snap = coord_snapshot(coord)
+        assert snap.provider_inflight == 1
+        assert snap.spent_units == 60
+        assert snap.reserved_units == 60
+        let repark_deadline = clock_us() + 200000
+        while coord_budget_waiters_count(coord) == 0 and clock_us() < repark_deadline {
+            let _ = recv_timeout(poll, 1)
+        }
+        assert coord_budget_waiters_count(coord) == 1
+        assert coord_provider_waiters_count(coord) == 1
+        let _ = coord_refund_provider_turn(coord, move held)?
+    }
+    assert recv(large_done)
+    assert coord_provider_waiters_count(coord) == 0
+}
+
 test "v055 failed lease settle restores the reserved budget instead of leaking it" with fake_clock(1000), async {
     let coord = coordinator_new(1000, 10, 4, 4, 1)?
     let (lease_a, _, _) = coord_acquire_provider_turn_ex(coord, 400, 100)?
