@@ -1,4 +1,5 @@
 import ../src/refinery
+import ../src/tools
 import ../src/oracle
 
 priv fn tgit(dir: str, git_args: [str], timeout_ms: i64) -> Result<(i64, str, str), str> needs { exec } {
@@ -917,7 +918,7 @@ priv fn t_run_refinery_shim(test_name: str, command: str, script: str) -> Result
     env_map.set("PATH", f"{dir}:{path}")
     env_map.set("MAGE_REFINERY_REAL_COMMAND", real.trim())
     env_map.set("MAGE_REFINERY_TEST_SHIM", test_name)
-    let (rc, out, err) = exec_run_ex("/home/ubuntu/.t3/projects/exp-lab/magic/target/release/magic", ["test", "tests/refinery_test.mg", "-k", test_name], "", env_map, "", 9000)?
+    let (rc, out, err) = exec_run_ex(resolve_magic_bin(), ["test", "tests/refinery_test.mg", "-k", test_name], "", env_map, "", 9000)?
     let empty_env: Map<str, str> = {}
     let _ = exec_run_ex("rm", ["-rf", "--", dir], "", empty_env, "", 1000)?
     if rc != 0 or not out.contains("1 passed, 0 failed") {

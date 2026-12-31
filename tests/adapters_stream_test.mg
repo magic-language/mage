@@ -2,6 +2,7 @@ import std/http as http
 import ../src/config
 import ../src/provider
 import ../src/adapters
+import ../src/tools
 
 priv fn stream_messages() -> [CanonicalMessage] {
     return [
@@ -209,7 +210,7 @@ test "adapters call_http_adapter streams anthropic SSE with real ttft and was_st
     assert rep.contains("stream_true=true")
 }
 
-test "adapters call_http_adapter reuses keep-alive TCP socket across consecutive SSE turns" with net, fs, exec, rand, fake_clock(2500) {
+test "adapters call_http_adapter reuses keep-alive TCP socket across consecutive SSE turns" with net, fs, exec, env, rand, fake_clock(2500) {
     let tag = f"{rand_u64()}"
     let srv_c = f"/tmp/mage_ka_srv_{tag}.c"
     let srv_bin = f"/tmp/mage_ka_srv_{tag}"
@@ -241,8 +242,11 @@ test "adapters call_http_adapter reuses keep-alive TCP socket across consecutive
         tries += 1
     }
     assert port > 0
-    fs_write_text(cli_mg, ka_client_probe_mg(port, "/home/ubuntu/.t3/projects/exp-lab/mage/src"))?
-    let magic_bin = "/home/ubuntu/.t3/projects/exp-lab/magic/target/release/magic"
+    let (pwd_rc, pwd_out, _) = exec_run("pwd", [], "", 5000)?
+    assert pwd_rc == 0
+    let repo_root = pwd_out.trim()
+    fs_write_text(cli_mg, ka_client_probe_mg(port, f"{repo_root}/src"))?
+    let magic_bin = resolve_magic_bin()
     let (mb_rc, _mb_out, _mb_err) = exec_run_ex(magic_bin, ["build", "--release", cli_mg, "-o", cli_bin], "/tmp", {}, "", 30000)?
     assert mb_rc == 0
     let (run_rc, run_out, _run_err) = exec_run_ex(cli_bin, [], "/tmp", {}, "", 15000)?

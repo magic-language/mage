@@ -840,10 +840,17 @@ test "v050 live fail_closed pre_tool hook, plugin tool execution, lsp_info, and 
     assert bar_plain.contains("$0.0025")
     assert tui_visible_len(bar_plain) == bar_plain.len()
 
-    let bin = "/home/ubuntu/.t3/projects/exp-lab/mage/mage"
+    let (pwd_rc, pwd_out, _) = exec_run("pwd", [], "", 5000)?
+    assert pwd_rc == 0
+    let repo_root = pwd_out.trim()
+    let bin = f"{repo_root}/mage"
     let mut repl_env: Map<str, str> = {}
     repl_env.set("NO_COLOR", "1")
-    let (rc, rout, rerr) = exec_run_ex(bin, ["repl", "--dir", dir], dir, repl_env, "/diff\n/lsp demo.mg\n/mcp\n/plugins\n/complete /d\n/exit\n", 10000)?
+    let (rc, rout, rerr) = if fs_exists(bin)? {
+        exec_run_ex(bin, ["repl", "--dir", dir], dir, repl_env, "/diff\n/lsp demo.mg\n/mcp\n/plugins\n/complete /d\n/exit\n", 10000)?
+    } else {
+        exec_run_ex(resolve_magic_bin(), ["run", f"{repo_root}/src/main.mg", "--", "repl", "--dir", dir], dir, repl_env, "/diff\n/lsp demo.mg\n/mcp\n/plugins\n/complete /d\n/exit\n", 15000)?
+    }
     assert rc == 0
     assert rerr == "" or not rerr.contains("panic")
     assert rout.contains("interactive session")
