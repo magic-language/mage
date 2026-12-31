@@ -3011,6 +3011,7 @@ fn run_agent_worker_wd(
     let _ = job_cleanup_all(mut job_reg)
     let worker_wall = max(now_ms() - worker_t0, 1)
     trace_record_worker_wall(trace_handle, worker_wall)
+    let _ = trace_flush(trace_handle)
 
     let snap = coord_snapshot(coord)
     let spent_cents_report = if use_micro_usd { (total_cost_micro + 9999) / 10000 } else { total_cost_units }
@@ -6749,6 +6750,7 @@ fn run_agent_worker_route_with_jobs(
     }
     let worker_wall = max(now_ms() - worker_t0, 1)
     trace_record_worker_wall(trace_handle, worker_wall)
+    let _ = trace_flush(trace_handle)
     let snap = coord_snapshot(coord)
     let spent_cents_report = (total_cost_micro + 9999) / 10000
     let remaining_cents_report = snap.remaining_units / 10000
@@ -7455,7 +7457,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
 }
 
 fn usage() needs { io } {
-    print("mage v0.3.6 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.3.7 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

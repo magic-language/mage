@@ -227,9 +227,17 @@ struct TraceState {
     refinery_poisoned: bool
 }
 
+struct TraceWriter {
+    path: str
+    pending_lines: [str]
+    flush_threshold: i64
+    write_errors: i64
+    flush_count: i64
+}
+
 struct TraceHandle {
     state: Mutex<TraceState>
-    write_mu: Mutex<str>
+    write_mu: Mutex<TraceWriter>
 }
 
 priv fn trace_parent_dir(path: str) -> str {
@@ -247,12 +255,75 @@ priv fn trace_parent_dir(path: str) -> str {
     return path[..last_slash]
 }
 
-priv fn trace_write_line(handle: TraceHandle, line: str) needs { fs } {
-    lock handle.write_mu as path {
-        if path != "" {
-            let _ = fs_append_text(path, line)
+priv fn trace_append_batch(path: str, batch: str) -> bool needs { fs } {
+    if path == "" or batch == "" {
+        return true
+    }
+    match fs_append_text(path, batch) {
+        Ok(_) {
+            return true
+        }
+        Err(_) {
+            return false
         }
     }
+}
+
+priv fn trace_write_line(handle: TraceHandle, line: str) needs { fs } {
+    lock handle.write_mu as mut w {
+        if w.path != "" {
+            w.pending_lines.push(line)
+            let limit = if w.flush_threshold < 1 { 1 } else { w.flush_threshold }
+            if w.pending_lines.len() >= limit {
+                let batch = str_join(w.pending_lines, "")
+                w.pending_lines = []
+                w.flush_count = w.flush_count + 1
+                if not trace_append_batch(w.path, batch) {
+                    w.write_errors = w.write_errors + 1
+                }
+            }
+        }
+    }
+}
+
+fn trace_flush(handle: TraceHandle) -> i64 needs { fs } {
+    let mut wrote: i64 = 0
+    lock handle.write_mu as mut w {
+        if w.path != "" and w.pending_lines.len() > 0 {
+            let batch = str_join(w.pending_lines, "")
+            wrote = w.pending_lines.len()
+            w.pending_lines = []
+            w.flush_count = w.flush_count + 1
+            if not trace_append_batch(w.path, batch) {
+                w.write_errors = w.write_errors + 1
+            }
+        }
+    }
+    return wrote
+}
+
+fn trace_flush_count(handle: TraceHandle) -> i64 {
+    let mut n: i64 = 0
+    lock handle.write_mu as w {
+        n = w.flush_count
+    }
+    return n
+}
+
+fn trace_write_errors(handle: TraceHandle) -> i64 {
+    let mut n: i64 = 0
+    lock handle.write_mu as w {
+        n = w.write_errors
+    }
+    return n
+}
+
+fn trace_pending_count(handle: TraceHandle) -> i64 {
+    let mut n: i64 = 0
+    lock handle.write_mu as w {
+        n = w.pending_lines.len()
+    }
+    return n
 }
 
 fn trace_new_with_run_id(path: str, run_id: str, start_ms: i64) -> Result<TraceHandle, str> needs { fs } {
@@ -284,7 +355,13 @@ fn trace_new_with_run_id(path: str, run_id: str, start_ms: i64) -> Result<TraceH
         merges_failed: 0,
         refinery_poisoned: false
     ))
-    let wmu = Mutex.new(path)
+    let wmu = Mutex.new(TraceWriter(
+        path: path,
+        pending_lines: [],
+        flush_threshold: 32,
+        write_errors: 0,
+        flush_count: 0
+    ))
     return Ok(TraceHandle(state: st, write_mu: wmu))
 }
 
@@ -927,5 +1004,6 @@ fn trace_emit_summary(handle: TraceHandle, workers: i64) -> RunSummaryEvent need
     }
     let line = json_encode(summary) + "\n"
     trace_write_line(handle, line)
+    let _ = trace_flush(handle)
     return summary
 }
