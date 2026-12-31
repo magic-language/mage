@@ -1,4 +1,4 @@
 [package]
 name = "mage"
-version = "0.5.10"
+version = "0.5.11"
 entry = "src/main.mg"

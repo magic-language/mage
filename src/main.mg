@@ -5806,7 +5806,7 @@ priv fn run_oracle_cmd(repo_dir: str, oracle_cmd: str, coord: Mutex<Coordinator>
 
 priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
     if deadline_expired(deadline_ms) { return Err("hard_timeout") }
-    let result = promote_integration_commit(iw, sha, tree)
+    let result = promote_integration_commit_deadline(iw, sha, tree, deadline_ms)
     if deadline_expired(deadline_ms) and not result.is_ok() { return Err("hard_timeout") }
     return result
 }
@@ -5860,22 +5860,12 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
 }
 
 priv fn integrate_without_oracle_deadline(repo_dir: str, base_branch: str, branch: str, task_id: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> Result<(str, str, i64), str> needs { fs, exec, clock, rand } {
-    if deadline_ms <= 0 {
-        let result = integrate_branch_isolated_owned(repo_dir, base_branch, branch, task_id, verify_cmd, 60000, owned_files, owned_files.len() == 0)?
-        return Ok((result.failure_phase, result.error_msg, result.conflicts))
-    }
     if deadline_expired(deadline_ms) { return Err("hard_timeout") }
-    let iw = create_integration_worktree(repo_dir, base_branch, task_id)?
-    let result = integrate_before_deadline(iw, branch, verify_cmd, owned_files, deadline_ms)
-    if can_remove_worker_worktree(iw.worktree_path, true, false) {
-        let _ = cleanup_integration_worktree(iw)
-        return result
+    let result = integrate_branch_isolated_owned_deadline(repo_dir, base_branch, branch, task_id, verify_cmd, 60000, owned_files, owned_files.len() == 0, deadline_ms)?
+    if result.ok {
+        return Ok(("", result.error_msg, 0))
     }
-    let note = f"[preserved integration worktree={iw.worktree_path}]"
-    match result {
-        Ok(r) => return Ok((r.0, f"{r.1} {note}", r.2))
-        Err(e) => return Err(f"{e} {note}")
-    }
+    return Ok((result.failure_phase, result.error_msg, result.conflicts))
 }
 priv fn auto_detect_verify_cmd(repo_dir: str) -> str needs { fs, env } {
     let plan = discover_verify_plan(repo_dir, "")
