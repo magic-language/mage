@@ -57,6 +57,17 @@ test "oauth discovers claude credentials, codex auth, pi auth, and detects expir
     let _ = exec_run("rm", ["-rf", root, pi_root], "/tmp", 5000)
 }
 
+test "CLAUDE_CODE_OAUTH_TOKEN discovery rejects metered Anthropic keys" with fs {
+    let metered = discover_anthropic_oauth_with_env_token("", 1000, "sk-ant-api03-metered-mock")
+    assert metered.token == ""
+    assert metered.source == ""
+    assert not metered.is_oauth
+
+    let oauth = discover_anthropic_oauth_with_env_token("", 1000, " sk-ant-oat01-oauth-mock ")
+    assert oauth.token == "sk-ant-oat01-oauth-mock"
+    assert oauth.source == "env:CLAUDE_CODE_OAUTH_TOKEN"
+    assert oauth.is_oauth
+}
 test "openai_codex and github_copilot config routes, endpoints, and codex responses payload" {
     let cfg = parse_config_toml("[routes.codex]\nprotocol = \"openai_codex\"\nmodel = \"gpt-5.4\"\n\n[routes.copilot]\nprotocol = \"github_copilot\"\nmodel = \"gpt-4.1\"\n")?
     let cr = resolve_role_route(cfg, "worker", "codex")

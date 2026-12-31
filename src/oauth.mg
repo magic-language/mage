@@ -93,17 +93,19 @@ fn is_anthropic_oauth_token(token: str) -> bool {
 }
 
 fn discover_anthropic_oauth_in(home: str, now_unix_ms: i64, allow_env: bool) -> OAuthCred needs { fs, env } {
-    if allow_env {
-        let env_tok = oauth_env_str("CLAUDE_CODE_OAUTH_TOKEN")
-        if env_tok != "" {
-            return OAuthCred(
-                token: env_tok,
-                account_id: "",
-                source: "env:CLAUDE_CODE_OAUTH_TOKEN",
-                expired: false,
-                is_oauth: is_anthropic_oauth_token(env_tok)
-            )
-        }
+    let env_tok = if allow_env { oauth_env_str("CLAUDE_CODE_OAUTH_TOKEN") } else { "" }
+    return discover_anthropic_oauth_with_env_token(home, now_unix_ms, env_tok)
+}
+
+fn discover_anthropic_oauth_with_env_token(home: str, now_unix_ms: i64, env_tok: str) -> OAuthCred needs { fs } {
+    if is_anthropic_oauth_token(env_tok) {
+        return OAuthCred(
+            token: env_tok.trim(),
+            account_id: "",
+            source: "env:CLAUDE_CODE_OAUTH_TOKEN",
+            expired: false,
+            is_oauth: true
+        )
     }
     let h = home.trim()
     if h == "" {

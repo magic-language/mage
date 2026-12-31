@@ -576,3 +576,72 @@ test "adapters recover mid-write truncated tool_call JSON as length stop even wh
     assert aresp.stop_reason == "length"
     assert aresp.tool_calls.len() == 0
 }
+
+test "Anthropic subscription route rejects a metered key before the request" with net, exec, fs, env, fake_clock(1000) {
+    let route = ModelRoute(
+        name: "claude_subscription",
+        protocol: "anthropic_messages",
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        base_url: "http://127.0.0.1:0/v1/messages",
+        api_key_env: "ANTHROPIC_API_KEY",
+        billing_mode: "subscription",
+        cli_bin: "",
+        max_tokens: 1024,
+        timeout_ms: 5000
+    )
+    let req = sample_request([])
+    let payload = build_adapter_request_body(route, req)?
+    match complete_route_with_precomputed_payload(route, "sk-ant-api03-metered-mock", req, payload) {
+        Ok(_) => assert false
+        Err(e) {
+            assert e.kind == "auth_fatal"
+            assert e.message == "subscription_route_rejects_metered_api_key"
+            assert e.confirmed_pre_gen
+            assert e.http_status == 0
+        }
+    }
+}
+
+test "Responses rejects completed envelopes with failed payloads before exposing output" {
+    let output = r#"[{"type":"message","content":[{"type":"output_text","text":"partial"}]},{"type":"function_call","call_id":"fc_1","name":"read","arguments":"{}"}]"#
+    let failures = [r#""status":"failed","error":null"#, r#""status":"cancelled"#, r#""status":"incomplete"#, r#""status":"completed","error":{"message":"upstream failed"}"#]
+    for failure in failures {
+        let response = "{" + failure + ",\"output\":" + output + "}"
+        let envelope = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + response + "}\n\n"
+        assert parse_adapter_response_body("openai_responses", "openai", "gpt-5", response, 100).is_err()
+        assert parse_adapter_response_body("openai_responses", "openai", "gpt-5", envelope, 100).is_err()
+        assert parse_adapter_response_body("openai_codex", "openai-codex", "gpt-5", envelope, 100).is_err()
+    }
+}
+
+test "reported usage cost preserves zero and rounds scientific notation up exactly" {
+    assert parse_reported_cost_micro_usd(r#"{"cost":1e-5}"#) == 10
+    assert parse_reported_cost_micro_usd(r#"{"cost":2.5e-4}"#) == 250
+    assert parse_reported_cost_micro_usd(r#"{"cost":1.2e-7}"#) == 1
+    assert parse_reported_cost_micro_usd(r#"{"cost":"1.23E+1"}"#) == 12300000
+    assert parse_reported_cost_micro_usd(r#"{"cost":0}"#) == 0
+    assert parse_reported_cost_micro_usd(r#"{"cost":null}"#) == -1
+    assert parse_reported_cost_micro_usd(r#"{"cost":"2e-"}"#) == -1
+    assert parse_reported_cost_micro_usd(r#"{"cost":-1}"#) == -1
+    assert parse_reported_cost_micro_usd(r#"{"cost":1e20}"#) == -1
+    assert parse_reported_cost_micro_usd("{}") == -1
+
+    let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"#
+    let absent = parse_adapter_response_body("openrouter", "openrouter", "model", body, 100)?
+    assert absent.reported_cost_micro_usd == -1
+    assert parse_openai_response(body)?.reported_cost_micro_usd == -1
+    let zero_body = body[..body.len() - 1] + r#","usage":{"cost":0}}"#
+    let zero = parse_adapter_response_body("openrouter", "openrouter", "model", zero_body, 100)?
+    assert zero.reported_cost_micro_usd == 0
+    assert parse_openai_response(zero_body)?.reported_cost_micro_usd == 0
+
+    let mut acc = openai_stream_acc_new()
+    assert acc.reported_cost_micro_usd == -1
+    let _ = openai_stream_acc_feed(mut acc, r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"cost":2.5e-4}}"#)?
+    assert acc.reported_cost_micro_usd == 250
+    let _ = openai_stream_acc_feed(mut acc, r#"{"usage":{"cost":0}}"#)?
+    let _ = openai_stream_acc_feed(mut acc, r#"{"usage":{"cost":null}}"#)?
+    let response = openai_stream_acc_finish(acc, 10, 20, 30)?
+    assert response.reported_cost_micro_usd == 0
+}
