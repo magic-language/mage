@@ -4839,7 +4839,8 @@ priv fn run_agent_worker_wd_deadline(
             }
             let hold_micro = if use_micro_usd { hold_units } else { hold_units * 10000 }
             let ignored_providers = watchdog_get_openrouter_ignored_providers(wd, now_ms())
-            let call_res = call_provider_with_ignore(api_url, api_key, model, messages, eff_max_tokens, deadline_timeout(90000, hard_deadline_ms), ignored_providers)
+            let wire_max_tokens = if use_openai and (max_output_tokens <= 0 or model.to_lower().contains("deepseek")) { 0 } else { eff_max_tokens }
+            let call_res = call_provider_with_ignore(api_url, api_key, model, messages, wire_max_tokens, deadline_timeout(90000, hard_deadline_ms), ignored_providers)
 
             match call_res {
                 Ok(r) {
@@ -12211,7 +12212,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.6.3 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.6.4 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -12330,7 +12331,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.6.3 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.6.4 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

@@ -373,7 +373,7 @@ fn build_anthropic_request_ex(model: str, max_tokens: i64, messages_json: [str],
     sb.push("{\"model\":")
     sb.push(json_escape(model))
     sb.push(",\"max_tokens\":")
-    sb.push_i64(max_tokens)
+    sb.push_i64(if max_tokens > 0 { max_tokens } else { 16384 })
     if stream {
         sb.push(",\"stream\":true")
     }
@@ -454,8 +454,10 @@ fn build_openai_request_for_url(
     let sb = StrBuf.new(4096)
     sb.push("{\"model\":")
     sb.push(json_escape(model))
-    sb.push(",\"max_tokens\":")
-    sb.push_i64(max_tokens)
+    if max_tokens > 0 {
+        sb.push(",\"max_tokens\":")
+        sb.push_i64(max_tokens)
+    }
     if stream {
         sb.push(",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
     }
@@ -510,8 +512,10 @@ fn build_openai_raw_chat_request_for_url(
     let sb = StrBuf.new(2048)
     sb.push("{\"model\":")
     sb.push(json_escape(model))
-    sb.push(",\"max_tokens\":")
-    sb.push_i64(max_tokens)
+    if max_tokens > 0 {
+        sb.push(",\"max_tokens\":")
+        sb.push_i64(max_tokens)
+    }
     let eff = reasoning_effort.trim()
     if eff != "" {
         sb.push(",\"reasoning\":{\"effort\":")

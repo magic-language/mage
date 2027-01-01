@@ -571,8 +571,17 @@ priv fn build_chat_body(route: ModelRoute, req: TurnRequest, is_openrouter: bool
         sb.push(openai_tools_json(req.tools))
         sb.push(",\"tool_choice\":\"auto\"")
     }
-    sb.push(",\"max_tokens\":")
-    sb.push_i64(adapter_eff_max_tokens(route, req))
+    let wire_max = if req.max_tokens > 0 {
+        req.max_tokens
+    } else if route.model.to_lower().contains("deepseek") {
+        0
+    } else {
+        adapter_eff_max_tokens(route, req)
+    }
+    if wire_max > 0 {
+        sb.push(",\"max_tokens\":")
+        sb.push_i64(wire_max)
+    }
     let eff = reasoning_effort.trim()
     if eff != "" {
         sb.push(",\"reasoning\":{\"effort\":")
