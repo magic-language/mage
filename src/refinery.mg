@@ -345,6 +345,13 @@ find . -path ./.git -prune -o -type f ! -perm "$file_m" ! -perm "$exec_m" -print
     [ -n "$m" ] && [ -n "$f" ] && [ -f "$2/$f" ] && [ ! -L "$2/$f" ] || continue
     chmod "$m" -- "$2/$f" || exit $?
 done
+find . -path ./.git -prune -o -mindepth 1 -type d ! -perm "$dir_m" -printf '%m\t%P\0' | while IFS= read -r -d '' entry; do
+    m=${entry%%	*}
+    d=${entry#*	}
+    [ -n "$m" ] && [ -n "$d" ] && [ -d "$2/$d" ] && [ ! -L "$2/$d" ] || continue
+    [ $((8#$m & 128)) -ne 0 ] || continue
+    chmod "$m" -- "$2/$d" || exit $?
+done
 "#
     let detail = match rf_exec_deadline("bash", ["-c", wt_script, "bash", branch, path, base_sha], repo, 30000, add_deadline, false) {
         Ok(added) {
@@ -1272,6 +1279,52 @@ fn rf_align_verify_modes(iw: IntegrationWorktree, target_sha: str, hard_deadline
         if mode_snap_v != "" {
             rf_restore_modified_modes(wp, mode_snap_v, hard_deadline_ms)?
         }
+    }
+    let all_for_dirs = rf_promotion_diff(wp, iw.base_sha, target_sha, "AMTDR", hard_deadline_ms)?
+    let dir_script = r#"
+u=$(umask)
+dir_m=$(printf '%04o' $((0777 & ~8#$u)))
+snap="$1"
+wp="$2"
+declare -A seen=()
+while IFS= read -r -d '' p; do
+    [ -n "$p" ] || continue
+    d="$p"
+    while :; do
+        case "$d" in
+            */*) d="${d%/*}" ;;
+            *) break ;;
+        esac
+        [ -n "$d" ] && [ "$d" != "." ] || break
+        if [ -z "${seen[$d]+x}" ]; then
+            seen["$d"]=1
+            if [ -d "$snap/$d" ] && [ ! -L "$snap/$d" ] && [ -d "$wp/$d" ] && [ ! -L "$wp/$d" ]; then
+                m=$(stat -c '%a' -- "$snap/$d" 2>/dev/null || true)
+                [ -n "$m" ] && chmod "$m" -- "$wp/$d" || exit 1
+            fi
+        fi
+    done
+done
+entries=()
+while IFS= read -r -d '' entry; do
+    entries+=("$entry")
+done < <(find "$snap" -path "$snap/.git" -prune -o -mindepth 1 -type d ! -perm "$dir_m" -printf '%m\t%P\0')
+i=$((${#entries[@]} - 1))
+while [ "$i" -ge 0 ]; do
+    entry="${entries[$i]}"
+    m=${entry%%	*}
+    d=${entry#*	}
+    if [ -n "$m" ] && [ -n "$d" ] && [ -d "$wp/$d" ] && [ ! -L "$wp/$d" ]; then
+        chmod "$m" -- "$wp/$d" || exit 1
+    fi
+    i=$((i - 1))
+done
+"#
+    let env_map: Map<str, str> = {}
+    let cap = if hard_deadline_ms > 0 { max(100, min(10000, hard_deadline_ms - now_ms())) } else { 10000 }
+    let (d_rc, _, d_err) = exec_run_ex("bash", ["-c", dir_script, "bash", snap_dir, wp], snap_dir, env_map, all_for_dirs, cap)?
+    if d_rc != 0 {
+        return Err(f"rf_align_verify_modes dir sync failed: {d_err.trim()}")
     }
     return Ok()
 }

@@ -5131,33 +5131,10 @@ priv fn run_agent_worker_wd_deadline(
                 break
             }
             if is_team_mode {
-                match verify_worktree_changes_strict(workdir, base_sha, owned_files, allow_noop, allow_unrestricted) {
-                    Ok(pair) {
-                        let (_, changed_count) = pair
-                        if changed_count > 0 or allow_noop {
-                            submission = clean_text
-                            status = "completed"
-                            break
-                        }
-                        if max_turns > 0 and turns_done >= max_turns {
-                            status = "empty_changes"
-                            break
-                        }
-                        messages.push(make_user_text_message("No files were modified yet. Make the required edits to your owned files and call `submit`."))
-                        turns_since_mutation += 1
-                        continue
-                    }
-                    Err(verr) {
-                        failed_attempts.push(f"turn_{turns_done}_completion_rejected:{verr}")
-                        if max_turns > 0 and turns_done >= max_turns {
-                            status = f"completion_rejected: {verr}"
-                            break
-                        }
-                        messages.push(make_user_text_message(f"Task completion rejected: {verr}. Fix the issue and call `submit`."))
-                        turns_since_mutation += 1
-                        continue
-                    }
-                }
+                failed_attempts.push(f"turn_{turns_done}_unsubmitted_stop")
+                submission = clean_text
+                status = "unsubmitted"
+                break
             }
             submission = clean_text
             status = "completed"
@@ -7103,7 +7080,7 @@ priv fn team_worker_loop(
                 rep.best_checkpoint_sha = rr.best_checkpoint_sha
                 rep.pricing_known = rr.pricing_known
                 rep.unknown_cost_turns = rr.unknown_cost_turns
-                if rr.status == "submitted" or rr.status == "completed" {
+                if rr.status == "submitted" {
                     let (cm_ready, cm_phase, cm_err) = commit_worker_changes(
                         wt_path,
                         eff_base_sha,
@@ -9181,7 +9158,7 @@ priv fn run_delegate_pool_worker(
                 if deadline_expired(eff_deadline_ms) or rr.status == "hard_timeout" {
                     timed_out = true
                     note = "hard_timeout"
-                } else if rr.status == "completed" or rr.status == "submitted" {
+                } else if rr.status == "submitted" {
                     let (cm_ok, _, cm_err) = commit_worker_changes(
                         wt_path,
                         base_sha,
@@ -9237,7 +9214,8 @@ priv fn run_delegate_pool_worker(
                         note = cm_err
                     }
                 } else {
-                    note = f"delegate worker status={rr.status}"
+                    let sub_msg = rr.submission.trim()
+                    note = if sub_msg != "" { f"delegate worker status={rr.status}: {sub_msg}" } else { f"delegate worker status={rr.status}" }
                 }
             }
         }
@@ -10281,6 +10259,12 @@ priv fn run_agent_worker_route_with_jobs_deadline(
             if pending_batch_rejection {
                 failed_attempts.push(f"turn_{turns_done}_blocked_after_rejection")
                 status = "blocked_after_rejection"
+                break
+            }
+            if is_team_mode {
+                failed_attempts.push(f"turn_{turns_done}_unsubmitted_stop")
+                submission = clean_text
+                status = "unsubmitted"
                 break
             }
             submission = clean_text
@@ -11882,7 +11866,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.34 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.35 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -12001,7 +11985,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.34 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.35 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
