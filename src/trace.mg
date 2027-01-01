@@ -445,6 +445,11 @@ fn trace_emit_llm_turn_ex(
     error: str
 ) needs { fs, clock } {
     let ts = now_ms()
+    let eff_decode_ms = if total_ms > 0 and decode_ms > 0 and ((ttft_ms >= total_ms and decode_ms == 1) or (decode_ms < 10 and output_tokens >= 8 and total_ms > 50)) {
+        total_ms
+    } else {
+        decode_ms
+    }
     let mut rid = ""
     let mut seq: i64 = 0
     lock handle.state as mut st {
@@ -459,8 +464,8 @@ fn trace_emit_llm_turn_ex(
         if outcome == "ok" {
             st.sum_cache_hit_pct = st.sum_cache_hit_pct + cache_hit_pct
             st.sum_decode_tps = st.sum_decode_tps + decode_tps
-            if decode_ms > 0 {
-                st.sum_decode_ms = st.sum_decode_ms + decode_ms
+            if eff_decode_ms > 0 {
+                st.sum_decode_ms = st.sum_decode_ms + eff_decode_ms
                 st.sum_output_tokens = st.sum_output_tokens + max(output_tokens, 0)
             }
             st.llm_turns = st.llm_turns + 1
@@ -490,7 +495,7 @@ fn trace_emit_llm_turn_ex(
         output_tokens: output_tokens,
         cache_hit_pct: cache_hit_pct,
         ttft_ms: ttft_ms,
-        decode_ms: decode_ms,
+        decode_ms: eff_decode_ms,
         total_ms: total_ms,
         decode_tps: decode_tps,
         cost_micro_usd: cost_micro_usd,
@@ -991,6 +996,10 @@ fn trace_emit_refinery_merge(
 }
 
 fn trace_emit_summary(handle: TraceHandle, workers: i64) -> RunSummaryEvent needs { fs, clock } {
+    return trace_emit_summary_outcome(handle, workers, "")
+}
+
+fn trace_emit_summary_outcome(handle: TraceHandle, workers: i64, outcome: str) -> RunSummaryEvent needs { fs, clock } {
     let ts = now_ms()
     let mut summary = RunSummaryEvent(
         event: "run_summary",
@@ -1031,7 +1040,7 @@ fn trace_emit_summary(handle: TraceHandle, workers: i64) -> RunSummaryEvent need
         }
         let work_sum = if st.sum_worker_wall_ms > 0 { st.sum_worker_wall_ms } else { st.total_llm_ms }
         let cfactor = f64(work_sum) / f64(trt)
-        let out_status = if st.refinery_poisoned { "refinery_poisoned" } else if st.merges_failed > 0 { "partial_failure" } else { "ok" }
+        let out_status = if outcome != "" { outcome } else if st.refinery_poisoned { "refinery_poisoned" } else if st.merges_failed > 0 { "partial_failure" } else { "ok" }
         summary = RunSummaryEvent(
             event: "run_summary",
             run_id: st.run_id,
@@ -1073,6 +1082,16 @@ struct TraceProviderStat {
     max_ms: i64
     sum_decode_ms: i64
     sum_output_tokens: i64
+    sum_decode_tokens: i64
+}
+
+struct TraceToolStat {
+    ok: i64
+    err: i64
+}
+
+priv fn trace_empty_provider_stat() -> TraceProviderStat {
+    return TraceProviderStat(turns: 0, sum_tps: 0, sum_ms: 0, max_ms: 0, sum_decode_ms: 0, sum_output_tokens: 0, sum_decode_tokens: 0)
 }
 
 priv fn trace_analyze_i64(line: str, key: str, dflt: i64) -> i64 {
@@ -1121,15 +1140,37 @@ fn analyze_trace_jsonl(content: str) -> str {
     let mut slow_cnt: i64 = 0
     let mut slow_ms: i64 = 0
     let mut big_out: i64 = 0
+    let mut length_stops: i64 = 0
+    let mut run_outcome = "unknown"
+    let mut merges_ok: i64 = 0
+    let mut merges_failed: i64 = 0
+    let mut recorded_merges_ok: i64 = -1
+    let mut recorded_merges_failed: i64 = -1
     let mut prov: Map<str, TraceProviderStat> = {}
+    let mut tools: Map<str, TraceToolStat> = {}
     let mut rejects: Map<str, i64> = {}
+    let mut merge_failures: Map<str, i64> = {}
     for raw in content.lines() {
         let line = raw.trim()
         if line.len() == 0 {
             continue
         }
         let kind = trace_analyze_str(line, "event", "")
-        if kind == "llm_turn" {
+        if kind == "run_summary" {
+            run_outcome = trace_analyze_str(line, "outcome", "unknown")
+            recorded_merges_ok = trace_analyze_i64(line, "merges_ok", -1)
+            recorded_merges_failed = trace_analyze_i64(line, "merges_failed", -1)
+        } else if kind == "refinery_merge" {
+            let outcome = trace_analyze_str(line, "outcome", "")
+            if trace_analyze_bool(line, "ok", outcome == "ok") {
+                merges_ok += 1
+            } else {
+                merges_failed += 1
+                let phase = trace_analyze_str(line, "failure_phase", "").trim()
+                let reason = if phase != "" { phase } else if outcome != "" { outcome } else { "unknown" }
+                merge_failures.set(reason, merge_failures.get(reason).unwrap_or(0) + 1)
+            }
+        } else if kind == "llm_turn" {
             let provider = trace_analyze_str(line, "provider", "").trim()
             let pkey = if provider != "" { provider } else { "unknown" }
             let total_ms = max(trace_analyze_i64(line, "total_ms", 0), 0)
@@ -1149,6 +1190,9 @@ fn analyze_trace_jsonl(content: str) -> str {
             if outcome == "error" or outcome == "failed" or err.len() > 0 {
                 err_n = err_n + 1
             }
+            if trace_analyze_str(line, "finish_reason", "") == "length" {
+                length_stops += 1
+            }
             llm_ms = llm_ms + total_ms
             prompt_tok = prompt_tok + ptok
             cached_tok = cached_tok + ctok
@@ -1161,16 +1205,14 @@ fn analyze_trace_jsonl(content: str) -> str {
             if otok >= 10000 {
                 big_out = big_out + 1
             }
-            let mut st = match prov.get(pkey) {
-                Some(v) => v
-                None => TraceProviderStat(turns: 0, sum_tps: 0, sum_ms: 0, max_ms: 0, sum_decode_ms: 0, sum_output_tokens: 0)
-            }
+            let mut st = prov.get(pkey).unwrap_or(trace_empty_provider_stat())
             st.turns = st.turns + 1
             st.sum_tps = st.sum_tps + tps
             st.sum_ms = st.sum_ms + total_ms
+            st.sum_output_tokens += otok
             if dms > 0 {
                 st.sum_decode_ms = st.sum_decode_ms + dms
-                st.sum_output_tokens = st.sum_output_tokens + otok
+                st.sum_decode_tokens += otok
             }
             if total_ms > st.max_ms {
                 st.max_ms = total_ms
@@ -1180,6 +1222,15 @@ fn analyze_trace_jsonl(content: str) -> str {
             let dur = max(trace_analyze_i64(line, "duration_ms", 0), 0)
             tool_ms = tool_ms + dur
             let reason = trace_analyze_str(line, "rejection_reason", "").trim()
+            let tool = trace_analyze_str(line, "tool", "unknown")
+            let outcome = trace_analyze_str(line, "outcome", "")
+            let mut counts = tools.get(tool).unwrap_or(TraceToolStat(ok: 0, err: 0))
+            if trace_analyze_bool(line, "ok", outcome == "ok") {
+                counts.ok += 1
+            } else {
+                counts.err += 1
+            }
+            tools.set(tool, counts)
             if reason.len() > 0 {
                 let cur = match rejects.get(reason) {
                     Some(v) => v
@@ -1193,7 +1244,15 @@ fn analyze_trace_jsonl(content: str) -> str {
     let hit_pct = trace_analyze_pct(cached_tok, prompt_tok)
     let usd = f64(cost_micro) / 1000000.0
     let mut out: [str] = []
+    let ok_count = if recorded_merges_ok >= 0 { recorded_merges_ok } else { merges_ok }
+    let failed_count = if recorded_merges_failed >= 0 { recorded_merges_failed } else { merges_failed }
+    let wall_tps = if llm_ms > 0 { (output_tok * 1000) / llm_ms } else { 0 }
+    out.push(f"Run outcome: {run_outcome} | merges_ok={ok_count} merges_failed={failed_count}")
+    for reason in merge_failures.keys() {
+        out.push(f"  {reason}: {merge_failures.get(reason).unwrap_or(0)}")
+    }
     out.push(f"LLM turns: {turns} (streamed: {streamed_n} / {trace_analyze_pct(streamed_n, turns)}%, errors: {err_n})")
+    out.push(f"Length truncations: {length_stops} | wall_tps={wall_tps}")
     out.push(f"Time split: LLM {llm_ms} ms ({trace_analyze_pct(llm_ms, total_time)}%) | Tools {tool_ms} ms ({trace_analyze_pct(tool_ms, total_time)}%)")
     out.push(f"Tokens: prompt={prompt_tok} cached={cached_tok} ({hit_pct}% hit) output={output_tok} | cost=${fmt_f64(usd, 4)}")
     out.push(f"Slow turns (>=30s): {slow_cnt} ({slow_ms} ms, {trace_analyze_pct(slow_ms, llm_ms)}% of LLM time) | >=10k out: {big_out}")
@@ -1202,20 +1261,24 @@ fn analyze_trace_jsonl(content: str) -> str {
         out.push("  (none)")
     } else {
         for pkey in prov.keys() {
-            let st = match prov.get(pkey) {
-                Some(v) => v
-                None => TraceProviderStat(turns: 0, sum_tps: 0, sum_ms: 0, max_ms: 0, sum_decode_ms: 0, sum_output_tokens: 0)
-            }
+            let st = prov.get(pkey).unwrap_or(trace_empty_provider_stat())
             let avg_tps = if st.sum_decode_ms > 0 {
-                (st.sum_output_tokens * 1000) / st.sum_decode_ms
+                (st.sum_decode_tokens * 1000) / st.sum_decode_ms
             } else if st.turns > 0 {
                 st.sum_tps / st.turns
             } else {
                 0
             }
             let avg_ms = if st.turns > 0 { st.sum_ms / st.turns } else { 0 }
-            out.push(f"  {pkey}: turns={st.turns} avg_tps={avg_tps} avg_ms={avg_ms} max_ms={st.max_ms}")
+            let provider_wall_tps = if st.sum_ms > 0 { (st.sum_output_tokens * 1000) / st.sum_ms } else { 0 }
+            out.push(f"  {pkey}: turns={st.turns} avg_tps={avg_tps} avg_ms={avg_ms} max_ms={st.max_ms} wall_tps={provider_wall_tps}")
         }
+    }
+    out.push("Tool calls:")
+    if tools.len() == 0 { out.push("  (none)") }
+    for tool in tools.keys() {
+        let counts = tools.get(tool).unwrap_or(TraceToolStat(ok: 0, err: 0))
+        out.push(f"  {tool}: ok={counts.ok} err={counts.err}")
     }
     out.push("Rejections:")
     if rejects.len() == 0 {

@@ -201,33 +201,145 @@ fn rf_unlock_cleanup_worktree(repo: str, path: str, admin: str, token: str) -> R
     return Ok()
 }
 
-fn worktree_setup_failure_note(repo: str, path: str, branch: str) -> str needs { exec, fs } {
-    let registration = worktree_registration(repo, path, branch)
-    if registration == "match" { return f"[preserved branch={branch} worktree={path}]" }
-    if registration == "inconclusive" and fs_exists(path).unwrap_or(false) { return unverified_worktree_note("worktree", path) }
-    return ""
+struct WorktreeSetupFailure {
+    detail: str
+    note: str
+    branch: str
+    worktree: str
 }
 
-fn integration_setup_failure_note(repo: str, path: str, branch: str) -> str needs { exec, fs } {
-    let registration = worktree_registration(repo, path, branch)
-    if registration == "match" { return f"[preserved integration_worktree={path}]" }
-    if registration == "inconclusive" and fs_exists(path).unwrap_or(false) { return unverified_worktree_note("integration_worktree", path) }
-    return ""
+fn rf_setup_failure(detail: str) -> WorktreeSetupFailure {
+    return WorktreeSetupFailure(detail: detail, note: "", branch: "", worktree: "")
 }
 
-fn rf_add_worktree(repo: str, path: str, branch: str, base_sha: str, deadline: i64) -> Result<(i64, str, str), str> needs { clock, exec } {
+fn rf_setup_note(failure: WorktreeSetupFailure, integration: bool) -> str {
+    let mut note = failure.note
+    if failure.worktree != "" {
+        if integration {
+            note = f"[preserved integration_worktree={failure.worktree}]"
+        } else {
+            note = f"[preserved branch={failure.branch} worktree={failure.worktree}]"
+        }
+        if failure.note != "" { note += f" ({failure.note})" }
+    } else if failure.branch != "" {
+        note = f"[preserved branch={failure.branch}]"
+        if failure.note != "" { note += f" ({failure.note})" }
+    }
+    return note
+}
+
+priv fn rf_recover_setup_worktree(repo: str, path: str, branch: str, base_sha: str, detail: str) -> WorktreeSetupFailure needs { exec } {
+    let env_map: Map<str, str> = {}
+    let script = r#"
+path=$1; branch=$2; base=$3; ref=refs/heads/$2
+result() { printf '%s' "$1"; exit 0; }
+if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+    git show-ref --verify --quiet "$ref"
+    case $? in 0) result branch;; 1) result clean;; *) result uncertain;; esac
+fi
+owner() (
+    set -- "$path" "$path" "$branch" ""
+"# + rf_worktree_owner_script() + r#"
+)
+admin=$(owner) || result foreign
+[ "$(git rev-parse --verify "$ref")" = "$base" ] || result changed
+partial=
+if [ -e "$admin/locked" ] || [ -L "$admin/locked" ]; then
+    [ -f "$admin/locked" ] && [ ! -L "$admin/locked" ] || result changed
+    [ "$(cat -- "$admin/locked")" = initializing ] || result changed
+    partial=initializing
+fi
+valid_index=
+if [ -f "$admin/index" ] && [ ! -L "$admin/index" ] && git -C "$path" ls-files >/dev/null 2>&1; then
+    valid_index=yes
+fi
+if [ -z "$partial" ]; then
+    if [ -e "$admin/index.lock" ] || [ -L "$admin/index.lock" ]; then
+        [ -z "$valid_index" ] || result changed
+    else
+        [ -n "$valid_index" ] && result complete
+        result changed
+    fi
+fi
+[ ! -L "$admin/index" ] && [ ! -L "$admin/index.lock" ] || result changed
+if [ -n "$valid_index" ]; then
+    git -C "$path" diff-index --cached --quiet "$base" -- || result changed
+fi
+holder=$(bash -c "$4" bash "$path" "$$") && [ -z "$holder" ] || result changed
+holder=$(bash -c "$4" bash "$admin" "$$") && [ -z "$holder" ] || result changed
+tmp=$(mktemp -d) || result changed
+trap 'rm -rf -- "$tmp"' EXIT
+export GIT_INDEX_FILE=$tmp/index
+git -C "$path" read-tree "$base" || result changed
+git -C "$path" ls-files --stage >"$tmp/staged" || result changed
+grep -q '^160000 ' "$tmp/staged"
+[ "$?" -eq 1 ] || result changed
+git -C "$path" ls-files --others --directory -z >"$tmp/extra" && [ ! -s "$tmp/extra" ] || result changed
+git -C "$path" update-index --refresh >/dev/null 2>&1
+git -C "$path" diff-files --quiet --no-ext-diff --ignore-submodules=none --diff-filter=d -- || result changed
+unset GIT_INDEX_FILE
+[ "$(owner)" = "$admin" ] && [ "$(git rev-parse --verify "$ref")" = "$base" ] || result changed
+if [ "$partial" = initializing ]; then
+    [ "$(cat -- "$admin/locked")" = initializing ] && git worktree unlock -- "$path" || result changed
+else
+    [ ! -e "$admin/locked" ] && [ ! -L "$admin/locked" ] || result changed
+fi
+git worktree remove --force -- "$path" || result changed
+git update-ref -d "$ref" "$base" || result branch
+result clean
+"#
+    let state = match exec_run_ex("sh", ["-c", script, "sh", path, branch, base_sha, rf_open_paths_script()], repo, env_map, "", 500) {
+        Ok(t) => if t.0 == 0 { t.1 } else { "uncertain" }
+        Err(_) => "uncertain"
+    }
+    if state == "clean" { return rf_setup_failure(detail) }
+    if state == "complete" or state == "changed" {
+        let note = if state == "changed" { "manual repair required: interrupted checkout could not be safely removed" } else { "" }
+        return WorktreeSetupFailure(detail: detail, note: note, branch: branch, worktree: path)
+    }
+    if state == "branch" {
+        let (note, moved) = missing_worktree_recovery(repo, path, branch, "worktree")
+        if moved != "" {
+            return WorktreeSetupFailure(detail: detail, note: "manual repair required: worktree registration moved", branch: branch, worktree: moved)
+        }
+        let extra = if note == "" { "setup left a branch without a worktree" } else { f"manual repair required: {note}" }
+        return WorktreeSetupFailure(detail: detail, note: extra, branch: branch, worktree: "")
+    }
+    let note = f"[unverified branch={branch} worktree={path}] (manual repair required: setup ownership or cleanup inconclusive)"
+    return WorktreeSetupFailure(detail: detail, note: note, branch: "", worktree: "")
+}
+
+fn rf_add_worktree(repo: str, path: str, branch: str, base_sha: str, deadline: i64) -> Result<void, WorktreeSetupFailure> needs { clock, exec } {
+    let check = "if [ -e \"$1\" ] || [ -L \"$1\" ]; then exit 2; fi; exec git show-ref --verify --quiet \"refs/heads/$2\""
+    if deadline > 0 and deadline - now_ms() < 1500 { return Err(rf_setup_failure("hard_timeout before promotion")) }
+    match rf_exec_deadline("sh", ["-c", check, "sh", path, branch], repo, 500, deadline, false) {
+        Ok(t) {
+            if t.0 != 1 {
+                return Err(WorktreeSetupFailure(detail: "worktree path or branch is occupied or could not be checked",
+                    note: f"[unverified branch={branch} worktree={path}] (manual repair required: existing or uncertain setup state)", branch: "", worktree: ""))
+            }
+        }
+        Err(e) => return Err(rf_setup_failure(e))
+    }
     let mut add_deadline = deadline
     if deadline > 0 {
         let remaining = deadline - now_ms()
-        if remaining <= 1 { return Err("hard_timeout before promotion") }
+        if remaining < 1500 { return Err(rf_setup_failure("hard_timeout before promotion")) }
         add_deadline -= min(500, remaining / 4)
     }
-    let added = rf_git_deadline(repo, ["worktree", "add", "-b", branch, path, base_sha], 30000, add_deadline)?
-    if added.0 == 0 {
-        let registration = worktree_registration(repo, path, branch)
-        if registration != "match" { return Err(f"worktree add registration {registration} for expected path and branch") }
+    let detail = match rf_git_deadline(repo, ["worktree", "add", "-b", branch, path, base_sha], 30000, add_deadline) {
+        Ok(added) {
+            let mut message = f"git worktree add failed: {added.2.trim()}"
+            if added.0 == 0 {
+                let registration = worktree_registration(repo, path, branch)
+                if registration == "match" { return Ok() }
+                message = f"worktree add registration {registration} for expected path and branch"
+            }
+            message
+        }
+        Err(e) => e
     }
-    return Ok(added)
+    return Err(rf_recover_setup_worktree(repo, path, branch, base_sha, detail))
 }
 priv fn rf_clip(s: str, max_len: i64) -> str {
     let lim = if max_len < 0 {
@@ -1350,11 +1462,8 @@ fn create_integration_worktree_deadline(
     )
     rf_check_deadline(hard_deadline_ms)?
     match rf_add_worktree(repo_dir, worktree_path, temp_branch, base_sha, hard_deadline_ms) {
-        Ok(t) {
-            if t.0 == 0 { return Ok(iw) }
-            return Err(rf_append_cleanup_note(f"refinery: git worktree add failed: {t.2.trim()}", Ok(integration_setup_failure_note(repo_dir, worktree_path, temp_branch))))
-        }
-        Err(e) => return Err(rf_append_cleanup_note(e, Ok(integration_setup_failure_note(repo_dir, worktree_path, temp_branch))))
+        Ok(_) => return Ok(iw)
+        Err(e) => return Err(rf_append_cleanup_note(e.detail, Ok(rf_setup_note(e, true))))
     }
 }
 

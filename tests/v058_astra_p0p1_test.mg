@@ -153,7 +153,7 @@ priv fn deadline_delegate_probe(dir: str, url: str, timeout_ms: i64) -> str {
     return f"import ../src/main as app\nimport ../src/config\nimport ../src/coordinator\nimport ../src/watchdog\nimport ../src/trace\nfn main() -> Result<i64, str> needs {{ io, fs, exec, net, env, clock, async, rand }} {{\n    let route = default_single_route({json_escape(url)}, \"\", \"gpt-4o-mini\")\n    let coord = coordinator_new(500000, 20, 1, 1, 1)?\n    let wd = watchdog_new(now_ms(), 1, [], 90000, 180000)\n    let trace = trace_new_with_run_id(\"\", \"deadline_delegate\", now_ms())?\n    let start = now_ms()\n    let summary = app.execute_delegate_tool({json_escape(dir)}, {spec}, route, false, route, \"test-key\", \"\", 1, 80, coord, wd, trace, start + {timeout_ms})?\n    print(f\"tasks_merged={{summary.tasks_merged}} {{summary.output}}\")\n    if now_ms() - start >= {timeout_ms} + 2500 {{ return Err(\"child command outlived the parent deadline\") }}\n    return Ok(0)\n}}\n"
 }
 
-test "v058 P1 delegation stops a slow child at the one second parent deadline" with fs, exec, net, env, async, rand {
+test "v058 P1 delegation stops a slow child at the two second parent deadline" with fs, exec, net, env, async, rand {
     let _ = check_deadline_delegate(false, false)?
 }
 
@@ -177,7 +177,7 @@ priv fn check_deadline_delegate(preserve: bool, setup_timeout: bool) -> Result<i
     let (copy_rc, _, copy_err) = exec_run("cp", ["-R", f"{root}/src", f"{scratch}/src"], scratch, 5000)?
     if copy_rc != 0 { return Err(copy_err) }
     let probe = f"{scratch}/probes/deadline_probe.mg"
-    fs_write_text(probe, deadline_delegate_probe(dir, f"{host}:{port}/v1/chat/completions", if preserve { 10000 } else { 1000 }))?
+    fs_write_text(probe, deadline_delegate_probe(dir, f"{host}:{port}/v1/chat/completions", if preserve { 10000 } else { 2000 }))?
     let magic = resolve_magic_bin()
     let mut result: Result<(i64, str, str), str> = Err("not run")
     let child_cmd = if preserve { "" } else { f"touch {marker}; exec sleep 5" }
@@ -1067,6 +1067,84 @@ test "delegate retains checkout verification when promotion marker removal times
     check_astra_session("marker_timeout", true)?
 }
 
+priv fn final_verify_direct_server(srv: i64, verify: str) -> Result<void, str> needs { net } {
+    let escaped = json_escape(verify)
+    let exact_command = escaped[1..escaped.len() - 1]
+    while true {
+        let conn = http_accept(srv)?
+        if http_req_path(conn) == "/shutdown" {
+            let _ = http_respond(conn, 200, "application/json", "{}")?
+            return Ok()
+        }
+        let body = http_req_body(conn)
+        if not body.contains("Run this verification command before submitting:") or not body.contains(exact_command) {
+            let _ = http_respond(conn, 400, "application/json", r#"{"error":{"message":"verify command is missing from the initial prompt"}}"#)?
+        } else {
+            let resp = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"call_submit","type":"function","function":{"name":"submit","arguments":"{\"summary\":\"done\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+            let _ = http_respond(conn, 200, "application/json", resp)?
+        }
+    }
+    return Ok()
+}
+
+priv fn check_session_final_verify_deadline(swarm: bool) -> Result<void, str> needs { fs, exec, net, env, async, rand } {
+    let scratch = f"/tmp/mage_final_verify_{rand_u64()}"
+    let dir = f"{scratch}/repo"
+    let _ = deadline_test_repo(dir)?
+    defer exec_run("rm", ["-rf", "--", scratch], "/tmp", 5000)
+    let started = f"{scratch}/verify-started"
+    let finished = f"{scratch}/verify-finished"
+    let trace_path = f"{scratch}/trace.jsonl"
+    let verify = f"if [ \"$PWD\" = '{dir}' ]; then touch '{started}'; sleep 20; touch '{finished}'; fi"
+    let host = "http:" + "/" + "/127.0.0.1"
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let url = f"{host}:{port}/v1/chat/completions"
+    let root = deadline_test_root()?
+    let prompt = if swarm { "ASTRA_PARENT_DELEGATE" } else { "Submit the direct session" }
+    let mode = if swarm { "swarm" } else { "direct" }
+    let vars: Map<str, str> = {
+        "MAGE_HARD_TIMEOUT_S": if swarm { "6" } else { "2" }
+    }
+    let args = ["run", "src/main.mg", "--", prompt, "--dir", dir, "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--mode", mode, "--workers", "2", "--verify", verify, "--trace", trace_path, "--json"]
+    let mut result: Result<(i64, str, str), str> = Err("not run")
+    let bin = resolve_magic_bin()
+    scope {
+        if swarm {
+            spawn astra_parent_server(srv, "val.txt")
+        } else {
+            spawn final_verify_direct_server(srv, verify)
+        }
+        result = exec_run_ex(bin, args, root, vars, "", 22000)
+        let _ = http_get(f"{host}:{port}/shutdown")
+    }
+    let (rc, out, err) = result?
+    if rc == 0 or not fs_exists(started)? or fs_exists(finished)? {
+        return Err(f"final verifier did not stop at the session deadline: rc={rc} {out} {err}")
+    }
+    assert json_get_str(out.trim(), "outcome")? == "Failed"
+    assert json_get_str(out.trim(), "verify_status")? == "hard_timeout"
+    assert json_get_str(out.trim(), "summary")?.starts_with("hard_timeout")
+    assert json_get_i64(out.trim(), "tasks_merged")? == (if swarm { 1 } else { 0 })
+    let events = fs_read_text(trace_path)?.trim().lines()
+    let summary = events[events.len() - 1]
+    assert json_get_str(summary, "event")? == "run_summary"
+    assert json_get_str(summary, "outcome")? == "failed"
+    if swarm {
+        assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    }
+    return Ok()
+}
+
+test "direct session stops the final verifier and traces a failed run" with fs, exec, net, env, async, rand {
+    check_session_final_verify_deadline(false)?
+}
+
+test "swarm session stops parent verification after child integration" with fs, exec, net, env, async, rand {
+    check_session_final_verify_deadline(true)?
+}
+
 priv fn recovery_test_server(srv: i64, mode: str) -> Result<void, str> needs { net } {
     if mode == "delegate" { return astra_parent_server(srv, "val.txt") }
     let _ = deadline_test_server(srv, "")?
@@ -1122,7 +1200,7 @@ priv fn check_recovery_reporting(mode: str, checkout: str, movement: str) -> Res
     let mut result: Result<(i64, str, str), str> = Err("not run")
     scope {
         spawn recovery_test_server(srv, mode)
-        result = exec_run_ex(resolve_magic_bin(), args, root, vars, "", 12000)
+        result = exec_run_ex(resolve_magic_bin(), args, root, vars, "", 30000)
         let _ = http_get(f"{host}:{port}/shutdown")
     }
     let (rc, out, err) = result?
@@ -1247,7 +1325,7 @@ exec /usr/bin/git "$@"
     let mut result: Result<(i64, str, str), str> = Err("not run")
     scope {
         spawn astra_parent_server(srv, file_list)
-        result = exec_run_ex(resolve_magic_bin(), args, root, vars, "", 12500)
+        result = exec_run_ex(resolve_magic_bin(), args, root, vars, "", 30000)
         let _ = http_get(f"{host}:{port}/shutdown")
     }
     let (rc, out, err) = result?

@@ -1,6 +1,18 @@
 import "../src/trace"
 import "../src/billing"
 
+test "failed single worker summary records failure without merge events" with fs, rand, fake_clock(1000) {
+    let path = f"/tmp/mage_trace_failed_{rand_u64()}.jsonl"
+    defer fs_remove(path)
+    let handle = trace_new_with_run_id(path, "failed_session", now_ms())?
+    let summary = trace_emit_summary_outcome(handle, 1, "failed")
+    assert summary.outcome == "failed"
+    assert summary.merges_ok == 0 and summary.merges_failed == 0
+    let line = fs_read_text(path)?.trim()
+    assert json_get_str(line, "event")? == "run_summary"
+    assert json_get_str(line, "outcome")? == "failed"
+}
+
 priv fn tt_emit(
     h: TraceHandle,
     turn: i64,

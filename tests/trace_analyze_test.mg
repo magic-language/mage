@@ -1,4 +1,5 @@
 import "../src/trace"
+import "../src/tools"
 
 priv fn ta_line(event: str, provider: str, model: str, streamed: bool, total_ms: i64, decode_tps: i64, prompt_tokens: i64, cached_tokens: i64, output_tokens: i64, cost_micro_usd: i64, outcome: str, error: str) -> str {
     return json_encode(LlmTurnEvent(
@@ -108,6 +109,46 @@ test "trace analyzer handles empty input and tool only traces" {
     assert tool_report.contains("LLM turns: 0 (streamed: 0 / 0%, errors: 0)")
     assert tool_report.contains("Time split: LLM 0 ms (0%) | Tools 1000 ms (100%)")
     assert tool_report.contains("  policy_denied: 1")
+}
+
+test "trace analyzer reports outcome, merge failures, tools, truncations, and wall clock TPS" {
+    let body = r#"
+{"event":"llm_turn","provider":"local","output_tokens":150,"total_ms":1000,"decode_ms":500,"finish_reason":"length"}
+{"event":"llm_turn","provider":"local","output_tokens":50,"total_ms":1000,"decode_ms":0,"finish_reason":"stop"}
+{"event":"tool_call","tool":"run","ok":true}
+{"event":"tool_call","tool":"run","ok":false}
+{"event":"tool_call","tool":"write","ok":true}
+{"event":"refinery_merge","ok":true}
+{"event":"refinery_merge","ok":false,"failure_phase":"verify_failed"}
+{"event":"refinery_merge","ok":false,"outcome":"hard_timeout"}
+{"event":"run_summary","outcome":"failed","merges_ok":2,"merges_failed":2}
+"#
+    let report = analyze_trace_jsonl(body)
+    assert report.contains("Run outcome: failed | merges_ok=2 merges_failed=2")
+    assert report.contains("  verify_failed: 1")
+    assert report.contains("  hard_timeout: 1")
+    assert report.contains("  run: ok=1 err=1")
+    assert report.contains("  write: ok=1 err=0")
+    assert report.contains("Length truncations: 1 | wall_tps=100")
+    assert report.contains("local: turns=2 avg_tps=300 avg_ms=1000 max_ms=1000 wall_tps=100")
+    assert analyze_trace_jsonl(r#"{"event":"refinery_merge","ok":true}"#).contains("merges_ok=1 merges_failed=0")
+}
+
+test "trace CLI accepts both help flags and both analyzer forms" with fs, exec, env, rand {
+    let path = f"/tmp/mage_trace_cli_{rand_u64()}.jsonl"
+    defer fs_remove(path)
+    fs_write_text(path, r#"{"event":"run_summary","outcome":"failed","merges_ok":0,"merges_failed":1}"#)?
+    let magic = resolve_magic_bin()
+    for flag in ["--help", "-h"] {
+        let (rc, out, _) = exec_run(magic, ["run", "src/main.mg", "--", "trace", flag], "", 12000)?
+        assert rc == 0
+        assert out.trim() == "usage: mage trace [analyze] <path.jsonl>"
+    }
+    let (rc, out, _) = exec_run(magic, ["run", "src/main.mg", "--", "trace", "analyze", path], "", 12000)?
+    let (legacy_rc, legacy_out, _) = exec_run(magic, ["run", "src/main.mg", "--", "trace", path], "", 12000)?
+    assert rc == 0 and legacy_rc == 0
+    assert out.contains("Run outcome: failed | merges_ok=0 merges_failed=1")
+    assert out == legacy_out
 }
 
 test "trace analyzer reads trace files written by the trace writer" with fs, rand, fake_clock(1000) {

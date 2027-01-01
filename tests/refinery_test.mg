@@ -776,7 +776,7 @@ test "slow verifier hits the hard deadline without promoting" with fs, exec, ran
     init_test_repo(dir)?
     let before = tgit_ok(dir, ["rev-parse", "master"], 10000)?
     let verify = f"touch '{dir}/.git/verify-started'; sleep 3; touch '{dir}/.git/verify-finished'"
-    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_verify", verify, 10000, [], true, now_ms() + 1500)?
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_verify", verify, 10000, [], true, now_ms() + 2000)?
     assert not res.ok
     assert res.failure_phase == "hard_timeout"
     t_assert_pre_promotion_timeout(dir, res.error_msg)?
@@ -796,7 +796,7 @@ test "slow integration merge hook hits the hard deadline without promoting" with
     let (rc, _, _) = exec_run_ex("chmod", ["+x", hook], dir, env_map, "", 10000)?
     assert rc == 0
 
-    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_merge", "true", 10000, [], true, now_ms() + 1500)?
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "slow_merge", "true", 10000, [], true, now_ms() + 2000)?
     assert not res.ok
     assert res.failure_phase == "hard_timeout"
     t_assert_pre_promotion_timeout(dir, res.error_msg)?
@@ -1091,6 +1091,7 @@ esac
         defer t_shell("/tmp", "rm -rf -- \"$1\"", [path])
         let detail = match result { Ok(_) => "unexpected success"; Err(e) => e }
         assert detail.contains("git worktree add failed")
+        assert detail.contains("manual repair required")
         assert not detail.contains("[preserved")
         assert worktree_registration(dir, path, "unrelated") == "match"
         assert worktree_registration(dir, path, "master") == "mismatch"
@@ -1542,16 +1543,89 @@ fi
         defer t_shell("/tmp", "rm -rf -- \"$1\"", [path])
         assert worktree_registration(dir, path, iw.temp_branch) == "match"
         assert worktree_registration(dir, path, "master") == "mismatch"
-        assert integration_setup_failure_note(dir, path, "master") == ""
         fs_write_text(f"{dir}/.git/delay-list", "delay")?
         assert worktree_registration(dir, path, iw.temp_branch) == "inconclusive"
-        assert worktree_setup_failure_note(dir, path, iw.temp_branch) == f"[unverified worktree={path}] (registration inconclusive)"
         let expected = f"[unverified integration_worktree={path}] (registration inconclusive)"
-        assert integration_setup_failure_note(dir, path, iw.temp_branch) == expected
         assert cleanup_integration_worktree(iw)? == expected
         assert tgit_ok(path, ["rev-parse", "HEAD"], 1000)? == iw.base_sha
         assert fs_read_text(f"{path}/base.txt")? == "base\n"
     }
+}
+
+test "worktree setup recovers interrupted indexes and reports branch-only leftovers" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "worktree setup recovers interrupted indexes and reports branch-only leftovers"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "git", r#"
+if [ "$1:$2:$3" = worktree:add:-b ]; then
+    case "$4" in
+      mage/floor) touch .git/checkout-was-started; exit 2;;
+      mage/branch-only) "$MAGE_REFINERY_REAL_COMMAND" branch "$4" "$6" || exit $?; exit 2;;
+      mage/initializing|mage/no-lock|mage/user-edits)
+        "$MAGE_REFINERY_REAL_COMMAND" "$@" || exit $?
+        admin=$("$MAGE_REFINERY_REAL_COMMAND" -C "$5" rev-parse --absolute-git-dir) || exit $?
+        mv "$admin/index" "$admin/index.lock" || exit $?
+        case "$4" in
+          mage/initializing)
+            printf 'initializing' > "$admin/locked"
+            rm -- "$5/nested/deep/other.txt"
+            exec sleep 5;;
+          mage/no-lock) exit 2;;
+          mage/user-edits)
+            printf 'initializing' > "$admin/locked"
+            printf 'user edits\n' > "$5/base.txt"
+            printf 'user notes\n' > "$5/ignored.txt"
+            exit 2;;
+        esac;;
+    esac
+fi
+"#)?
+    } else {
+        check_interrupted_setup_worktree()?
+    }
+}
+
+priv fn check_interrupted_setup_worktree() -> Result<void, str> needs { fs, exec, rand, clock } {
+    let dir = f"/tmp/mage_rf_partial_setup_{rand_u64()}"
+    let repo = f"{dir}/repo"
+    init_test_repo(repo)?
+    defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+    t_commit_cleanup_files(repo)?
+    fs_write_text(f"{repo}/.git/info/exclude", "ignored.txt\n")?
+    let base = tgit_ok(repo, ["rev-parse", "HEAD"], 1000)?
+    let floor = match rf_add_worktree(repo, f"{dir}/floor", "mage/floor", base, now_ms() + 1000) {
+        Ok(_) => return Err("started below the worktree setup floor")
+        Err(e) => e
+    }
+    assert floor.detail.starts_with("hard_timeout")
+    assert not fs_exists(f"{repo}/.git/checkout-was-started")?
+    for kind in ["initializing", "no-lock", "branch-only", "user-edits"] {
+        let path = f"{dir}/{kind}"
+        let branch = f"mage/{kind}"
+        let failure = match rf_add_worktree(repo, path, branch, base, now_ms() + 2000) {
+            Ok(_) => return Err(f"unexpected setup success: {kind}")
+            Err(e) => e
+        }
+        let note = rf_setup_note(failure, false)
+        if kind == "initializing" or kind == "no-lock" {
+            if note != "" { return Err(f"{kind} setup was left behind: {note}") }
+            if kind == "initializing" { assert failure.detail.starts_with("hard_timeout") }
+            assert not fs_exists(path)?
+            assert not fs_exists(f"{repo}/.git/worktrees/{kind}")?
+            assert (tgit(repo, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], 1000)?).0 != 0
+        } else if kind == "branch-only" {
+            assert failure.branch == branch and failure.worktree == ""
+            assert note.contains(f"[preserved branch={branch}]")
+            assert tgit_ok(repo, ["rev-parse", branch], 1000)? == base
+            assert not fs_exists(path)?
+        } else {
+            assert failure.branch == branch and failure.worktree == path
+            assert note.contains("manual repair required")
+            assert fs_read_text(f"{path}/base.txt")? == "user edits\n"
+            assert fs_read_text(f"{path}/ignored.txt")? == "user notes\n"
+            assert fs_exists(f"{repo}/.git/worktrees/{kind}/index.lock")?
+        }
+    }
+    return Ok()
 }
 
 test "marker creation blocks a checkout switch while HEAD is frozen" with fs, exec, rand, env, fake_clock(2000) {

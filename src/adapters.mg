@@ -147,7 +147,7 @@ fn normalize_protocol(protocol: str, base_url: str) -> str {
     if u.contains("anthropic") or u.ends_with("/messages") {
         return "anthropic_messages"
     }
-    if u.contains("generativelanguage.googleapis.com") or u.contains(":generatecontent") or u.contains("/v1beta/models") {
+    if u.contains("generativelanguage.googleapis.com") or u.contains(":generatecontent") or u.contains(":streamgeneratecontent") or u.contains("/v1beta/models") {
         return "gemini"
     }
     if u.contains("/responses") {
@@ -409,9 +409,24 @@ priv fn gemini_parts_for_user(content: str) -> str {
     return f"[{{\"text\":{json_escape(content)}}}]"
 }
 
+priv fn gemini_saved_parts(continuation: [str]) -> [str] {
+    let mut parts: [str] = []
+    let tag = "gemini_part:"
+    for entry in continuation {
+        if entry.starts_with(tag) {
+            let part = entry[tag.len()..]
+            if part.starts_with("{") and json_valid(part) {
+                parts.push(part)
+            }
+        }
+    }
+    return parts
+}
+
 priv fn gemini_contents_json(messages: [CanonicalMessage]) -> str {
     let mut parts: [str] = []
     let mut id_to_name: Map<str, str> = {}
+    let mut id_to_native_id: Map<str, str> = {}
     let mut i: i64 = 0
     while i < messages.len() {
         let m = messages[i]
@@ -425,36 +440,44 @@ priv fn gemini_contents_json(messages: [CanonicalMessage]) -> str {
                     Some(mapped) => mapped
                     None => if cid != "" { cid } else { "tool" }
                 }
-                let id_field = if cid == "" { "" } else { f",\"id\":{json_escape(tm.tool_call_id)}" }
+                let native_id = id_to_native_id.get(cid).unwrap_or(if cid == "" { "" } else { tm.tool_call_id })
+                let id_field = if native_id == "" { "" } else { f",\"id\":{json_escape(native_id)}" }
                 resp_parts.push(f"{{\"functionResponse\":{{\"name\":{json_escape(nm)}{id_field},\"response\":{{\"content\":{json_escape(tm.content)}}}}}}}")
                 i += 1
             }
             parts.push(f"{{\"role\":\"user\",\"parts\":{join_json_arr(resp_parts)}}}")
-        } else if r == "assistant" {
-            let sb = StrBuf.new(256)
-            sb.push("{\"role\":\"model\",\"parts\":[")
-            let mut first = true
-            if m.content.trim() != "" {
-                sb.push(f"{{\"text\":{json_escape(m.content)}}}")
-                first = false
-            }
-            for tc in m.tool_calls {
-                if tc.id.trim() != "" and tc.name.trim() != "" {
-                    id_to_name.set(tc.id.trim(), tc.name.trim())
+        } else if r == "assistant" or r == "model" {
+            let mut model_parts = gemini_saved_parts(m.continuation)
+            if model_parts.len() > 0 {
+                let mut call_index = 0
+                for index in range(0, model_parts.len()) {
+                    let fc = j_raw_or(model_parts[index], "functionCall", "")
+                    if fc == "" { continue }
+                    let native_id = j_str_or(fc, "id", "")
+                    let cid = if call_index < m.tool_calls.len() {
+                        m.tool_calls[call_index].id.trim()
+                    } else if native_id == "" { f"call_{index}" } else { native_id.trim() }
+                    id_to_name.set(cid, j_str_or(fc, "name", ""))
+                    id_to_native_id.set(cid, native_id)
+                    call_index += 1
                 }
-                if not first {
-                    sb.push(",")
+            } else {
+                if m.content.trim() != "" {
+                    model_parts.push(f"{{\"text\":{json_escape(m.content)}}}")
                 }
-                let args = if json_valid(tc.input_json) and tc.input_json.trim() != "" { tc.input_json } else { "{}" }
-                let id_field = if tc.id.trim() == "" { "" } else { f",\"id\":{json_escape(tc.id)}" }
-                sb.push(f"{{\"functionCall\":{{\"name\":{json_escape(tc.name)}{id_field},\"args\":{args}}}}}")
-                first = false
+                for tc in m.tool_calls {
+                    let cid = tc.id.trim()
+                    if cid != "" and tc.name.trim() != "" {
+                        id_to_name.set(cid, tc.name.trim())
+                        id_to_native_id.set(cid, tc.id)
+                    }
+                    let args = if json_valid(tc.input_json) and tc.input_json.trim() != "" { tc.input_json } else { "{}" }
+                    let id_field = if cid == "" { "" } else { f",\"id\":{json_escape(tc.id)}" }
+                    model_parts.push(f"{{\"functionCall\":{{\"name\":{json_escape(tc.name)}{id_field},\"args\":{args}}}}}")
+                }
             }
-            if first {
-                sb.push("{\"text\":\"\"}")
-            }
-            sb.push("]}")
-            parts.push(sb.to_str())
+            if model_parts.len() == 0 { model_parts.push("{\"text\":\"\"}") }
+            parts.push(f"{{\"role\":\"model\",\"parts\":{join_json_arr(model_parts)}}}")
             i += 1
         } else {
             parts.push(f"{{\"role\":\"user\",\"parts\":{gemini_parts_for_user(m.content)}}}")
@@ -499,6 +522,18 @@ priv fn build_responses_body(route: ModelRoute, req: TurnRequest, reasoning_effo
     sb.push(",\"instructions\":")
     let inst = if req.system_prompt.trim() != "" { req.system_prompt } else if is_codex { "You are a helpful coding assistant." } else { "" }
     sb.push(json_escape(inst))
+    let mut first_user = ""
+    for msg in req.messages {
+        if msg.role.trim().to_lower() == "user" {
+            first_user = msg.content
+            break
+        }
+    }
+    let cache_identity = join_json_arr([json_escape(route.model), json_escape(req.workdir), json_escape(req.system_prompt), json_escape(first_user)])
+    let cache_hash = sha256_hex(cache_identity)
+    sb.push(",\"prompt_cache_key\":\"mage-")
+    sb.push(cache_hash[..32])
+    sb.push("\"")
     sb.push(",\"input\":")
     sb.push(responses_input_json(req.messages))
     if adapter_has_tools(req) {
@@ -1485,67 +1520,113 @@ fn validate_gemini_marker(obj: str, key: str, token: str, context: str, allow_le
     return Ok()
 }
 
-priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
-    validate_gemini_feedback(j_raw_or(body, "promptFeedback", "null"))?
+struct GeminiTurn {
+    parts: [str]
+    stop_reason: str
+    input_tokens: i64
+    candidate_tokens: i64
+    thought_tokens: i64
+    cached_tokens: i64
+}
+
+priv fn gemini_feed(mut turn: GeminiTurn, body: str, streaming: bool) -> Result<void, str> {
+    if not body.starts_with("{") or not json_valid(body) {
+        return Err("adapters: malformed gemini response")
+    }
+    validate_adapter_envelope(body, "gemini")?
     let cands = match json_array_items(j_raw_or(body, "candidates", "[]")) {
         Ok(v) => v
         Err(_) => return Err("adapters: gemini candidates is not an array")
     }
-    let text_buf = StrBuf.new(256)
-    let mut calls: [ToolCall] = []
-    let mut stop_reason = "stop"
-    if cands.len() > 0 {
-        let c0 = cands[0]
-        for candidate in cands {
-            let reason = gemini_finish_reason(candidate)?
-            if cands.len() > 1 and reason == "length" { return Err("adapters: incomplete gemini candidate") }
+    for i in range(0, cands.len()) {
+        let candidate = cands[i]
+        let reason = gemini_finish_reason(candidate)?
+        if cands.len() > 1 and reason == "length" { return Err("adapters: incomplete gemini candidate") }
+        let index = if streaming { provider_index(candidate, "index", i)? } else { i }
+        if index != 0 { continue }
+        let content = j_raw_or(candidate, "content", "{}")
+        let parts = json_array_items(j_raw_or(content, "parts", "[]"))?
+        let terminal = j_raw_or(candidate, "finishReason", "null") != "null"
+        if turn.stop_reason != "" and (terminal or parts.len() > 0) {
+            return Err("adapters: gemini activity after candidate completion")
         }
-        stop_reason = gemini_finish_reason(c0)?
-        let content = j_raw_or(c0, "content", "{}")
-        match json_array_items(j_raw_or(content, "parts", "[]")) {
-            Ok(parts) {
-                let mut i: i64 = 0
-                while i < parts.len() {
-                    let p = parts[i]
-                    let t = j_str_or(p, "text", "")
-                    if t != "" {
-                        if text_buf.len() > 0 {
-                            text_buf.push("\n")
-                        }
-                        text_buf.push(t)
-                    }
-                    match json_get_raw(p, "functionCall") {
-                        Ok(fc) {
-                            let nm = j_str_or(fc, "name", "")
-                            let args = json_get_raw(fc, "args")?
-                            let id = j_str_or(fc, "id", "")
-                            calls.push(ToolCall(id: if id == "" { f"call_{i}" } else { id }, name: nm, input_json: args))
-                        }
-                        Err(_) {}
-                    }
-                    i += 1
-                }
+        for part in parts {
+            if not part.starts_with("{") { return Err("adapters: gemini part is not an object") }
+            turn.parts.push(part)
+        }
+        if terminal { turn.stop_reason = reason }
+    }
+    let usage_obj = j_raw_or(body, "usageMetadata", "{}")
+    turn.input_tokens = clamp_usage(j_i64_or(usage_obj, "promptTokenCount", turn.input_tokens))
+    turn.candidate_tokens = clamp_usage(j_i64_or(usage_obj, "candidatesTokenCount", turn.candidate_tokens))
+    turn.thought_tokens = clamp_usage(j_i64_or(usage_obj, "thoughtsTokenCount", j_i64_or(usage_obj, "thinkingTokenCount", turn.thought_tokens)))
+    turn.cached_tokens = clamp_usage(j_i64_or(usage_obj, "cachedContentTokenCount", turn.cached_tokens))
+    return Ok()
+}
+
+priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    let streaming = not body.starts_with("{")
+    let mut turn = GeminiTurn(parts: [], stop_reason: "", input_tokens: 0, candidate_tokens: 0, thought_tokens: 0, cached_tokens: 0)
+    if not streaming {
+        gemini_feed(mut turn, body, false)?
+    } else if body.starts_with("[") {
+        for frame in json_array_items(body)? {
+            gemini_feed(mut turn, frame, true)?
+        }
+    } else if body.starts_with("data:") or body.starts_with("event:") or body.starts_with(":") or body.starts_with("id:") or body.starts_with("retry:") {
+        let mut data = ""
+        for raw_line in (body + "\n\n").lines() {
+            let line = raw_line.trim()
+            if line.starts_with("event:") and provider_failure_event(line[6..].trim()) {
+                return Err("adapters: gemini error event")
+            }
+            if line.starts_with("data:") {
+                data = data + line[5..] + "\n"
+            } else if line == "" and data != "" {
+                gemini_feed(mut turn, data.trim(), true)?
+                data = ""
+            }
+        }
+    } else {
+        return Err("adapters: malformed gemini response")
+    }
+    if streaming and turn.stop_reason == "" {
+        return Err("adapters: gemini stream ended before candidate completion")
+    }
+    let mut texts: [str] = []
+    let mut calls: [ToolCall] = []
+    let mut continuation: [str] = []
+    for i in range(0, turn.parts.len()) {
+        let part = turn.parts[i]
+        continuation.push("gemini_part:" + part)
+        let text = j_str_or(part, "text", "")
+        if j_raw_or(part, "thought", "false") != "true" and text != "" {
+            texts.push(text)
+        }
+        match json_get_raw(part, "functionCall") {
+            Ok(fc) {
+                let id = j_str_or(fc, "id", "")
+                calls.push(ToolCall(id: if id == "" { f"call_{i}" } else { id }, name: j_str_or(fc, "name", ""), input_json: json_get_raw(fc, "args")?))
             }
             Err(_) {}
         }
     }
     check_tool_call_ids(calls)?
-    let usage_obj = j_raw_or(body, "usageMetadata", "{}")
-    let inp = clamp_usage(j_i64_or(usage_obj, "promptTokenCount", 0))
-    let outp = clamp_usage(j_i64_or(usage_obj, "candidatesTokenCount", 0))
-    let cached = clamp_usage(j_i64_or(usage_obj, "cachedContentTokenCount", 0))
-    let hit_pct = compute_openai_cache_hit_pct(inp, cached)
-    return Ok(make_turn_result(
+    let outp = gemini_generated_tokens(turn.candidate_tokens, turn.thought_tokens)
+    let hit_pct = compute_openai_cache_hit_pct(turn.input_tokens, turn.cached_tokens)
+    return Ok(make_turn_result_ex(
         "gemini",
         provider_name,
         model,
-        stop_reason,
-        text_buf.to_str(),
+        if turn.stop_reason == "" { "stop" } else { turn.stop_reason },
+        str_join(texts, if streaming { "" } else { "\n" }),
         calls,
-        TokenUsage(input_tokens: inp, output_tokens: outp, cache_read_tokens: cached, cache_write_tokens: 0),
+        continuation,
+        TokenUsage(input_tokens: turn.input_tokens, output_tokens: outp, cache_read_tokens: turn.cached_tokens, cache_write_tokens: 0),
         hit_pct,
         elapsed_ms,
-        200
+        200,
+        streaming
     ))
 }
 
@@ -1569,6 +1650,9 @@ fn parse_adapter_response_body(
     if proto == "cli_bridge" {
         return parse_cli_result_ex("cli_bridge", provider_name, model, body, elapsed_ms, true)
     }
+    if proto == "gemini" {
+        return parse_gemini_result(provider_name, model, trimmed, elapsed_ms)
+    }
     if not json_valid(trimmed) {
         return Err("adapters: invalid json response")
     }
@@ -1579,10 +1663,6 @@ fn parse_adapter_response_body(
     }
     if proto == "anthropic_messages" {
         return parse_anthropic_result(provider_name, model, trimmed, elapsed_ms)
-    }
-    if proto == "gemini" {
-        validate_adapter_envelope(trimmed, "gemini")?
-        return parse_gemini_result(provider_name, model, trimmed, elapsed_ms)
     }
     if proto == "openai_chat" or proto == "openrouter" or proto == "local" or proto == "github_copilot" {
         return parse_chat_result(proto, provider_name, model, trimmed, elapsed_ms)
@@ -1920,7 +2000,8 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         let child_wrapper = if first == 91 { wrapper } else if codex { key == "item" or key == "turn" or key == "response" } else if responses_output { wrapper and (key == "content" or (depth == 0 and key == "output")) } else { cli_wrapper(key) }
         let child_turn = key == "turn" or (first == 91 and turn_object)
         let record_entry = context == "cli_record_entry"
-        let tools = key == "tools" and body.byte_at(pos) == 91 and (depth == 0 or context == "schema_record" or context == "wrapper" or context == "responses_item" or context == "codex_item" or (cli and (wrapper or record_entry)))
+        let codex_item = context == "codex_item" or context == "codex_completed_item"
+        let tools = key == "tools" and body.byte_at(pos) == 91 and (depth == 0 or context == "schema_record" or context == "wrapper" or context == "responses_item" or codex_item or (cli and (wrapper or record_entry)))
         let block_delta = cli and (context == "cli_array_entry" or record_entry) and key == "delta" and kind == "content_block_delta"
         let child_context = if gemini and depth == 0 and key == "candidates" and body.byte_at(pos) == 91 {
             "gemini_root_candidates"
@@ -1935,7 +2016,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         } else if first == 91 and cli and context == "" {
             "cli_array_entry"
         } else if codex and depth == 0 and key == "item" and kind.starts_with("item.") {
-            "codex_item"
+            if kind == "item.completed" { "codex_completed_item" } else { "codex_item" }
         } else if block_delta {
             "cli_block_delta"
         } else {
@@ -1994,13 +2075,22 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         if cli and (key == "text" or key == "result" or key == "summary") and json_parse_str(token).unwrap_or("").trim() != "" {
             flat_completion_text = true
         }
-        if (cli or codex) and key == "exit_code" and token != "null" and token.parse_i64().unwrap_or(-1) != 0 {
-            return Err("adapters: non-zero or invalid exit code")
+        let command_completed = context == "codex_completed_item" and kind == "command_execution"
+        if (cli or codex) and key == "exit_code" and token != "null" {
+            match token.parse_i64() {
+                Some(exit_code) {
+                    if exit_code != 0 and not command_completed { return Err("adapters: non-zero or invalid exit code") }
+                }
+                None => return Err("adapters: non-zero or invalid exit code")
+            }
         }
         if key == "status" {
-            let status = validate_provider_status(token, allow_progress)?
-            if not terminal_provider_status(status) { nonterminal_status = true }
-            if status != "completed" and not (allow_progress and provider_progress_status(status)) { noncompleted_status = true }
+            let command_failed = command_completed and token == "\"failed\""
+            if not command_failed {
+                let status = validate_provider_status(token, allow_progress)?
+                if not terminal_provider_status(status) { nonterminal_status = true }
+                if status != "completed" and not (allow_progress and provider_progress_status(status)) { noncompleted_status = true }
+            }
         }
         if key == "type" or (cli and key == "object") {
             let raw_kind = json_parse_str(token).unwrap_or("")
@@ -2425,14 +2515,8 @@ priv fn turn_result_from_stream(
     provider_name: str,
     model: str,
     resp: ProviderResponse,
-    ttft_ms: i64,
-    decode_ms: i64,
-    total_ms: i64,
     http_status: i64
 ) -> TurnResult {
-    let safe_total = max(total_ms, 1)
-    let safe_ttft = clamp(ttft_ms, 0, safe_total)
-    let safe_decode = max(decode_ms, 1)
     let eff_provider = if protocol == "openrouter" and resp.provider_name != "" { resp.provider_name } else { provider_name }
     return TurnResult(
         protocol: protocol,
@@ -2443,9 +2527,9 @@ priv fn turn_result_from_stream(
         tool_calls: resp.tool_calls,
         continuation: resp.continuation,
         usage: resp.usage,
-        ttft_ms: safe_ttft,
-        total_ms: safe_total,
-        decode_tps: compute_decode_tps(resp.usage.output_tokens, safe_decode),
+        ttft_ms: resp.ttft_ms,
+        total_ms: resp.total_ms,
+        decode_tps: resp.decode_tps,
         cache_hit_pct: clamp(resp.cache_hit_pct, 0, 100),
         http_status: http_status,
         was_streamed: true,
@@ -2474,8 +2558,10 @@ fn call_http_adapter_with_account(
     return call_http_adapter_at_url(route, req, api_key, account_id, payload, eff_timeout, t0, url)
 }
 
-fn call_responses_from_legacy(api_url: str, api_key: str, model: str, messages: [str], system_prompt: str, max_tokens: i64, timeout: i64, with_tools: bool, t0: i64) -> Result<(TurnResult, i64), ProviderError> needs { net, clock } {
-    let route = ModelRoute(name: "legacy", protocol: "openai_responses", provider: "openai", model: model, base_url: api_url, api_key_env: "", billing_mode: "api_metered", cli_bin: "", max_tokens: max_tokens, timeout_ms: timeout)
+fn call_adapter_from_legacy(protocol: str, api_url: str, api_key: str, model: str, messages: [str], system_prompt: str, max_tokens: i64, timeout: i64, with_tools: bool, t0: i64) -> Result<(TurnResult, i64), ProviderError> needs { net, clock } {
+    let gemini = protocol == "gemini"
+    let provider_name = if gemini { "google" } else { "openai" }
+    let route = ModelRoute(name: "legacy", protocol: protocol, provider: provider_name, model: model, base_url: api_url, api_key_env: "", billing_mode: "api_metered", cli_bin: "", max_tokens: max_tokens, timeout_ms: timeout)
     let mut history: [CanonicalMessage] = []
     for msg in messages {
         let role = j_str_or(msg, "role", "user")
@@ -2484,13 +2570,17 @@ fn call_responses_from_legacy(api_url: str, api_key: str, model: str, messages: 
             let fobj = j_raw_or(call, "function", "{}")
             calls.push(ToolCall(id: effective_tool_call_id(call, calls.len()), name: j_str_or(fobj, "name", ""), input_json: j_str_or(fobj, "arguments", j_raw_or(fobj, "arguments", "{}"))))
         }
-        let continuation = json_array_items(j_raw_or(msg, "continuation", "[]")).unwrap_or([])
+        let mut continuation: [str] = []
+        for entry in json_array_items(j_raw_or(msg, "continuation", "[]")).unwrap_or([]) {
+            continuation.push(if gemini { json_parse_str(entry).unwrap_or("") } else { entry })
+        }
         history.push(CanonicalMessage(role: role, content: j_str_or(msg, "content", ""), tool_call_id: j_str_or(msg, "tool_call_id", ""), tool_calls: calls, continuation: continuation))
     }
     let tools = if with_tools { canonical_tool_specs() } else { [] }
     let req = TurnRequest(system_prompt: system_prompt, messages: history, tools: tools, max_tokens: max_tokens, timeout_ms: timeout, stream: true, provider_ignore: [], workdir: ".")
-    let payload = build_responses_body(route, req, "", false)
-    let turn = call_http_adapter_at_url(route, req, api_key, "", payload, timeout, t0, api_url)?
+    let payload = if gemini { build_gemini_body(route, req) } else { build_responses_body(route, req, "", false) }
+    let url = if gemini { adapter_endpoint(protocol, api_url, model) } else { api_url }
+    let turn = call_http_adapter_at_url(route, req, api_key, "", payload, timeout, t0, url)?
     return Ok((turn, payload.len()))
 }
 
@@ -2510,13 +2600,14 @@ priv fn call_http_adapter_at_url(
     let want_sse = proto == "openai_codex" or (req.stream and (proto == "openrouter" or proto == "openai_chat" or proto == "anthropic_messages" or proto == "openai_responses" or proto == "github_copilot"))
     let headers: Map<str, str> = {}
     headers.set("content-type", "application/json")
-    if want_sse {
+    if want_sse or (proto == "gemini" and url.to_lower().contains(":streamgeneratecontent")) {
         headers.set("accept", "text/event-stream, application/json")
     }
     if proto == "anthropic_messages" {
+        headers.set("anthropic-beta", "prompt-caching-2024-07-31")
         if is_anthropic_oauth_token(api_key) {
             headers.set("authorization", f"Bearer {api_key}")
-            headers.set("anthropic-beta", "oauth-2025-04-20")
+            headers.set("anthropic-beta", "oauth-2025-04-20,prompt-caching-2024-07-31")
         } else if api_key.trim() != "" {
             if parse_billing_mode(route.billing_mode) == BillingMode.Subscription {
                 return Err(ProviderError(
@@ -2578,11 +2669,13 @@ priv fn call_http_adapter_at_url(
         return Err(err)
     }
     let ctype = stream.header("content-type").to_lower()
-    if want_sse and ctype.contains("text/event-stream") {
-        if proto == "openai_responses" or proto == "openai_codex" {
+    let responses = proto == "openai_responses" or proto == "openai_codex"
+    if (want_sse or responses) and ctype.contains("text/event-stream") {
+        if responses {
             let mut response_items = responses_items_new()
             let mut completed_response = ""
             let mut r_first_ms: i64 = -1
+            let mut r_saw_output = false
             while true {
                 let rem = deadline_ms - now_ms()
                 if rem <= 0 {
@@ -2601,7 +2694,7 @@ priv fn call_http_adapter_at_url(
                 let maybe_ev = match stream.next_sse(min(rem, 45000)) {
                     Ok(ev) => ev
                     Err(e) => return Err(ProviderError(
-                        kind: midstream_error_kind(r_first_ms >= 0),
+                        kind: midstream_error_kind(r_saw_output),
                         http_status: http_status,
                         retry_after_ms: 0,
                         confirmed_pre_gen: false,
@@ -2623,7 +2716,7 @@ priv fn call_http_adapter_at_url(
                                 }
                             }
                             Err(e) => return Err(ProviderError(
-                                kind: midstream_error_kind(r_first_ms >= 0),
+                                kind: midstream_error_kind(r_saw_output),
                                 http_status: http_status,
                                 retry_after_ms: 0,
                                 confirmed_pre_gen: false,
@@ -2634,9 +2727,12 @@ priv fn call_http_adapter_at_url(
                                 message: e
                             ))
                         }
-                        let ev_t = j_str_or(d, "type", "")
-                        if r_first_ms < 0 and (ev_t == "response.output_text.delta" or ev_t == "response.function_call_arguments.delta" or ev_t == "response.output_item.added" or ev_t == "response.output_item.done") {
+                        let ev_t = j_str_or(d, "type", ev.event.trim())
+                        if r_first_ms < 0 and ev_t.starts_with("response.") and ev_t.ends_with(".delta") and j_str_or(d, "delta", "") != "" {
                             r_first_ms = now_ms()
+                        }
+                        if r_first_ms >= 0 or ev_t == "response.output_item.added" or ev_t == "response.output_item.done" {
+                            r_saw_output = true
                         }
                     }
                 }
@@ -2644,20 +2740,19 @@ priv fn call_http_adapter_at_url(
             let r_end = now_ms()
             let r_total = max(r_end - t0, 1)
             let r_ttft = if r_first_ms >= 0 { max(r_first_ms - t0, 0) } else { r_total }
-            let r_decode = if r_first_ms >= 0 { max(r_total - r_ttft, 1) } else { 1 }
             match finish_responses_sse(route.provider, route.model, completed_response, r_total) {
                 Ok(r0) {
                     let mut r = r0
                     r.protocol = proto
                     r.ttft_ms = clamp(r_ttft, 0, r_total)
                     r.total_ms = r_total
-                    r.decode_tps = compute_decode_tps(r.usage.output_tokens, r_decode)
+                    r.decode_tps = compute_decode_tps(r.usage.output_tokens, adapter_decode_ms(r))
                     r.http_status = http_status
                     r.was_streamed = true
                     return Ok(r)
                 }
                 Err(pe) => return Err(ProviderError(
-                    kind: midstream_error_kind(r_first_ms >= 0),
+                    kind: midstream_error_kind(r_saw_output),
                     http_status: http_status,
                     retry_after_ms: 0,
                     confirmed_pre_gen: false,
@@ -2728,7 +2823,7 @@ priv fn call_http_adapter_at_url(
             let a_end = now_ms()
             let a_total = max(a_end - t0, 1)
             let a_ttft = if a_first_ms >= 0 { max(a_first_ms - t0, 0) } else { a_total }
-            let a_decode = if a_first_ms >= 0 { max(a_total - a_ttft, 1) } else { 1 }
+            let a_decode = if a_first_ms >= 0 { a_total - a_ttft } else { -1 }
             let mut block_index = 0
             let mut tool_index = 0
             for kind in aacc.block_types {
@@ -2753,7 +2848,7 @@ priv fn call_http_adapter_at_url(
                     message: fin_err
                 ))
             }
-            return Ok(turn_result_from_stream(proto, route.provider, route.model, a_resp, a_ttft, a_decode, a_total, http_status))
+            return Ok(turn_result_from_stream(proto, route.provider, route.model, a_resp, http_status))
         }
         let mut acc = openai_stream_acc_new()
         let mut first_token_ms: i64 = -1
@@ -2813,7 +2908,7 @@ priv fn call_http_adapter_at_url(
         let end_ms = now_ms()
         let total_ms = max(end_ms - t0, 1)
         let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
-        let decode_ms = if first_token_ms >= 0 { max(total_ms - ttft_ms, 1) } else { 1 }
+        let decode_ms = if first_token_ms >= 0 { total_ms - ttft_ms } else { -1 }
         let finished = openai_stream_acc_finish(acc, ttft_ms, decode_ms, total_ms)
         let resp = match validated_provider_stream(finished) {
             Ok(r) => r
@@ -2829,7 +2924,7 @@ priv fn call_http_adapter_at_url(
                 message: fin_err
             ))
         }
-        return Ok(turn_result_from_stream(proto, route.provider, route.model, resp, ttft_ms, decode_ms, total_ms, http_status))
+        return Ok(turn_result_from_stream(proto, route.provider, route.model, resp, http_status))
     }
     let body = match read_stream_all_text_deadline(stream, deadline_ms) {
         Ok(b) => b
@@ -2848,7 +2943,11 @@ priv fn call_http_adapter_at_url(
     let t1 = now_ms()
     let elapsed = max(t1 - t0, 1)
     match parse_adapter_response_body(proto, route.provider, route.model, body, elapsed) {
-        Ok(r) => return Ok(r)
+        Ok(r) {
+            let mut result = r
+            result.http_status = http_status
+            return Ok(result)
+        }
         Err(e) => return Err(ProviderError(
             kind: "ambiguous_transport",
             http_status: http_status,
@@ -2909,7 +3008,8 @@ fn adapter_endpoint(proto: str, base_url: str, model: str) -> str {
         return f"{base}/v1/messages"
     }
     if proto == "gemini" {
-        if base.contains(":generateContent") {
+        let low = base.to_lower()
+        if low.contains(":generatecontent") or low.contains(":streamgeneratecontent") {
             return base
         }
         let mdl = if model.trim() != "" { model.trim() } else { "gemini-2.5-pro" }

@@ -63,7 +63,7 @@ test "adapters openai_responses request and response roundtrip" {
     assert not body.contains("\"provider\":")
     assert not body.contains("SlowProvider")
 
-    let resp = r#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Checked file"}]},{"type":"function_call","call_id":"fc_42","name":"submit","arguments":"{\"summary\":\"done\"}"}],"usage":{"input_tokens":1000,"output_tokens":200,"input_tokens_details":{"cached_tokens":400}}}"#
+    let resp = r#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Checked file"}]},{"type":"function_call","call_id":"fc_42","name":"submit","arguments":"{\"summary\":\"done\"}"}],"usage":{"input_tokens":1000,"output_tokens":200,"input_tokens_details":{"cached_tokens":400},"output_tokens_details":{"reasoning_tokens":120}}}"#
     let parsed = parse_adapter_response_body("openai_responses", "openai", "gpt-5", resp, 500)?
     assert parsed.protocol == "openai_responses"
     assert parsed.provider_name == "openai"
@@ -941,9 +941,108 @@ test "Codex JSONL permits progress but requires clean completion of every starte
     let conflicting_event = r#"{"type":"turn.completed","response":{"type":"response.in_progress"}}"#
     let completed_message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"CANARY"}}"# + "\n"
     assert parse_codex_jsonl_result("codex", "gpt-5", completed_message + conflicting_event, 100) == Err("adapters: codex jsonl nested error or non-completion event type")
-    for marker in [r#""exit_code":1"#, r#""exit_code":-1"#, r#""error":[]"#, r#""is_error":true"#, r#""success":false"#] {
+    for marker in [r#""exit_code":"1""#, r#""error":[]"#, r#""is_error":true"#, r#""success":false"#] {
         let failed = r#"{"type":"item.completed","item":{"id":"cmd_1","type":"command_execution","status":"completed","# + marker + "}}\n"
         assert parse_codex_jsonl_result("codex", "gpt-5", start + failed + ready, 100).is_err()
+    }
+}
+
+test "Codex subprocess accepts a recovered command and requires a successful final turn and process" with exec, fs, fake_clock(1000), env, rand {
+    let dir = f"/tmp/mage_codex_recovered_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    defer {
+        let _ = exec_run("/bin/rm", ["-rf", dir], "", 2000)
+    }
+    let bin = dir + "/codex"
+    let events = dir + "/events.jsonl"
+    let route = ModelRoute(name: "codex", protocol: "cli_bridge", provider: "codex", model: "gpt-5", base_url: "", api_key_env: "", billing_mode: "subscription", cli_bin: bin, max_tokens: 1024, timeout_ms: 5000)
+    let mut req = sample_request([])
+    req.workdir = dir
+    let recovered = [
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"item.started","item":{"id":"search","type":"command_execution","exit_code":null,"status":"in_progress"}}"#,
+        r#"{"type":"item.completed","item":{"id":"search","type":"command_execution","exit_code":1,"status":"failed"}}"#,
+        r#"{"type":"item.started","item":{"id":"read","type":"command_execution","exit_code":null,"status":"in_progress"}}"#,
+        r#"{"type":"item.completed","item":{"id":"read","type":"command_execution","exit_code":0,"status":"completed"}}"#,
+        r#"{"type":"item.completed","item":{"id":"answer","type":"agent_message","text":"Read sample.txt."}}"#,
+        ""
+    ].join("\n")
+    let completed = r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":15}}"#
+    fs_write_text(bin, "#!/bin/sh\n/bin/cat events.jsonl\nexit 0\n")?
+    let (chmod_rc, _, _) = exec_run("/bin/chmod", ["+x", bin], "", 2000)?
+    assert chmod_rc == 0
+    for command_exit in [1, -1, 2] {
+        let body = recovered.replace(r#""exit_code":1"#, f"\"exit_code\":{command_exit}") + completed
+        fs_write_text(events, body)?
+        let parsed = run_cli_bridge(route, req)?
+        assert parsed.assistant_text == "Read sample.txt."
+        assert parsed.usage.output_tokens == 15
+    }
+    for terminal in [r#"{"type":"turn.failed"}"#, r#"{"type":"error","message":"turn error"}"#,
+        r#"{"type":"turn.completed","turn":{"status":"failed"}}"#, r#"{"type":"turn.completed","response":{"status":"failed"}}"#,
+        r#"{"type":"turn.completed","exit_code":1}"#, "{invalid"] {
+        fs_write_text(events, recovered + terminal)?
+        assert run_cli_bridge(route, req).is_err()
+    }
+    fs_write_text(events, recovered + completed)?
+    fs_write_text(bin, "#!/bin/sh\n/bin/cat events.jsonl\nexit 7\n")?
+    match run_cli_bridge(route, req) {
+        Ok(_) => assert false
+        Err(e) => assert e.message == "cli_bridge_exit_code=7"
+    }
+}
+
+test "Gemini replays ordered model parts and uses the original native function IDs" {
+    let route = ModelRoute(name: "gemini", protocol: "gemini", provider: "google", model: "gemini-2.5-pro", base_url: "", api_key_env: "", billing_mode: "api_metered", cli_bin: "", max_tokens: 1024, timeout_ms: 5000)
+    let parts = [r#"{"text": "private thought", "thought":true,"thoughtSignature":"first==" }"#,
+        r#"{ "text":"Checking" }"#,
+        r#"{"functionCall":{"name":"read","args": {"path":"sample.txt"}},"thought_signature":"second==" }"#,
+        r#"{"thoughtSignature":"third==","functionCall":{"name":"search","id":"native-id","args":{"pattern":"sample"}}}"#]
+    let raw_parts = "[" + str_join(parts, ",") + "]"
+    let body = r#"{"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":"# + raw_parts + "}}]}"
+    let parsed = parse_adapter_response_body("gemini", "google", route.model, body, 200)?
+    assert parsed.assistant_text == "Checking"
+    assert parsed.tool_calls.len() == 2
+    assert parsed.tool_calls[0].id == "call_2"
+    assert parsed.tool_calls[1].id == "native-id"
+    assert parsed.continuation == ["gemini_part:" + parts[0], "gemini_part:" + parts[1], "gemini_part:" + parts[2], "gemini_part:" + parts[3]]
+    let mut req = sample_request([])
+    req.messages = [req.messages[0],
+        CanonicalMessage(role: "model", content: "RECONSTRUCTED_TEXT", tool_call_id: "", tool_calls: [
+            ToolCall(id: "compacted-id", name: "read", input_json: "{}"), parsed.tool_calls[1]], continuation: parsed.continuation),
+        CanonicalMessage(role: "tool", content: "sample body", tool_call_id: "compacted-id", tool_calls: [], continuation: []),
+        CanonicalMessage(role: "tool", content: "found", tool_call_id: "native-id", tool_calls: [], continuation: [])]
+    let replay = build_adapter_request_body(route, req)?
+    assert json_valid(replay)
+    assert replay.contains("\"role\":\"model\",\"parts\":" + raw_parts)
+    assert not replay.contains("RECONSTRUCTED_TEXT")
+    assert replay.contains(r#""functionResponse":{"name":"read","response":{"content":"sample body"}}"#)
+    assert replay.contains(r#""functionResponse":{"name":"search","id":"native-id","response":{"content":"found"}}"#)
+}
+
+test "Responses cache key keeps the initial context stable across turns" {
+    for protocol in ["openai_responses", "openai_codex"] {
+        let mut route = ModelRoute(name: "responses", protocol: protocol, provider: "openai", model: "gpt-5", base_url: "", api_key_env: "", billing_mode: "api_metered", cli_bin: "", max_tokens: 1024, timeout_ms: 5000)
+        let mut req = sample_request([])
+        let initial = req.messages[0]
+        req.messages = [initial]
+        let key = json_get_str(build_adapter_request_body(route, req)?, "prompt_cache_key")?
+        assert key.starts_with("mage-")
+        assert key.len() == 37
+        req.messages = sample_messages()
+        req.messages.push(CanonicalMessage(role: "user", content: "Continue with the next task", tool_call_id: "", tool_calls: [], continuation: []))
+        assert json_get_str(build_adapter_request_body(route, req)?, "prompt_cache_key")? == key
+        route.model = "gpt-5-mini"
+        assert json_get_str(build_adapter_request_body(route, req)?, "prompt_cache_key")? != key
+        route.model = "gpt-5"
+        req.workdir = "/tmp/other-session"
+        assert json_get_str(build_adapter_request_body(route, req)?, "prompt_cache_key")? != key
+        req.workdir = "."
+        req.system_prompt = "Different system instructions"
+        assert json_get_str(build_adapter_request_body(route, req)?, "prompt_cache_key")? != key
+        req.system_prompt = "You are Mage."
+        req.messages = [req.messages[3], initial]
+        assert json_get_str(build_adapter_request_body(route, req)?, "prompt_cache_key")? != key
     }
 }
 

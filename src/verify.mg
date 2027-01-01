@@ -11,6 +11,7 @@ enum VerifyOutcome {
     Passed
     Failed
     TimedOut
+    HardTimeout
     NoVerifier
     ToolMissing
     InfraError
@@ -51,6 +52,7 @@ fn verify_outcome_str(o: VerifyOutcome) -> str {
         VerifyOutcome.Passed => "passed"
         VerifyOutcome.Failed => "failed"
         VerifyOutcome.TimedOut => "timed_out"
+        VerifyOutcome.HardTimeout => "hard_timeout"
         VerifyOutcome.NoVerifier => "no_verifier"
         VerifyOutcome.ToolMissing => "tool_missing"
         VerifyOutcome.InfraError => "infra_error"
@@ -63,6 +65,7 @@ fn verify_outcome_blocks_merge(o: VerifyOutcome) -> bool {
         VerifyOutcome.NoVerifier => false
         VerifyOutcome.Failed => true
         VerifyOutcome.TimedOut => true
+        VerifyOutcome.HardTimeout => true
         VerifyOutcome.ToolMissing => true
         VerifyOutcome.InfraError => true
     }
@@ -339,6 +342,29 @@ priv fn looks_like_timeout_err(msg: str) -> bool {
 }
 
 fn run_verify_plan(repo_dir: str, plan: VerifyPlan) -> VerifyResult needs { exec, clock, env } {
+    return run_verify_plan_deadline(repo_dir, plan, 0)
+}
+
+fn exec_verifier_deadline(repo_dir: str, command: str, timeout_ms: i64, deadline_ms: i64) -> Result<(i64, str, str), str> needs { exec, clock } {
+    let remaining = if deadline_ms > 0 { deadline_ms - now_ms() } else { timeout_ms }
+    if remaining <= 0 {
+        return Err("hard_timeout")
+    }
+    let env_map: Map<str, str> = {}
+    let res = exec_run_ex("/bin/sh", ["-c", command], repo_dir, env_map, "", min(timeout_ms, remaining))
+    if deadline_ms > 0 {
+        if now_ms() >= deadline_ms {
+            return Err("hard_timeout")
+        }
+        match res {
+            Err(e) { if e == "timeout" and remaining <= timeout_ms { return Err("hard_timeout") } }
+            Ok(_) {}
+        }
+    }
+    return res
+}
+
+fn run_verify_plan_deadline(repo_dir: str, plan: VerifyPlan, deadline_ms: i64) -> VerifyResult needs { exec, clock, env } {
     let t0 = now_ms()
     let _ = env_get("PATH")
     let cmd_trimmed = plan.command.trim()
@@ -360,12 +386,13 @@ fn run_verify_plan(repo_dir: str, plan: VerifyPlan) -> VerifyResult needs { exec
     } else {
         120000
     }
-    let env_map: Map<str, str> = {}
-    let res = exec_run_ex("/bin/sh", ["-c", cmd_trimmed], repo_dir, env_map, "", timeout)
+    let res = exec_verifier_deadline(repo_dir, cmd_trimmed, timeout, deadline_ms)
     let dur = max(now_ms() - t0, 0)
     match res {
         Err(e) => {
-            let outcome = if looks_like_timeout_err(e) {
+            let outcome = if e == "hard_timeout" {
+                VerifyOutcome.HardTimeout
+            } else if looks_like_timeout_err(e) {
                 VerifyOutcome.TimedOut
             } else {
                 VerifyOutcome.InfraError

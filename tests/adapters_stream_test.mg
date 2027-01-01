@@ -937,3 +937,213 @@ test "D1 Responses SSE validates failure markers on early events and on completi
         }
     }
 }
+
+priv fn gemini_legacy_server(srv: i64, path: str, stream: bool) needs { net } {
+    let signed = r#"{"functionCall": {"name":"read","args":{"path":"sample.txt"}},"thoughtSignature":"signature-fixture=="}"#
+    let thought = r#"{"thought":true,"text":"Checking private context","thought_signature":"thought-fixture=="}"#
+    let first = r#"{"candidates":[{"index":0,"content":{"parts":["# + thought + r#"]}}],"usageMetadata":{"promptTokenCount":1500,"thoughtsTokenCount":850}}"#
+    let last = r#"{"candidates":[{"index":0,"content":{"parts":["# + signed + r#"]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1500,"candidatesTokenCount":25,"totalTokenCount":2375}}"#
+    for i in range(2) {
+        let conn = match http_accept_timeout(srv, 3000).unwrap_or(None) {
+            Some(c) => c
+            None => return
+        }
+        let body = http_req_body(conn)
+        let native = http_req_path(conn) == path and http_req_header(conn, "x-goog-api-key") == "gemini-test-key" and json_valid(body) and body.contains("\"systemInstruction\"") and body.contains("\"maxOutputTokens\":1024") and body.contains("\"functionDeclarations\"")
+        let replay = body.contains("\"role\":\"model\",\"parts\":[" + thought + "," + signed + "]") and body.contains(r#""functionResponse":{"name":"read","response":{"content":"sample body"}}"#)
+        if not native or (i == 1 and not replay) {
+            let _ = http_respond(conn, 400, "application/json", r#"{"error":{"message":"Gemini request or thought signature is missing"}}"#)
+        } else if i == 1 {
+            let _ = http_respond(conn, 200, "application/json", r#"{"candidates":[{"content":{"parts":[{"text":"Done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1500,"candidatesTokenCount":25,"thinkingTokenCount":850}}"#)
+        } else if stream {
+            let _ = http_stream_start(conn, 200, "text/event-stream")
+            let _ = http_stream_write(conn, response_data(first))
+            let _ = http_stream_write(conn, response_data(last))
+            http_stream_end(conn)
+        } else {
+            let combined = last.replace(signed, thought + "," + signed).replace(r#""candidatesTokenCount":25"#, r#""candidatesTokenCount":25,"thoughtsTokenCount":850"#)
+            let _ = http_respond(conn, 200, "application/json", combined)
+        }
+    }
+}
+
+test "Legacy provider uses native Gemini endpoints and replays signed parts on the next turn" with net, async, fake_clock(5000) {
+    for stream in [false, true] {
+        let srv = http_listen("127.0.0.1:0")?
+        defer http_close(srv)
+        let port = http_local_port(srv)?
+        let method = if stream { "streamGenerateContent" } else { "generateContent" }
+        let path = f"/v1beta/models/gemini-2.5-pro:{method}"
+        let url = f"http://127.0.0.1:{port}{path}" + if stream { "?alt=sse" } else { "" }
+        let messages = [make_user_text_message("Read sample.txt")]
+        assert is_openai_endpoint(url)
+        scope {
+            spawn gemini_legacy_server(srv, path, stream)
+            let first = call_provider_ex(url, "gemini-test-key", "gemini-2.5-pro", messages, 1024, 4000)?
+            assert first.provider_name == "google"
+            assert first.was_streamed == stream
+            assert first.assistant_text == ""
+            assert first.usage.output_tokens == 875
+            assert first.continuation.len() == 2
+            assert first.tool_calls.len() == 1
+            let result = make_openai_tool_result_message(first.tool_calls[0].id, "sample body")
+            let second = call_provider_ex(url, "gemini-test-key", "gemini-2.5-pro", [messages[0], first.raw_content_json, result], 1024, 4000)?
+            assert second.assistant_text == "Done"
+            assert second.usage.output_tokens == 875
+        }
+    }
+}
+
+test "Gemini streaming usage is cumulative and unfinished streams do not release tools" {
+    let head = r#"{"candidates":[{"content":{"parts":[{"text":"Done"}]}}],"usageMetadata":{"promptTokenCount":1500,"candidatesTokenCount":15,"thoughtsTokenCount":800}}"#
+    let tail = r#"{"candidates":[{"content":{"parts":[{"text":" now"}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":25,"thoughtsTokenCount":850,"thinkingTokenCount":850,"totalTokenCount":2375}}"#
+    for body in ["[" + head + "," + tail + "]", response_data(head) + response_data(tail)] {
+        let turn = parse_adapter_response_body("gemini", "google", "gemini-2.5-pro", body, 200)?
+        assert turn.was_streamed
+        assert turn.assistant_text == "Done now"
+        assert turn.usage.input_tokens == 1500
+        assert turn.usage.output_tokens == 875
+        assert turn.decode_tps == 4375
+    }
+    let partial = response_data(r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}},"thoughtSignature":"signed"}]}}]}"#)
+    assert parse_adapter_response_body("gemini", "google", "gemini-2.5-pro", partial, 200).is_err()
+    assert parse_adapter_response_body("gemini", "google", "gemini-2.5-pro", partial + responses_wire_event("error", "{}"), 200).is_err()
+}
+
+priv fn timed_responses_server(srv: i64, leading: str, delta: str, completion: str, decode_ms: i64, stream: bool) needs { net, clock } {
+    let conn = match http_accept(srv) {
+        Ok(c) => c
+        Err(_) => return
+    }
+    if not stream {
+        sleep_ms(200)
+        let _ = http_respond(conn, 200, "application/json", completion)
+        return
+    }
+    let _ = http_stream_start(conn, 200, "text/event-stream")
+    let _ = http_stream_write(conn, leading)
+    sleep_ms(120)
+    if decode_ms == 0 {
+        let _ = http_stream_write(conn, delta + response_data(completion))
+    } else {
+        if delta != "" { let _ = http_stream_write(conn, delta) }
+        sleep_ms(decode_ms)
+        let _ = http_stream_write(conn, response_data(completion))
+    }
+    http_stream_end(conn)
+}
+
+priv fn timed_adapter_client(url: str, report: chan<Result<TurnResult, ProviderError>>) needs { net, clock, async } {
+    let route = stream_route("openai_responses", "openai", url)
+    let req = stream_request(true)
+    let payload = build_adapter_request_body(route, req).unwrap_or("")
+    send(report, call_http_adapter(route, req, "", payload, 5000, now_ms()))
+}
+
+priv fn timed_legacy_client(url: str, report: chan<Result<ProviderResponse, ProviderError>>) needs { net, clock, async } {
+    send(report, call_provider_raw_chat(url, "", "gpt-5", "sys", "prompt", 1024, 5000, []))
+}
+
+test "Responses TTFT starts on text, argument, and reasoning deltas" with net, async, fake_clock(6000) {
+    for kind in ["output_text", "function_call_arguments", "reasoning_summary_text"] {
+        let srv = http_listen("127.0.0.1:0")?
+        defer http_close(srv)
+        let port = http_local_port(srv)?
+        let url = f"http://127.0.0.1:{port}/v1/responses"
+        let (added_item, final_item, value) = if kind == "output_text" {
+            (r#"{"type":"message","id":"i","content":[]}"#, r#"{"type":"message","id":"i","content":[{"type":"output_text","text":"ok"}]}"#, "ok")
+        } else if kind == "function_call_arguments" {
+            (r#"{"type":"function_call","id":"i","call_id":"c","name":"read","arguments":""}"#, r#"{"type":"function_call","id":"i","call_id":"c","name":"read","arguments":"{}"}"#, "{}")
+        } else {
+            (r#"{"type":"reasoning","id":"i"}"#, r#"{"type":"reasoning","id":"i","summary":[{"type":"summary_text","text":"summary"}]}"#, "summary")
+        }
+        let added = response_data(r#"{"type":"response.output_item.added","output_index":0,"item":"# + added_item + "}")
+        let delta = responses_wire_event(f"response.{kind}.delta", r#"{"output_index":0,"item_id":"i","delta":"# + json_escape(value) + "}")
+        let completion = r#"{"type":"response.completed","response":{"status":"completed","output":["# + final_item + r#"],"usage":{"output_tokens":240,"output_tokens_details":{"reasoning_tokens":140}}}}"#
+        let report: chan<Result<TurnResult, ProviderError>> = chan(1)
+        scope {
+            spawn timed_responses_server(srv, added, delta, completion, 80, true)
+            spawn timed_adapter_client(url, report)
+        }
+        let turn = recv(report)?
+        assert turn.was_streamed
+        assert turn.ttft_ms >= 100
+        assert turn.total_ms - turn.ttft_ms >= 50
+        assert turn.usage.output_tokens == 240
+        assert turn.decode_tps == 240000 / (turn.total_ms - turn.ttft_ms)
+    }
+}
+
+test "Responses uses total elapsed time for burst and untimed turns in the legacy provider" with net, async, fake_clock(7000) {
+    let item = r#"{"type":"message","id":"i","content":[{"type":"output_text","text":"ok"}]}"#
+    let usage = r#""usage":{"output_tokens":240}"#
+    let json = r#"{"status":"completed","output":["# + item + "]," + usage + "}"
+    let completion = r#"{"type":"response.completed","response":"# + json + "}"
+    let added = response_data(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"i","content":[]}}"#)
+    let delta = response_data(r#"{"type":"response.output_text.delta","output_index":0,"item_id":"i","delta":"ok"}"#)
+    for shape in ["burst", "no_delta", "json"] {
+        let srv = http_listen("127.0.0.1:0")?
+        defer http_close(srv)
+        let port = http_local_port(srv)?
+        let url = f"http://127.0.0.1:{port}/v1/responses"
+        let stream = shape != "json"
+        let wire = if stream { completion } else { json }
+        let generated = if shape == "burst" { delta } else { "" }
+        let decode_after_delta = if shape == "burst" { 0 } else { 80 }
+        let report: chan<Result<ProviderResponse, ProviderError>> = chan(1)
+        scope {
+            spawn timed_responses_server(srv, added, generated, wire, decode_after_delta, stream)
+            spawn timed_legacy_client(url, report)
+        }
+        let turn = recv(report)?
+        let total = turn.total_ms
+        assert turn.was_streamed == stream
+        assert total > 100
+        assert turn.ttft_ms >= 100
+        if shape != "burst" {
+            assert turn.ttft_ms == total
+            assert turn.decode_ms == total
+        } else {
+            let measured_decode = total - turn.ttft_ms
+            assert turn.decode_ms == if measured_decode < 10 { total } else { measured_decode }
+        }
+        assert turn.decode_tps == 240000 / turn.decode_ms
+    }
+}
+
+test "Decode time falls back for untimed and large burst-flushed turns" {
+    assert effective_decode_ms(4096, -1, 200) == 200
+    assert effective_decode_ms(4096, 0, 200) == 200
+    assert effective_decode_ms(64, 9, 101) == 101
+    assert effective_decode_ms(64, 10, 101) == 10
+    assert effective_decode_ms(63, 9, 101) == 9
+    assert effective_decode_ms(64, 9, 100) == 9
+    assert effective_decode_ms(0, -1, 0) == 1
+}
+
+priv fn anthropic_header_server(srv: i64, headers: chan<str>) needs { net, async } {
+    let conn = match http_accept(srv) {
+        Ok(c) => c
+        Err(_) => return
+    }
+    send(headers, http_req_header(conn, "anthropic-beta"))
+    let _ = http_respond(conn, 200, "application/json", r#"{"stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}"#)
+}
+
+test "Anthropic sends prompt caching beta with API keys and OAuth" with net, async, fake_clock(8000) {
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let route = stream_route("anthropic_messages", "anthropic", f"http://127.0.0.1:{port}/v1/messages")
+    let req = stream_request(false)
+    let body = build_adapter_request_body(route, req)?
+    let headers: chan<str> = chan(1)
+    for key in ["sk-ant-api-fixture", "sk-ant-oat-fixture"] {
+        scope {
+            spawn anthropic_header_server(srv, headers)
+            assert call_http_adapter(route, req, key, body, 5000, now_ms())?.assistant_text == "ok"
+        }
+        let expected = if key == "sk-ant-oat-fixture" { "oauth-2025-04-20,prompt-caching-2024-07-31" } else { "prompt-caching-2024-07-31" }
+        assert recv(headers) == expected
+    }
+}

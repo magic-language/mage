@@ -138,6 +138,18 @@ fn compute_decode_tps(output_tokens: i64, decode_ms: i64) -> i64 {
     return output_tokens * 1000 / denom
 }
 
+fn effective_decode_ms(output_tokens: i64, decode_ms: i64, total_ms: i64) -> i64 {
+    if decode_ms < 0 or (decode_ms < 10 and output_tokens >= 64 and total_ms > 100) {
+        return max(total_ms, 1)
+    }
+    return max(decode_ms, 1)
+}
+
+fn adapter_decode_ms(turn: TurnResult) -> i64 {
+    let interval = if turn.was_streamed and turn.ttft_ms < turn.total_ms { turn.total_ms - turn.ttft_ms } else { -1 }
+    return effective_decode_ms(turn.usage.output_tokens, interval, turn.total_ms)
+}
+
 fn stream_error_kind(partial: bool) -> str {
     if partial {
         return "post_gen_fatal"
@@ -712,7 +724,7 @@ fn provider_tool_data(obj: str, key: str, context: str, streaming: bool) -> Resu
     let responses = key == "arguments" and kind == "function_call"
     let chat = key == "arguments" and context == "chat_function"
     let gemini = key == "args" and context == "gemini_call"
-    let mcp = context == "codex_item" and kind == "mcp_tool_call" and (key == "arguments" or key == "input")
+    let mcp = (context == "codex_item" or context == "codex_completed_item") and kind == "mcp_tool_call" and (key == "arguments" or key == "input")
     if not (anth or responses or chat or gemini or mcp) { return Ok(false) }
     if raw != "null" and not raw.starts_with("{") and not ((chat or responses) and raw.starts_with("\"")) {
         return Err("provider: invalid tool argument payload")
@@ -1357,7 +1369,7 @@ fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, 
     let safe_in = clamp(acc.input_tokens, 0, 100000000)
     let safe_out = clamp(acc.output_tokens, 0, 100000000)
     let safe_cr = clamp(acc.cache_read_tokens, 0, 100000000)
-    let safe_dec = if decode_ms > 0 { decode_ms } else { 1 }
+    let safe_dec = effective_decode_ms(safe_out, decode_ms, total_ms)
     let hit_pct = compute_openai_cache_hit_pct(safe_in, safe_cr)
     let tps = compute_decode_tps(safe_out, safe_dec)
     let raw_msg = build_openai_assistant_raw(eff_text, calls)
@@ -1732,7 +1744,7 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
     let safe_out = clamp(acc.output_tokens, 0, 100000000)
     let safe_cr = clamp(acc.cache_read_tokens, 0, 100000000)
     let safe_cw = clamp(acc.cache_write_tokens, 0, 100000000)
-    let safe_dec = if decode_ms > 0 { decode_ms } else { 1 }
+    let safe_dec = effective_decode_ms(safe_out, decode_ms, total_ms)
     let hit_pct = compute_anthropic_cache_hit_pct(safe_in, safe_cr, safe_cw)
     let tps = compute_decode_tps(safe_out, safe_dec)
     return Ok(ProviderResponse(
@@ -1980,16 +1992,26 @@ priv fn is_responses_endpoint(api_url: str) -> bool {
 }
 
 fn is_openai_endpoint(api_url: str) -> bool {
-    return api_url.contains("/chat/completions") or is_responses_endpoint(api_url)
+    return api_url.contains("/chat/completions") or legacy_adapter_protocol(api_url) != ""
 }
 
-priv fn call_legacy_responses(api_url: str, api_key: str, model: str, messages: [str], system_prompt: str, max_tokens: i64, timeout_ms: i64, with_tools: bool) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
+priv fn legacy_adapter_protocol(api_url: str) -> str {
+    if normalize_protocol("", api_url) == "gemini" { return "gemini" }
+    if is_responses_endpoint(api_url) { return "openai_responses" }
+    return ""
+}
+
+priv fn call_legacy_adapter(protocol: str, api_url: str, api_key: str, model: str, messages: [str], system_prompt: str, max_tokens: i64, timeout_ms: i64, with_tools: bool) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
     let t0 = now_ms()
     let timeout = if timeout_ms > 0 { timeout_ms } else { 90000 }
-    let (turn, request_bytes) = call_responses_from_legacy(api_url, api_key, model, messages, system_prompt, max_tokens, timeout, with_tools, t0)?
+    let (turn, request_bytes) = call_adapter_from_legacy(protocol, api_url, api_key, model, messages, system_prompt, max_tokens, timeout, with_tools, t0)?
     let end = now_ms()
     let raw = build_openai_assistant_raw(turn.assistant_text, turn.tool_calls)
-    let history = if turn.continuation.len() == 0 { raw } else { raw[0..raw.len() - 1] + ",\"continuation\":[" + str_join(turn.continuation, ",") + "]}" }
+    let mut continuation_json: [str] = []
+    for entry in turn.continuation {
+        continuation_json.push(if protocol == "gemini" { json_escape(entry) } else { entry })
+    }
+    let history = if continuation_json.len() == 0 { raw } else { raw[0..raw.len() - 1] + ",\"continuation\":[" + str_join(continuation_json, ",") + "]}" }
     return Ok(ProviderResponse(
         stop_reason: turn.stop_reason,
         assistant_text: turn.assistant_text,
@@ -2002,7 +2024,7 @@ priv fn call_legacy_responses(api_url: str, api_key: str, model: str, messages: 
         start_ms: t0,
         end_ms: end,
         ttft_ms: turn.ttft_ms,
-        decode_ms: max(turn.total_ms - turn.ttft_ms, 1),
+        decode_ms: adapter_decode_ms(turn),
         total_ms: turn.total_ms,
         decode_tps: turn.decode_tps,
         cache_hit_pct: turn.cache_hit_pct,
@@ -2152,7 +2174,7 @@ priv fn execute_provider_http(
             let end_ms = now_ms()
             let total_ms = max(end_ms - t0, 1)
             let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
-            let decode_ms = if first_token_ms >= 0 { max(end_ms - first_token_ms, 1) } else { 1 }
+            let decode_ms = if first_token_ms >= 0 { max(end_ms - first_token_ms, 0) } else { -1 }
             let mut resp = match openai_stream_acc_finish(acc, ttft_ms, decode_ms, total_ms) {
                 Ok(r) => r
                 Err(fin_err) => return Err(ProviderError(
@@ -2230,7 +2252,7 @@ priv fn execute_provider_http(
             let end_ms = now_ms()
             let total_ms = max(end_ms - t0, 1)
             let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
-            let decode_ms = if first_token_ms >= 0 { max(end_ms - first_token_ms, 1) } else { 1 }
+            let decode_ms = if first_token_ms >= 0 { max(end_ms - first_token_ms, 0) } else { -1 }
             let mut resp = match anthropic_stream_acc_finish(acc, ttft_ms, decode_ms, total_ms) {
                 Ok(r) => r
                 Err(fin_err) => return Err(ProviderError(
@@ -2310,8 +2332,9 @@ fn call_provider_with_ignore(
     provider_ignore: [str]
 ) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
     let eff_max_tokens = if max_tokens <= 0 { 16384 } else { max_tokens }
-    if is_responses_endpoint(api_url) {
-        return call_legacy_responses(api_url, api_key, model, messages_json, canonical_system_prompt(), eff_max_tokens, timeout_ms, true)
+    let protocol = legacy_adapter_protocol(api_url)
+    if protocol != "" {
+        return call_legacy_adapter(protocol, api_url, api_key, model, messages_json, canonical_system_prompt(), eff_max_tokens, timeout_ms, true)
     }
     let use_openai = is_openai_endpoint(api_url)
     let payload = if use_openai {
@@ -2333,8 +2356,9 @@ fn call_provider_raw_chat(
     provider_ignore: [str]
 ) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
     let eff_max_tokens = if max_tokens <= 0 { 1024 } else { max_tokens }
-    if is_responses_endpoint(api_url) {
-        return call_legacy_responses(api_url, api_key, model, [make_user_text_message(user_prompt)], system_prompt, eff_max_tokens, timeout_ms, false)
+    let protocol = legacy_adapter_protocol(api_url)
+    if protocol != "" {
+        return call_legacy_adapter(protocol, api_url, api_key, model, [make_user_text_message(user_prompt)], system_prompt, eff_max_tokens, timeout_ms, false)
     }
     let use_openai = is_openai_endpoint(api_url)
     let payload = if use_openai {

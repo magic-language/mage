@@ -647,13 +647,17 @@ priv fn missing_usage_charge_record(
     )
 }
 
-fn estimate_worst_case_route_micro_usd(route: ModelRoute, ctx_chars: i64, max_output: i64) -> (i64, bool) {
+fn gemini_generated_tokens(candidate_tokens: i64, thought_tokens: i64) -> i64 {
+    return min(clamp(candidate_tokens, 0, 100000000) + clamp(thought_tokens, 0, 100000000), 100000000)
+}
+
+fn estimate_worst_case_route_micro_usd(route: ModelRoute, ctx_chars: i64, max_generated_tokens: i64) -> (i64, bool) {
     let bmode = parse_billing_mode(route.billing_mode)
     if allows_zero_hold(bmode) {
         return (0, true)
     }
     let safe_chars = clamp(ctx_chars, 0, 100000000)
-    let safe_out = clamp(if max_output <= 0 { 4096 } else { max_output }, 1, 1000000)
+    let safe_out = clamp(if max_generated_tokens <= 0 { 4096 } else { max_generated_tokens }, 1, 1000000)
     let est_in = (safe_chars + 2) / 3 + 256
     let floor_micro = missing_usage_floor_micro_usd()
     if bmode == BillingMode.Unknown {

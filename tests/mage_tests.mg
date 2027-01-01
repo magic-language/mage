@@ -822,8 +822,38 @@ test "team worker prompt includes edit-early guidance" {
         allow_noop: false
     )
     let p = build_worker_task_prompt(t, "magic check src/main.mg")
+    assert p.contains("Run this verification command before submitting:\nmagic check src/main.mg")
     assert p.contains("Start implementing your owned files by turn 3-4 instead of writing scratch probes in /tmp.")
     assert p.contains("Every edit/write on a .mg file automatically runs magic check --json in ~10ms and returns exact compiler errors inline.")
+}
+
+test "run tool returns short stderr and spawn diagnostics in the tool response" with fs, exec, env, fake_clock(1000), async, rand {
+    let dir = f"/tmp/mage_inline_run_{rand_u64()}"
+    let spill = f"{dir}/.mage/spill"
+    fs_mkdir_all(spill)?
+    defer exec_run("rm", ["-rf", "--", dir], "/tmp", 5000)
+    let coord = coordinator_new(10000, 10, 1, 1, 1)?
+    let calls = [
+        ToolCall(id: "exit", name: "run", input_json: r#"{"cmd":"sh","args":["-c","echo short-out; echo short-error >&2; exit 7"]}"#),
+        ToolCall(id: "spawn", name: "run", input_json: r#"{"cmd":"mage-nonexistent-test-program"}"#)
+    ]
+    let outcomes = execute_tool_batch(dir, spill, 1, calls, coord)
+    assert outcomes.len() == 2
+    assert not outcomes[0].ok and outcomes[0].exit_code == 7
+    assert outcomes[0].output.contains("short-out\n--- stderr ---\nshort-error")
+    assert not outcomes[1].ok
+    assert outcomes[1].output.contains("command_failed:")
+    assert outcomes[1].output.contains("cmd=mage-nonexistent-test-program")
+}
+
+test "watchdog does not flag an idle integration waiter but detects an active stall" {
+    let wd = watchdog_new(1000, 2, [], 90000, 180000)
+    watchdog_update_worker(wd, "waiting", "t1", "idle", 2, 1, 100, 1000)
+    watchdog_update_worker(wd, "integrating", "t2", "refinery", 2, 1, 100, 1000)
+    let snap = watchdog_tick_scan(wd, 92000, 200)
+    assert snap.new_alerts.len() == 1
+    assert snap.new_alerts[0].alert_type == "worker_stalled"
+    assert snap.new_alerts[0].worker_id == "integrating"
 }
 
 test "auto-tracked MVCC revisions: preload, read, write/edit without expected_rev, unread rejection, and external stale_revision" with fs, rand, exec, env, fake_clock(1000), async {
