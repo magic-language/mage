@@ -1768,7 +1768,22 @@ priv fn dispatch_mutating_tool(
 
     if tc.name == "job_status" {
         let jid = parse_json_str_or(tc.input_json, "job_id", "")
-        let jres = job_status(mut job_reg, jid)
+        let req_wait = clamp(parse_json_i64_or(tc.input_json, "wait_ms", 0), 0, 30000)
+        let mut jres = job_status(mut job_reg, jid)
+        if req_wait > 0 {
+            let wait_until = now_ms() + req_wait
+            while now_ms() < wait_until and not deadline_expired(hard_deadline_ms) {
+                let still_running = match jres {
+                    Ok(j) => job_status_str(j.status) == "running",
+                    Err(_) => false,
+                }
+                if not still_running {
+                    break
+                }
+                sleep_ms(200)
+                jres = job_status(mut job_reg, jid)
+            }
+        }
         let t1 = now_ms()
         return match jres {
             Ok(j) => ToolExecOutcome(
@@ -12212,7 +12227,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.6.5 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.6.6 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -12331,7 +12346,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.6.5 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.6.6 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

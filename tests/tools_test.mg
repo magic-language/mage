@@ -1128,6 +1128,10 @@ test "progress_guard never blocks polyglot verification or verify scripts" {
     assert is_verification_run_cmd("cargo", ["test"])
     assert is_verification_run_cmd("pytest", [])
     assert is_verification_run_cmd("go", ["test", "./..."])
+    assert is_verification_run_cmd("RUSTFLAGS=-Dwarnings taskset -c 3 cargo test --release", [])
+    assert is_verification_run_cmd("MAGIC_BENCH_STRICT=1 cargo build --release && git diff --check", [])
+    assert is_verification_run_cmd("env FOO=1 timeout 30 magic build --release src/main.mg && git status", [])
+    assert not is_verification_run_cmd("cargo test && cat src/main.mg", [])
     assert not is_verification_run_cmd("cat", ["src/main.mg"])
 }
 

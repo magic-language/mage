@@ -227,43 +227,63 @@ priv fn lg_split_ws(s: str) -> [str] {
     return out
 }
 
-fn is_verification_run_cmd(cmd: str, args: [str]) -> bool {
-    let raw_cmd = cmd.trim()
-    if raw_cmd == "" or lg_has_shell_chaining(raw_cmd) {
+priv fn lg_is_env_assign(tok: str) -> bool {
+    let eq = tok.find("=")
+    if eq <= 0 {
         return false
     }
-    for a in args {
-        if lg_has_shell_chaining(a) {
+    let mut i: i64 = 0
+    while i < eq {
+        let b = tok.byte_at(i)
+        let ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95
+        if not ok {
             return false
         }
+        i += 1
     }
-    let mut toks: [str] = []
-    if args.len() == 0 {
-        toks = lg_split_ws(raw_cmd)
-    } else {
-        let head = lg_split_ws(raw_cmd)
-        for h in head {
-            toks.push(h)
-        }
-        for a in args {
-            let ta = a.trim()
-            if ta != "" {
-                toks.push(ta)
-            }
-        }
+    return true
+}
+
+priv fn lg_is_single_verify_cmd(raw_seg: str) -> bool {
+    let seg = raw_seg.trim()
+    if seg == "" or lg_has_shell_chaining(seg) {
+        return false
     }
+    let toks = lg_split_ws(seg)
     if toks.len() == 0 {
         return false
     }
     let mut idx: i64 = 0
-    if lg_basename(toks[idx]).to_lower() == "timeout" {
-        idx += 1
-        while idx < toks.len() and toks[idx].starts_with("-") {
+    while idx < toks.len() {
+        let base = lg_basename(toks[idx]).to_lower()
+        if lg_is_env_assign(toks[idx]) {
             idx += 1
+            continue
         }
-        if idx < toks.len() {
+        if base == "env" {
             idx += 1
+            continue
         }
+        if base == "timeout" {
+            idx += 1
+            while idx < toks.len() and toks[idx].starts_with("-") {
+                idx += 1
+            }
+            if idx < toks.len() {
+                idx += 1
+            }
+            continue
+        }
+        if base == "taskset" {
+            idx += 1
+            if idx < toks.len() and toks[idx] == "-c" {
+                idx += 2
+            } else if idx < toks.len() {
+                idx += 1
+            }
+            continue
+        }
+        break
     }
     if idx >= toks.len() {
         return false
@@ -272,10 +292,13 @@ fn is_verification_run_cmd(cmd: str, args: [str]) -> bool {
     let sub1 = if idx + 1 < toks.len() { toks[idx + 1].to_lower() } else { "" }
     let sub2 = if idx + 2 < toks.len() { toks[idx + 2].to_lower() } else { "" }
     if exe == "magic" {
-        return sub1 == "test" or sub1 == "check" or sub1 == "sim"
+        return sub1 == "test" or sub1 == "check" or sub1 == "sim" or sub1 == "build" or sub1 == "fmt"
     }
     if exe == "cargo" {
-        return sub1 == "test" or sub1 == "check" or sub1 == "clippy"
+        return sub1 == "test" or sub1 == "check" or sub1 == "clippy" or sub1 == "build"
+    }
+    if exe == "git" {
+        return sub1 == "status" or sub1 == "diff" or sub1 == "log" or sub1 == "show"
     }
     if exe == "pytest" or exe == "vitest" or exe == "jest" or exe == "ctest" {
         return true
@@ -284,7 +307,7 @@ fn is_verification_run_cmd(cmd: str, args: [str]) -> bool {
         return sub1 == "-m" and (sub2 == "pytest" or sub2 == "unittest")
     }
     if exe == "go" {
-        return sub1 == "test" or sub1 == "vet"
+        return sub1 == "test" or sub1 == "vet" or sub1 == "build"
     }
     if exe == "npm" or exe == "pnpm" or exe == "yarn" or exe == "bun" {
         return sub1 == "test"
@@ -299,6 +322,44 @@ fn is_verification_run_cmd(cmd: str, args: [str]) -> bool {
         return true
     }
     return false
+}
+
+fn is_verification_run_cmd(cmd: str, args: [str]) -> bool {
+    let raw_cmd = cmd.trim()
+    if raw_cmd == "" {
+        return false
+    }
+    if args.len() > 0 {
+        if lg_has_shell_chaining(raw_cmd) {
+            return false
+        }
+        let mut sb = StrBuf.new(raw_cmd.len() + 32)
+        sb.push(raw_cmd)
+        for a in args {
+            if lg_has_shell_chaining(a) {
+                return false
+            }
+            let ta = a.trim()
+            if ta != "" {
+                sb.push(" ")
+                sb.push(ta)
+            }
+        }
+        return lg_is_single_verify_cmd(sb.to_str())
+    }
+    if not raw_cmd.contains("&&") {
+        return lg_is_single_verify_cmd(raw_cmd)
+    }
+    let parts = raw_cmd.split("&&")
+    if parts.len() == 0 {
+        return false
+    }
+    for p in parts {
+        if not lg_is_single_verify_cmd(p) {
+            return false
+        }
+    }
+    return true
 }
 
 fn classify_repeat_count(prior_matches: i64) -> i64 {
