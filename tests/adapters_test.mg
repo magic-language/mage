@@ -1177,3 +1177,31 @@ test "D1 JSON validates nested events, native reasons, and CLI stream and schema
         }
     }
 }
+
+test "v0520 D1 JSON validates incomplete_details, shadowed IDs, nested stops, CLI boundaries, and Gemini" {
+    let call = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{}"}"#
+    assert parse_adapter_response_body("openai_responses", "openai", "model", r#"{"status":"completed","incomplete_details":null,"output":["# + call + "]}", 100)?.tool_calls.len() == 1
+    assert parse_adapter_response_body("openai_responses", "openai", "model", r#"{"status":"completed","incomplete_details":{"reason":"content_filter"},"output":["# + call + "]}", 100).is_err()
+    let dup_chat = r#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"c","call_id":"a","function":{"name":"write","arguments":"{}"}},{"id":"c","call_id":"b","function":{"name":"write","arguments":"{}"}}]}}]}"#
+    assert parse_adapter_response_body("openai_chat", "openai", "model", dup_chat, 100).is_err()
+    let dup_anth = r#"{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"c","call_id":"a","name":"write","input":{}},{"type":"tool_use","id":"c","call_id":"b","name":"write","input":{}}]}"#
+    assert parse_adapter_response_body("anthropic_messages", "anthropic", "model", dup_anth, 100).is_err()
+    let missing_chat = r#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"c","function":{"name":"write","arguments":"{}"}},{"id":"c"}]}}]}"#
+    assert parse_adapter_response_body("openai_chat", "openai", "model", missing_chat, 100).is_err()
+    let nested_filter = r#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"c","function":{"name":"write","arguments":"{}"}}],"extra":{"choices":[{"finish_reason":"content_filter"}]}}}]}"#
+    assert parse_adapter_response_body("openai_chat", "openai", "model", nested_filter, 100).is_err()
+    let nested_refusal = r#"{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"c","name":"write","input":{}}],"extra":{"stop_reason":"refusal"}}"#
+    assert parse_adapter_response_body("anthropic_messages", "anthropic", "model", nested_refusal, 100).is_err()
+    let schema = r#"{"type":"object","properties":{"status":{"type":"string"}}}"#
+    for provider in ["generic", "agy"] {
+        assert parse_adapter_response_body("cli_bridge", provider, "model", r#"{"summary":"ok","records":[{"schema":"# + schema + "}]}" , 100)?.assistant_text == "ok"
+        assert parse_adapter_response_body("cli_bridge", provider, "model", r#"{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}],"tools":[{"type":"function","function":{"name":"f","parameters":"# + schema + "}}]}", 100)?.assistant_text == "ok"
+        assert parse_adapter_response_body("cli_bridge", provider, "model", r#"{"summary":"ok","events":[{"type":"function_call","name":"write","arguments":[{"type":"command.completed","exit_code":1}]}]}"#, 100).is_err()
+        assert parse_adapter_response_body("cli_bridge", provider, "model", r#"{"summary":"ok","input":[{"type":"turn.completed","turn":{"status":"failed"}}]}"#, 100).is_err()
+        assert parse_adapter_response_body("cli_bridge", provider, "model", r#"{"summary":"ok","response":{"status":"completed","incomplete_details":{"reason":"content_filter"}}}"#, 100).is_err()
+    }
+    let gem_dup = r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"id":"c","name":"write","args":{"path":"a"}}},{"functionCall":{"id":"c","name":"write","args":{"path":"b"}}}]}}]}"#
+    assert parse_adapter_response_body("gemini", "google", "model", gem_dup, 100).is_err()
+    let gem_block = r#"{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"id":"c","name":"write","args":{"path":"a"}}}]}}]}"#
+    assert parse_adapter_response_body("gemini", "google", "model", gem_block, 100).is_err()
+}

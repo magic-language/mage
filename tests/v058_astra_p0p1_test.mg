@@ -213,7 +213,7 @@ priv fn check_deadline_delegate(preserve: bool, setup_timeout: bool) -> Result<i
 priv fn assert_setup_preservation(repo: str, marker: str, out: str) -> Result<void, str> needs { fs, exec } {
     let path = fs_read_text(marker)?.trim()
     let branch = deadline_test_git(path, ["symbolic-ref", "--short", "HEAD"])?
-    assert worktree_registered_here(repo, path, branch)
+    assert worktree_registration(repo, path, branch) == "match"
     let note = f"[preserved branch={branch} worktree={path}]"
     if not out.contains(note) { return Err(f"missing {note}: {out}") }
     let _ = exec_run("rm", ["-r", "--", path], "/tmp", 5000)?
@@ -479,14 +479,18 @@ priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec
     let cleanup_failure = scenario == "cleanup_failure" or scenario == "cleanup_stranded"
     let status_writer = scenario == "status_writer"
     let uncertain = scenario == "uncertain"
-    let timeout = if cleanup_timeout { "6" } else if uncertain { "4" } else if preserve or cleanup_failure or status_writer or scenario == "dirfd" { "10" } else { "2" }
+    let integration_timeout = scenario == "integration_timeout"
+    let switched = scenario == "switched"
+    let timeout = if cleanup_timeout { "6" } else if uncertain or integration_timeout { "4" } else if preserve or cleanup_failure or status_writer or switched or scenario == "dirfd" { "10" } else { "2" }
     let mut vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": timeout}
     if uncertain {
         install_uncertain_promotion_hook(dir, marker, true)?
     } else if preserve {
         install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_repair_*|/tmp/mage_wt_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user; echo checkout-owned > .mage/worktree_owner.json;; esac")?
-    } else if cleanup_timeout or cleanup_failure or status_writer or scenario == "dirfd" {
-        let cmd = if cleanup_failure { "rm" } else if scenario == "dirfd" { "mv" } else { "git" }
+    } else if integration_timeout {
+        install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo draft > draft.txt; exec sleep 12;; esac")?
+    } else if cleanup_timeout or cleanup_failure or status_writer or switched or scenario == "dirfd" {
+        let cmd = if cleanup_failure { "rmdir" } else if scenario == "dirfd" { "mv" } else { "git" }
         let shim = f"{scratch}/{cmd}"
         if cleanup_failure {
             let move_script = f"export marker={marker}" + r#"
@@ -513,6 +517,17 @@ case "$5:$6" in /tmp/mage_wt_*.cleanup_*:*/.mage_rm_*/item_*)
 esac
 exec /usr/bin/mv "$@"
 "#
+        } else if switched {
+            f"export marker={marker}" + r#"
+if [ "$1:$2" = worktree:lock ]; then
+    /usr/bin/git "$@" || exit $?
+    for path do :; done
+    /usr/bin/git -C "$path" switch -q -c unrelated || exit $?
+    printf '%s\n' "$path" > "$marker"
+    exit 0
+fi
+exec /usr/bin/git "$@"
+"#
         } else if cleanup_timeout {
             f"case \"$PWD:$*\" in /tmp/mage_wt_*.cleanup_*:'ls-files -v -z') pwd > {marker}; sleep 20; touch {finished};; esac\nexec /usr/bin/git \"$@\"\n"
         } else if status_writer {
@@ -536,14 +551,13 @@ exec /usr/bin/git "$@"
 "#
         } else {
             f"export marker={marker} scenario={scenario}" + r#"
-case "$4" in /tmp/mage_wt_*/.mage_rm_*/item_*)
+case "$2" in /tmp/mage_wt_*/.mage_rm_*/item_*)
     q=$(cat -- "$marker") || exit 1
-    [ "${q%/*}" = "${4%/.mage_rm_*/item_*}" ] || exit 1
-    /usr/bin/rm -f -- "$4/.mage/worktree_owner.json"
+    [ "${q%/*}" = "${2%/.mage_rm_*/item_*}" ] || exit 1
     if [ "$scenario" = cleanup_stranded ]; then mkdir -- "${q%.cleanup_*}"; fi
     exit 1;;
 esac
-exec /usr/bin/rm "$@"
+exec /usr/bin/rmdir "$@"
 "#
         }
         fs_write_text(shim, "#!/bin/sh\n" + script)?
@@ -613,10 +627,14 @@ exec /usr/bin/rm "$@"
         let suffix = quarantine.find(".cleanup_")
         assert suffix > 0
         let original = quarantine[..suffix]
-        let stranded = cleanup_timeout or scenario == "cleanup_stranded"
+        let stranded = scenario == "cleanup_stranded"
         let path = if stranded { quarantine } else { original }
         let other = if stranded { original } else { quarantine }
-        assert out.contains(f"worktree={path}]")
+        if stranded {
+            assert out.contains(f"recovery_directory={path}]")
+        } else {
+            assert out.contains(f"worktree={path}]")
+        }
         assert out.contains(f"\"preserved_worktree\":{json_escape(path)}")
         assert not out.contains(f"worktree={other}]")
         assert not fs_exists(f"{other}/val.txt")?

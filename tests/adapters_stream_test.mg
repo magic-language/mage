@@ -768,3 +768,36 @@ test "D1 Chat and Anthropic live streams reject index, ID, reason, and input con
     assert call_provider_wire(proto, begin + chunk + close + finish).is_err()
     assert call_provider_wire(proto, begin + close + (begin + close).replace(r#""index":0"#, r#""index":1"#) + finish).is_err()
 }
+
+test "v0520 D1 SSE validates object arguments, native reason transitions, refusal empty data, and arrival order" with net, fake_clock(4300), async {
+    let done = response_data("[DONE]")
+    let obj_frame = response_data(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"write","arguments":{"path":"a"}}}]},"finish_reason":"tool_calls"}]}"#)
+    let obj_parsed = call_provider_wire("openai_chat", obj_frame + done)?
+    assert obj_parsed.tool_calls.len() == 1 and obj_parsed.tool_calls[0].input_json == r#"{"path":"a"}"#
+    let str_frame = response_data(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"write","arguments":"{\"path\":\"a\"}"}}]}}]}"#)
+    assert call_provider_wire("openai_chat", str_frame + obj_frame + done).is_err()
+    let unnamed_frame = response_data(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"write","arguments":"{}"}},{"index":1,"id":"c"}]},"finish_reason":"tool_calls"}]}"#)
+    assert call_provider_wire("openai_chat", unnamed_frame + done).is_err()
+    let n1 = response_data(r#"{"choices":[{"delta":{"content":"hi"},"native_finish_reason":"stop"}]}"#)
+    let n2 = response_data(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"write","arguments":"{}"}}]},"finish_reason":"tool_calls","native_finish_reason":"tool_calls"}]}"#)
+    assert call_provider_wire("openrouter", n1 + n2 + done).is_err()
+    let call = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{}"}"#
+    let msg = r#"{"type":"message","id":"m","content":[{"type":"output_text","text":"ok"}]}"#
+    let complete = response_completion_data(call + "," + msg)
+    let d_o = response_data(r#"{"type":"response.output_text.delta","output_index":1,"item_id":"m","content_index":0,"delta":"o"}"#)
+    let snap_o = response_data(r#"{"type":"response.content_part.added","output_index":1,"item_id":"m","content_index":0,"part":{"type":"output_text","text":"o"}}"#)
+    let snap_ok = response_data(r#"{"type":"response.content_part.added","output_index":1,"item_id":"m","content_index":0,"part":{"type":"output_text","text":"ok"}}"#)
+    let d_k = response_data(r#"{"type":"response.output_text.delta","output_index":1,"item_id":"m","content_index":0,"delta":"k"}"#)
+    let text_done = response_data(r#"{"type":"response.output_text.done","output_index":1,"item_id":"m","content_index":0,"text":"o"}"#)
+    assert call_responses_wire(d_o + snap_o + d_k + complete)?.assistant_text == "ok"
+    assert parse_adapter_response_body("openai_responses", "openai", "model", d_o + snap_o + d_k + complete, 100)?.assistant_text == "ok"
+    let empty_refusal = "event: response.refusal.done\ndata:\n\n"
+    let incomplete_sse = complete.replace(r#""status":"completed""#, r#""status":"completed","incomplete_details":{"reason":"max_output_tokens"}"#)
+    let arg_init = response_data(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{"}}"#)
+    let arg_dup = response_data(r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"i","delta":"{"}"#)
+    let arg_end = response_data(r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"i","delta":"}"}"#)
+    for bad_wire in [empty_refusal + complete, incomplete_sse, snap_ok + snap_o + complete, d_o + text_done + d_k + complete, arg_init + arg_dup + arg_end + complete] {
+        assert parse_adapter_response_body("openai_responses", "openai", "model", bad_wire, 100).is_err()
+        assert call_responses_wire(bad_wire).is_err()
+    }
+}

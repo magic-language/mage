@@ -50,8 +50,10 @@ test "complexity: openai_stream_acc stores O(n) fragments without quadratic conc
     let _ = openai_stream_acc_feed(mut acc_large, tail)
     let _ = openai_stream_acc_feed(mut acc_small, "[DONE]")
     let _ = openai_stream_acc_feed(mut acc_large, "[DONE]")
-    assert acc_small.tc_arg_parts[0].len() == 102
-    assert acc_large.tc_arg_parts[0].len() == 2002
+    let small_parts = match acc_small.calls.get(0) { Some(c) => c.argument_parts.len(), None => 0 }
+    let large_parts = match acc_large.calls.get(0) { Some(c) => c.argument_parts.len(), None => 0 }
+    assert small_parts == 102
+    assert large_parts == 2002
     let r_small = openai_stream_acc_finish(acc_small, 1, 2, 3)?
     let r_large = openai_stream_acc_finish(acc_large, 1, 2, 3)?
     assert r_small.tool_calls[0].input_json.len() == 8 + 400

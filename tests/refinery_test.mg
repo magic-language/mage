@@ -1012,7 +1012,8 @@ test "vault rmdir failure restores a late draft at its original path" with fs, e
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
         t_run_refinery_shim(name, "chmod", r#"
 case "$1:$3" in
-  u+w:/tmp/.mage_rm_*/item_*/nested/deep)
+  u+w:/tmp/.mage_rm_*/item_*)
+    case ${3%/*} in */.mage_rm_*/item_*) exec "$MAGE_REFINERY_REAL_COMMAND" "$@";; esac
     "$MAGE_REFINERY_REAL_COMMAND" "$@" || exit $?
     printf 'saved from local editor\n' > "$3/draft.txt" || exit $?
     exit 0;;
@@ -1027,9 +1028,11 @@ esac
         defer t_shell("/tmp", "rm -rf -- \"$1\"", [iw.worktree_path])
         let note = cleanup_integration_worktree(iw)?
         assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
+        assert fs_read_text(f"{iw.worktree_path}/val.txt")? == "original\n"
+        assert fs_read_text(f"{iw.worktree_path}/nested/deep/other.txt")? == "nested data\n"
         assert note.contains("quarantine_rmdir_failed")
         assert note.contains("Directory not empty")
-        let draft = "nested/deep/draft.txt"
+        let draft = "draft.txt"
         assert fs_read_text(f"{iw.worktree_path}/{draft}")? == "saved from local editor\n"
         let _ = t_shell(iw.worktree_path, "test \"$(stat -c %h -- \"$1\")\" = 1 && test -w \"$1\" && test -w nested/deep && test -w . && test -w .git", [draft])?
         assert tgit_ok(iw.worktree_path, ["rev-parse", "HEAD"], 10000)? == iw.base_sha
@@ -1082,8 +1085,8 @@ esac
         let detail = match result { Ok(_) => "unexpected success"; Err(e) => e }
         assert detail.contains("git worktree add failed")
         assert not detail.contains("[preserved")
-        assert worktree_registered_here(dir, path, "unrelated")
-        assert not worktree_registered_here(dir, path, "master")
+        assert worktree_registration(dir, path, "unrelated") == "match"
+        assert worktree_registration(dir, path, "master") == "mismatch"
         assert tgit_ok(path, ["symbolic-ref", "--short", "HEAD"], 1000)? == "unrelated"
         assert fs_read_text(f"{path}/base.txt")? == "base\n"
     }
@@ -1475,5 +1478,71 @@ esac
         fs_write_text(f"{dir}/{parked}/base.txt", "editable\n")?
         fs_write_text(f"{dir}/{parked}/new.txt", "editable\n")?
         let _ = t_shell("/tmp", "rm -rf -- \"$1\"", [dir])?
+    }
+}
+
+test "vault restores the exact replacement installed after the first stat" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "vault restores the exact replacement installed after the first stat"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "stat", r#"
+case "$4" in /tmp/.mage_rm_*/item_*/val.txt)
+    "$MAGE_REFINERY_REAL_COMMAND" "$@" || exit $?
+    printf 'atomic save\n' > "$4.tmp" || exit $?
+    mv -T -- "$4.tmp" "$4" || exit $?
+    "$MAGE_REFINERY_REAL_COMMAND" -c '%D:%i:%h' -- "$4" > .git/saved-inode || exit $?
+    printf '%s\n' "$4" > .git/vault-entry
+    exit 0;;
+esac
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_post_stat_{rand_u64()}"
+        init_test_repo(dir)?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+        t_commit_cleanup_files(dir)?
+        let iw = create_integration_worktree(dir, "master", "post_stat")?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [iw.worktree_path])
+        let note = cleanup_integration_worktree(iw)?
+        assert note.contains("quarantine_entry_inode_mismatch_after_move")
+        assert note.contains(iw.worktree_path)
+        assert not note.contains("quarantine_rollback_incomplete")
+        let restored = t_shell(iw.worktree_path, "stat -c '%D:%i:%h' -- val.txt", [])?
+        assert restored.trim() == fs_read_text(f"{dir}/.git/saved-inode")?.trim()
+        assert restored.trim().ends_with(":1")
+        assert fs_read_text(f"{iw.worktree_path}/val.txt")? == "atomic save\n"
+        assert fs_read_text(f"{iw.worktree_path}/nested/deep/other.txt")? == "nested data\n"
+        assert tgit_ok(iw.worktree_path, ["rev-parse", "HEAD"], 1000)? == iw.base_sha
+        let saved = fs_read_text(f"{dir}/.git/vault-entry")?.trim()
+        let item = saved[..saved.len() - 8]
+        assert not fs_exists(item)?
+        let _ = t_shell(dir, "test ! -e \"${1%/*}\"", [item])?
+    }
+}
+
+test "registration timeout reports exact candidate paths without ownership" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "registration timeout reports exact candidate paths without ownership"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "git", r#"
+if [ "$1:$2" = worktree:list ] && [ -f .git/delay-list ]; then
+    sleep 1
+fi
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_registration_{rand_u64()}"
+        init_test_repo(dir)?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+        let iw = create_integration_worktree(dir, "master", "slow_registration")?
+        let path = iw.worktree_path
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [path])
+        assert worktree_registration(dir, path, iw.temp_branch) == "match"
+        assert worktree_registration(dir, path, "master") == "mismatch"
+        assert integration_setup_failure_note(dir, path, "master") == ""
+        fs_write_text(f"{dir}/.git/delay-list", "delay")?
+        assert worktree_registration(dir, path, iw.temp_branch) == "inconclusive"
+        assert worktree_setup_failure_note(dir, path, iw.temp_branch) == f"[unverified worktree={path}] (registration inconclusive)"
+        let expected = f"[unverified integration_worktree={path}] (registration inconclusive)"
+        assert integration_setup_failure_note(dir, path, iw.temp_branch) == expected
+        assert cleanup_integration_worktree(iw)? == expected
+        assert tgit_ok(path, ["rev-parse", "HEAD"], 1000)? == iw.base_sha
+        assert fs_read_text(f"{path}/base.txt")? == "base\n"
     }
 }

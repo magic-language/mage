@@ -712,6 +712,9 @@ priv fn has_uncompleted_status(body: str) -> bool {
 }
 
 priv fn validate_responses_status(body: str, required: bool) -> Result<void, str> {
+    if j_raw_or(body, "incomplete_details", "null") != "null" {
+        return Err("adapters: responses incomplete_details indicates non-completion")
+    }
     if has_uncompleted_status(body) or (required and j_str_or(body, "status", "") != "completed") {
         return Err("adapters: responses status must be completed")
     }
@@ -777,12 +780,20 @@ struct ResponsesItem {
     finalized: bool
 }
 
-struct ResponsesDelta {
+struct ResponsesUpdate {
     id: str,
     index: i64,
     call_id: str,
+    anonymous: i64,
     content_index: i64,
-    value: str
+    value: str,
+    delta: bool,
+    done: bool
+}
+
+struct ResponsesProgress {
+    value: str,
+    done: bool
 }
 
 struct ResponsesItems {
@@ -791,14 +802,15 @@ struct ResponsesItems {
     ids: Map<str, i64>,
     indices: Map<i64, i64>,
     call_ids: Map<str, i64>,
-    deltas: [ResponsesDelta],
+    updates: [ResponsesUpdate],
+    anonymous_slots: [i64],
     response_id: str,
     saw_done_marker: bool,
     saw_refusal: bool
 }
 
 priv fn responses_items_new() -> ResponsesItems {
-    return ResponsesItems(items: [], anonymous_items: [], ids: {}, indices: {}, call_ids: {}, deltas: [], response_id: "", saw_done_marker: false, saw_refusal: false)
+    return ResponsesItems(items: [], anonymous_items: [], ids: {}, indices: {}, call_ids: {}, updates: [], anonymous_slots: [], response_id: "", saw_done_marker: false, saw_refusal: false)
 }
 
 priv fn responses_index(obj: str, key: str, fallback: i64) -> Result<i64, str> {
@@ -914,7 +926,19 @@ priv fn responses_merge_item(a: ResponsesItem, b: ResponsesItem) -> Result<Respo
 }
 
 priv fn responses_track_item(mut state: ResponsesItems, record: ResponsesItem) -> Result<void, str> {
-    if record.id == "" and record.index < 0 and record.call_id == "" {
+    let unidentified = record.id == "" and record.index < 0 and record.call_id == ""
+    let anonymous = if unidentified { state.anonymous_items.len() } else { -1 }
+    for part in record.parts {
+        if part.text.starts_with("s:") and (part.kind == "output_text" or part.kind == "text" or part.kind == "") {
+            state.updates.push(ResponsesUpdate(id: record.id, index: record.index, call_id: record.call_id, anonymous: anonymous, content_index: part.index, value: part.text[2..], delta: false, done: not part.partial))
+        }
+    }
+    let args = if record.arguments == "" { record.initial_arguments } else { record.arguments }
+    if record.kind == "function_call" and args != "" {
+        let value = if args.starts_with("s:") { args[2..] } else { args }
+        state.updates.push(ResponsesUpdate(id: record.id, index: record.index, call_id: record.call_id, anonymous: anonymous, content_index: -1, value: value, delta: false, done: record.arguments != ""))
+    }
+    if unidentified {
         if record.kind == "" or record.kind == "function_call" {
             return Err("adapters: responses output item event has no identity")
         }
@@ -958,14 +982,15 @@ priv fn responses_text_part(item: ResponsesItem, index: i64) -> str {
     return ""
 }
 
-priv fn responses_delta_slot(state: ResponsesItems, delta: ResponsesDelta) -> Result<i64, str> {
-    if delta.id != "" { return Ok(state.ids.get(delta.id).unwrap_or(-1)) }
-    if delta.index >= 0 { return Ok(state.indices.get(delta.index).unwrap_or(-1)) }
-    if delta.call_id != "" { return Ok(state.call_ids.get(delta.call_id).unwrap_or(-1)) }
+priv fn responses_update_slot(state: ResponsesItems, update: ResponsesUpdate) -> Result<i64, str> {
+    if update.anonymous >= 0 { return Ok(state.anonymous_slots[update.anonymous]) }
+    if update.id != "" { return Ok(state.ids.get(update.id).unwrap_or(-1)) }
+    if update.index >= 0 { return Ok(state.indices.get(update.index).unwrap_or(-1)) }
+    if update.call_id != "" { return Ok(state.call_ids.get(update.call_id).unwrap_or(-1)) }
     let mut match_slot = -1
     for slot in range(0, state.items.len()) {
         let item = state.items[slot]
-        if item.index >= 0 and state.indices.get(item.index).unwrap_or(-1) == slot and responses_text_part(item, delta.content_index) != "" {
+        if item.index >= 0 and state.indices.get(item.index).unwrap_or(-1) == slot and responses_text_part(item, update.content_index) != "" {
             if match_slot >= 0 { return Err("adapters: ambiguous responses text delta") }
             match_slot = slot
         }
@@ -973,44 +998,24 @@ priv fn responses_delta_slot(state: ResponsesItems, delta: ResponsesDelta) -> Re
     return Ok(match_slot)
 }
 
-priv fn responses_check_deltas(state: ResponsesItems) -> Result<void, str> {
-    let mut grouped: Map<str, [str]> = {}
-    for delta in state.deltas {
-        let slot = responses_delta_slot(state, delta)?
-        if slot < 0 { return Err("adapters: responses delta missing from completion") }
-        let key = f"{slot}:{delta.content_index}"
-        let mut fragments = grouped.get(key).unwrap_or([])
-        fragments.push(delta.value)
-        grouped.set(key, fragments)
-    }
-    for slot in range(0, state.items.len()) {
+priv fn responses_check_updates(state: ResponsesItems) -> Result<void, str> {
+    let mut progress: Map<str, ResponsesProgress> = {}
+    for update in state.updates {
+        let slot = responses_update_slot(state, update)?
+        if slot < 0 { return Err("adapters: responses stream data missing from completion") }
         let item = state.items[slot]
-        match grouped.get(f"{slot}:-1") {
-            Some(fragments) {
-                let streamed = str_join(fragments, "")
-                let arguments = if item.arguments.starts_with("s:") { item.arguments[2..] } else { item.arguments }
-                if not arguments.starts_with(streamed) and not (item.initial_arguments != "" and arguments.starts_with(item.initial_arguments + streamed)) {
-                    return Err("adapters: conflicting responses streamed arguments")
-                }
-            }
-            None {}
+        let final_value = if update.content_index < 0 { item.arguments } else { responses_text_part(item, update.content_index) }
+        if final_value == "" { return Err("adapters: responses stream data missing from completion") }
+        let final_text = if final_value.starts_with("s:") { final_value[2..] } else { final_value }
+        let key = f"{slot}:{update.content_index}"
+        let prior = progress.get(key).unwrap_or(ResponsesProgress(value: "", done: false))
+        if update.delta and prior.done { return Err("adapters: responses delta after done") }
+        let value = if update.delta { prior.value + update.value } else { update.value }
+        if not value.starts_with(prior.value) or (prior.done and value != prior.value) or not final_text.starts_with(value) or (update.done and value != final_text) {
+            return Err("adapters: conflicting responses stream data")
         }
-        for part in item.parts {
-            match grouped.get(f"{slot}:{part.index}") {
-                Some(fragments) {
-                    let streamed = str_join(fragments, "")
-                    let text = responses_text_part(item, part.index)
-                    if not text.starts_with("s:" + part.initial_text + streamed) {
-                        return Err("adapters: conflicting responses streamed text")
-                    }
-                    grouped.remove(f"{slot}:{part.index}")
-                }
-                None {}
-            }
-        }
-        grouped.remove(f"{slot}:-1")
+        progress.set(key, ResponsesProgress(value: value, done: prior.done or update.done))
     }
-    if grouped.len() > 0 { return Err("adapters: responses text delta missing from completion") }
     return Ok()
 }
 
@@ -1033,6 +1038,7 @@ priv fn responses_reconcile_anonymous_items(mut state: ResponsesItems) -> Result
         }
         if target < 0 { return Err("adapters: responses output item missing from completion") }
         state.items[target] = merged
+        state.anonymous_slots.push(target)
     }
     return Ok()
 }
@@ -1079,7 +1085,7 @@ priv fn responses_reconcile_event(mut state: ResponsesItems, envelope: str, even
         }
         if state.saw_refusal { return Err("adapters: responses stream contains a refusal") }
         responses_reconcile_anonymous_items(mut state)?
-        return responses_check_deltas(state)
+        return responses_check_updates(state)
     }
     let event_type = j_str_or(envelope, "type", "")
     let kind = if event_type == "" { event_name } else { event_type }
@@ -1131,7 +1137,7 @@ priv fn responses_reconcile_event(mut state: ResponsesItems, envelope: str, even
         if kind == "response.function_call_arguments.delta" or kind == "response.output_text.delta" {
             let value = json_get_str(envelope, "delta")?
             let content_index = if is_text { responses_index(envelope, "content_index", 0)? } else { -1 }
-            state.deltas.push(ResponsesDelta(id: id, index: index, call_id: call_id, content_index: content_index, value: value))
+            state.updates.push(ResponsesUpdate(id: id, index: index, call_id: call_id, anonymous: -1, content_index: content_index, value: value, delta: true, done: false))
         }
     }
     return Ok()
@@ -1140,6 +1146,9 @@ priv fn responses_reconcile_event(mut state: ResponsesItems, envelope: str, even
 priv fn responses_sse_payload(payload: str, event_name: str, completed: bool, mut state: ResponsesItems) -> Result<str, str> {
     if responses_error_event(event_name) {
         return Err("adapters: responses error event")
+    }
+    if responses_refusal_event(event_name) {
+        return Err("adapters: responses stream contains a refusal")
     }
     if payload == "" {
         if event_name == "response.completed" {
@@ -1410,6 +1419,7 @@ priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapse
         Ok(v) => v
         Err(_) => return Err("adapters: anthropic content is not an array")
     }
+    validate_tool_records(blocks, true)?
     let text_buf = StrBuf.new(256)
     let mut calls: [ToolCall] = []
     let mut continuation: [str] = []
@@ -1468,6 +1478,14 @@ priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapse
 }
 
 priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    let feedback = j_raw_or(body, "promptFeedback", "{}")
+    let block = j_raw_or(feedback, "blockReason", "null")
+    if block != "null" {
+        let reason = json_parse_str(block)?.trim().to_upper()
+        if reason != "" and reason != "BLOCK_REASON_UNSPECIFIED" {
+            return Err("adapters: gemini prompt blocked")
+        }
+    }
     let cands = match json_array_items(j_raw_or(body, "candidates", "[]")) {
         Ok(v) => v
         Err(_) => return Err("adapters: gemini candidates is not an array")
@@ -1496,9 +1514,8 @@ priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_m
                         Ok(fc) {
                             let nm = j_str_or(fc, "name", "")
                             let args = j_raw_or(fc, "args", "{}")
-                            if nm != "" {
-                                calls.push(ToolCall(id: f"call_{i}", name: nm, input_json: args))
-                            }
+                            let id = j_str_or(fc, "id", "")
+                            calls.push(ToolCall(id: if id == "" { f"call_{i}" } else { id }, name: nm, input_json: args))
                         }
                         Err(_) {}
                     }
@@ -1508,6 +1525,7 @@ priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_m
             Err(_) {}
         }
     }
+    check_tool_call_ids(calls)?
     let usage_obj = j_raw_or(body, "usageMetadata", "{}")
     let inp = clamp_usage(j_i64_or(usage_obj, "promptTokenCount", 0))
     let outp = clamp_usage(j_i64_or(usage_obj, "candidatesTokenCount", 0))
@@ -1909,14 +1927,20 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         }
         let child_wrapper = if first == 91 { wrapper } else if codex { key == "item" or key == "turn" or key == "response" } else if responses_output { wrapper and (key == "content" or (depth == 0 and key == "output")) } else { cli_wrapper(key) }
         let child_turn = key == "turn" or (first == 91 and turn_object)
-        let tools = key == "tools" and body.byte_at(pos) == 91 and ((responses_output and depth == 0) or (responses_event and depth <= 1) or (cli and wrapper))
-        let block_delta = cli and context == "cli_array_entry" and key == "delta" and j_str_or(body[start..envelope_json_end(body, start)], "type", "") == "content_block_delta"
-        let child_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" and body.byte_at(pos) == 123 { "tool_definition" } else if first == 91 and context != "tool_definition" and context != "tool_function" and context != "tools_array" { if cli and (context == "" or context == "cli_array_entry") { "cli_array_entry" } else { context } } else if context == "tool_definition" and key == "function" and body.byte_at(pos) == 123 { "tool_function" } else if block_delta { "cli_block_delta" } else { provider_child_context(context, key) }
-        let schema = (context == "tool_definition" and key == "input_schema") or ((context == "tool_definition" or context == "tool_function") and key == "parameters")
-        let tool_data = key == "arguments" or key == "input" or (key == "partial_json" and (not cli or context == "cli_block_delta"))
-        let opaque = (schema and body.byte_at(pos) == 123) or (not codex and tool_data and provider_tool_data(body[start..envelope_json_end(body, start)], key, context))
+        let obj = if first == 123 { body[start..envelope_json_end(body, start)] } else { "" }
+        let kind = j_str_or(obj, "type", "")
+        let record_entry = context == "cli_record_entry"
+        let tools = key == "tools" and body.byte_at(pos) == 91 and ((responses_output and depth == 0) or (responses_event and depth <= 1) or (cli and (wrapper or context == "schema_record" or record_entry)))
+        let block_delta = cli and (context == "cli_array_entry" or record_entry) and key == "delta" and kind == "content_block_delta"
+        let child_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" { if body.byte_at(pos) == 123 { "tool_definition" } else { "" } } else if first == 91 and cli and context == "schema_record" { "cli_record_entry" } else if first == 91 and cli and context == "" { "cli_array_entry" } else if block_delta { "cli_block_delta" } else { provider_child_context(context, key, kind) }
+        let tool_data = not codex and ["arguments", "input", "partial_json", "args"].contains(key) and provider_tool_data(obj, key, context, false)?
+        let schema_context = if record_entry { "schema_record" } else { context }
+        let opaque = (provider_schema_field(schema_context, key) and body.byte_at(pos) == 123) or tool_data
         let end = if opaque { envelope_json_end(body, pos) } else { validate_adapter_value(body, pos, depth + 1, policy, child_wrapper, child_turn, child_context, mut active_turn_id)? }
         let token = body[pos..end]
+        if (responses_output or responses_event or cli) and key == "incomplete_details" and token != "null" {
+            return Err("adapters: responses incomplete_details indicates non-completion")
+        }
         if codex_id {
             let id = codex_id_token(token)?
             if active_turn_id != "" and id != active_turn_id {
@@ -1924,7 +1948,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
             }
             active_turn_id = id
         }
-        if cli and first == 91 and child_context == "cli_array_entry" {
+        if cli and first == 91 and (child_context == "cli_array_entry" or child_context == "cli_record_entry") {
             let kind = j_str_or(token, "type", "")
             if cli_block_event(kind) {
                 let index = provider_index(token, "index", -1)?
@@ -1991,7 +2015,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
                     if blocked_cli_event(kind) or kind == "item.completed" or (kind == "turn.completed" and depth > 0) or (key == "type" and kind.starts_with("response.") and raw_kind != "response.completed") {
                         return Err("adapters: cli_bridge nested error or non-completion event type")
                     }
-                    if (cli_block_event(kind) and (context != "cli_array_entry" or kind != raw_kind or key != "type")) or (kind == "input_json_delta" and context != "cli_block_delta") {
+                    if (cli_block_event(kind) and ((context != "cli_array_entry" and not record_entry) or kind != raw_kind or key != "type")) or (kind == "input_json_delta" and context != "cli_block_delta") {
                         return Err("adapters: cli_bridge standalone streaming record")
                     }
                     if key == "type" and raw_kind == "response.completed" { response_completion = true }

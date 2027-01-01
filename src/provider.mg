@@ -49,12 +49,20 @@ struct ProviderError {
     message: str
 }
 
+struct ChatStreamCall {
+    id: str
+    call_id: str
+    name: str
+    argument_kind: str
+    argument_parts: [str]
+}
+
 struct OpenAiStreamAcc {
     text_parts: [str]
-    tc_ids: [str]
-    tc_names: [str]
-    tc_arg_parts: [[str]]
+    calls: Map<i64, ChatStreamCall>
+    call_indices: [i64]
     stop_reason: str
+    native_reason: str
     saw_done: bool
     saw_finish_reason: bool
     choice_index: i64
@@ -538,10 +546,10 @@ fn build_anthropic_raw_chat_request(
 fn openai_stream_acc_new() -> OpenAiStreamAcc {
     return OpenAiStreamAcc(
         text_parts: [],
-        tc_ids: [],
-        tc_names: [],
-        tc_arg_parts: [],
+        calls: {},
+        call_indices: [],
         stop_reason: "",
+        native_reason: "",
         saw_done: false,
         saw_finish_reason: false,
         choice_index: -1,
@@ -683,20 +691,47 @@ fn provider_failure_field(key: str, token: str) -> bool {
     return (key == "error" and token != "null") or (key == "is_error" and token == "true") or ((key == "ok" or key == "success") and token == "false")
 }
 
-fn provider_tool_data(obj: str, key: str, context: str) -> bool {
+fn provider_tool_data(obj: str, key: str, context: str, streaming: bool) -> Result<bool, str> {
     let kind = json_get_str(obj, "type").unwrap_or("")
-    if key == "partial_json" { return kind == "input_json_delta" and json_get_str(obj, key).is_ok() }
-    if key != "input" and key != "arguments" { return false }
-    if json_get_str(obj, "name").unwrap_or("").trim() == "" { return false }
-    return (key == "input" and kind == "tool_use") or (key == "arguments" and (kind == "function_call" or context == "chat_function"))
+    let raw = json_get_raw(obj, key).unwrap_or("null")
+    if key == "partial_json" {
+        return Ok((context == "anthropic_delta" or context == "cli_block_delta") and kind == "input_json_delta" and raw.starts_with("\""))
+    }
+    let anth = key == "input" and kind == "tool_use"
+    let responses = key == "arguments" and kind == "function_call"
+    let chat = key == "arguments" and context == "chat_function"
+    let gemini = key == "args" and context == "gemini_call"
+    if not (anth or responses or chat or gemini) { return Ok(false) }
+    if raw != "null" and not raw.starts_with("{") and not ((chat or responses) and raw.starts_with("\"")) {
+        return Err("provider: invalid tool argument payload")
+    }
+    let placed = (anth and context == "anthropic_block") or (responses and context == "responses_item") or chat or gemini
+    let named = json_get_str(obj, "name").unwrap_or("").trim() != ""
+    return Ok(placed and (named or (chat and streaming)))
 }
 
-fn provider_child_context(context: str, key: str) -> str {
+fn provider_schema_field(context: str, key: str) -> bool {
+    if context == "tool_definition" { return ["parameters", "input_schema", "schema"].contains(key) }
+    if context == "tool_function" { return ["parameters", "input_schema", "schema"].contains(key) }
+    return context == "schema_record" and key == "schema"
+}
+
+fn provider_child_context(context: str, key: str, kind: str) -> str {
     if key == "" { return context }
     if key == "choices" { return "chat_choice" }
     if context == "chat_choice" and (key == "message" or key == "delta") { return "chat_message" }
     if context == "chat_message" and key == "tool_calls" { return "chat_call" }
     if context == "chat_call" and key == "function" { return "chat_function" }
+    if context == "tool_definition" and key == "function" { return "tool_function" }
+    if key == "output" or (key == "item" and (kind == "response.output_item.added" or kind == "response.output_item.done")) { return "responses_item" }
+    if key == "content" or (key == "content_block" and kind == "content_block_start") { return "anthropic_block" }
+    if key == "delta" and kind == "content_block_delta" { return "anthropic_delta" }
+    if key == "candidates" { return "gemini_candidate" }
+    if key == "content" and context == "gemini_candidate" { return "gemini_content" }
+    if key == "parts" and context == "gemini_content" { return "gemini_part" }
+    if key == "functionCall" and context == "gemini_part" { return "gemini_call" }
+    if key == "records" { return "schema_record" }
+    if key == "response" or key == "turn" or key == "outputs" { return "wrapper" }
     return ""
 }
 
@@ -715,25 +750,54 @@ fn effective_tool_call_id(obj: str, index: i64) -> str {
     return if id != "" { id } else { f"call_{index}" }
 }
 
-fn check_tool_call_ids(calls: [ToolCall]) -> Result<void, str> {
-    let mut seen: Map<str, bool> = {}
-    for call in calls {
-        if seen.get(call.id).unwrap_or(false) {
-            return Err("provider: duplicate effective tool call id")
+priv fn register_tool_identities(mut seen: Map<str, i64>, index: i64, identities: [str]) -> Result<void, str> {
+    for id in identities {
+        if id == "" { continue }
+        if seen.get(id).unwrap_or(index) != index {
+            return Err("provider: duplicate tool call identity")
         }
-        seen.set(call.id, true)
+        seen.set(id, index)
     }
     return Ok()
 }
 
-priv fn validate_native_finish_reason(choice: str) -> Result<void, str> {
+fn check_tool_call_ids(calls: [ToolCall]) -> Result<void, str> {
+    let mut seen: Map<str, i64> = {}
+    for call in calls {
+        if call.name.trim() == "" { return Err("provider: incomplete tool call") }
+    }
+    for i in range(0, calls.len()) {
+        register_tool_identities(mut seen, i, [calls[i].id])?
+    }
+    return Ok()
+}
+
+fn validate_tool_records(records: [str], anthropic: bool) -> Result<void, str> {
+    for record in records {
+        if anthropic and json_get_str(record, "type").unwrap_or("") != "tool_use" { continue }
+        let function = if anthropic { record } else { json_get_raw(record, "function").unwrap_or("{}") }
+        if json_get_str(function, "name").unwrap_or("").trim() == "" {
+            return Err("provider: incomplete tool call")
+        }
+    }
+    let mut seen: Map<str, i64> = {}
+    let mut index = 0
+    for record in records {
+        if anthropic and json_get_str(record, "type").unwrap_or("") != "tool_use" { continue }
+        register_tool_identities(mut seen, index, [effective_tool_call_id(record, index), json_get_str(record, "id").unwrap_or(""), json_get_str(record, "call_id").unwrap_or("")])?
+        index += 1
+    }
+    return Ok()
+}
+
+priv fn native_finish_reason(choice: str) -> Result<str, str> {
     let raw = json_get_raw(choice, "native_finish_reason").unwrap_or("null")
-    if raw == "null" { return Ok() }
+    if raw == "null" { return Ok("") }
     let reason = json_parse_str(raw)?.trim().to_lower()
     if not ["stop", "end_turn", "stop_sequence", "tool_calls", "tool_use", "function_call"].contains(reason) {
         return Err(f"provider: invalid native_finish_reason: {reason}")
     }
-    return Ok()
+    return Ok(reason)
 }
 
 fn validate_chat_choices(choices: [str], streaming: bool) -> Result<void, str> {
@@ -741,7 +805,7 @@ fn validate_chat_choices(choices: [str], streaming: bool) -> Result<void, str> {
         if not choice.starts_with("{") { return Err("provider: invalid chat choice") }
         let _ = provider_index(choice, "index", 0)?
         let _ = provider_stop_reason(choice, "finish_reason", "", false)?
-        validate_native_finish_reason(choice)?
+        let _ = native_finish_reason(choice)?
         let mut indices: Map<i64, bool> = {}
         for key in ["message", "delta"] {
             let msg = json_get_raw(choice, key).unwrap_or("{}")
@@ -751,7 +815,8 @@ fn validate_chat_choices(choices: [str], streaming: bool) -> Result<void, str> {
             }
             let calls = json_get_raw(msg, "tool_calls").unwrap_or("null")
             if calls != "null" {
-                for call in json_array_items(calls)? {
+                let records = json_array_items(calls)?
+                for call in records {
                     if not call.starts_with("{") { return Err("provider: invalid chat tool call") }
                     let index = provider_index(call, "index", 0)?
                     if streaming {
@@ -759,6 +824,7 @@ fn validate_chat_choices(choices: [str], streaming: bool) -> Result<void, str> {
                         indices.set(index, true)
                     }
                 }
+                if not streaming { validate_tool_records(records, false)? }
             }
         }
     }
@@ -884,11 +950,23 @@ priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bo
             seen.push(key)
             pos = envelope_json_ws(body, envelope_json_ws(body, key_end) + 1)
         }
-        let opaque = (key == "arguments" or key == "input" or key == "partial_json") and provider_tool_data(body[start..envelope_json_end(body, start)], key, context)
-        let next_context = if first == 91 { context } else { provider_child_context(context, key) }
+        let obj = if first == 123 { body[start..envelope_json_end(body, start)] } else { "" }
+        let kind = json_get_str(obj, "type").unwrap_or("")
+        let tools = key == "tools" and body.byte_at(pos) == 91 and (depth == 0 or context == "schema_record" or context == "wrapper" or context == "responses_item")
+        let next_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" { if body.byte_at(pos) == 123 { "tool_definition" } else { "" } } else { provider_child_context(context, key, kind) }
+        let tool_data = ["arguments", "input", "partial_json", "args"].contains(key) and provider_tool_data(obj, key, context, streaming)?
+        let opaque = (provider_schema_field(context, key) and body.byte_at(pos) == 123) or tool_data
         let end = if opaque { envelope_json_end(body, pos) } else { validate_provider_value(body, pos, depth + 1, streaming, next_context)? }
         let token = body[pos..end]
         if provider_failure_field(key, token) { return Err("provider: json envelope contains a failure marker") }
+        if key == "finish_reason" or key == "stop_reason" {
+            let _ = provider_stop_reason(obj, key, "", key == "stop_reason")?
+        }
+        if key == "native_finish_reason" { let _ = native_finish_reason(obj)? }
+        if key == "refusal" and token != "null" and json_parse_str(token).unwrap_or("refusal") != "" {
+            return Err("provider: refusal in json envelope")
+        }
+        if key == "choices" { validate_chat_choices(json_array_items(token)?, streaming)? }
         if key == "type" {
             let kind = json_parse_str(token).unwrap_or("").trim().to_lower()
             if provider_failure_event(kind) or (not streaming and provider_progress_event(kind)) {
@@ -915,6 +993,51 @@ fn validate_provider_envelope(body: str, streaming: bool) -> Result<void, str> {
     let _ = validate_provider_value(trimmed, 0, 0, streaming, "")?
     return Ok()
 }
+priv fn chat_stream_call_new() -> ChatStreamCall {
+    return ChatStreamCall(id: "", call_id: "", name: "", argument_kind: "", argument_parts: [])
+}
+
+priv fn chat_stream_field(previous: str, next: str) -> Result<str, str> {
+    if next == "" { return Ok(previous) }
+    if previous != "" and previous != next { return Err("sse_conflicting_tool_call_field") }
+    return Ok(next)
+}
+
+priv fn feed_chat_stream_call(mut acc: OpenAiStreamAcc, record: str) -> Result<bool, str> {
+    let index = provider_index(record, "index", 0)?
+    if acc.calls.get(index).is_none() { acc.call_indices.push(index) }
+    let mut call = acc.calls.get(index).unwrap_or(chat_stream_call_new())
+    let id = json_get_str(record, "id").unwrap_or("")
+    let call_id = json_get_str(record, "call_id").unwrap_or("")
+    let function = json_get_raw(record, "function").unwrap_or("{}")
+    let name = json_get_str(function, "name").unwrap_or("")
+    call.id = chat_stream_field(call.id, id)?
+    call.call_id = chat_stream_field(call.call_id, call_id)?
+    if call.id != "" and call.call_id != "" and call.id != call.call_id {
+        return Err("sse_conflicting_tool_call_field")
+    }
+    call.name = chat_stream_field(call.name, name)?
+    let raw = json_get_raw(function, "arguments").unwrap_or("null")
+    let mut argument = ""
+    if raw != "null" {
+        let kind = if raw.starts_with("{") { "object" } else { "string" }
+        argument = if kind == "object" { raw } else { json_parse_str(raw)? }
+        if call.argument_kind != "" and call.argument_kind != kind {
+            return Err("sse_conflicting_tool_argument_representation")
+        }
+        call.argument_kind = kind
+        let mut parts = call.argument_parts
+        if kind == "object" and parts.len() > 0 {
+            if not provider_json_values_equal(parts[0], argument, 0) { return Err("sse_conflicting_tool_arguments") }
+        } else if argument != "" {
+            parts.push(argument)
+            call.argument_parts = parts
+        }
+    }
+    acc.calls.set(index, call)
+    return Ok(id != "" or call_id != "" or name != "" or argument != "")
+}
+
 fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bool, str> {
     return openai_stream_acc_feed_event(mut acc, "", data_json)
 }
@@ -982,6 +1105,11 @@ fn openai_stream_acc_feed_event(mut acc: OpenAiStreamAcc, event_name: str, data_
                         if acc.choice_index >= 0 and acc.choice_index != index { return Err("sse_conflicting_choice_index") }
                         acc.choice_index = index
                         let fr = provider_stop_reason(c0, "finish_reason", "", false)?
+                        let native = native_finish_reason(c0)?
+                        if native != "" {
+                            if acc.native_reason != "" and acc.native_reason != native { return Err("sse_conflicting_native_finish_reason") }
+                            acc.native_reason = native
+                        }
                         if acc.saw_finish_reason {
                             if fr != "" and fr != acc.stop_reason { return Err("sse_conflicting_finish_reason") }
                             for key in ["delta", "message"] {
@@ -1056,62 +1184,11 @@ fn openai_stream_acc_feed_event(mut acc: OpenAiStreamAcc, event_name: str, data_
                                     }
                                     Err(_) {}
                                 }
-                                match json_get_raw(delta, "tool_calls") {
-                                    Ok(tcs_raw) {
-                                        match json_array_items(tcs_raw) {
-                                            Ok(tcs) {
-                                                for tc in tcs {
-                                                    let idx = provider_index(tc, "index", 0)?
-                                                    while acc.tc_ids.len() <= idx {
-                                                        acc.tc_ids.push("")
-                                                        acc.tc_names.push("")
-                                                        let mut empty_frags: [str] = []
-                                                        acc.tc_arg_parts.push(empty_frags)
-                                                    }
-                                                    for key in ["id", "call_id"] {
-                                                        let id = json_get_str(tc, key).unwrap_or("")
-                                                        if id != "" {
-                                                            if acc.tc_ids[idx] != "" and acc.tc_ids[idx] != id {
-                                                                return Err("sse_conflicting_tool_call_id")
-                                                            }
-                                                            acc.tc_ids[idx] = id
-                                                            got_token = true
-                                                        }
-                                                    }
-                                                    match json_get_raw(tc, "function") {
-                                                        Ok(fobj) {
-                                                            match json_get_str(fobj, "name") {
-                                                                Ok(nm) {
-                                                                    if nm != "" {
-                                                                        if acc.tc_names[idx] != "" and acc.tc_names[idx] != nm {
-                                                                            return Err("sse_conflicting_tool_call_name")
-                                                                        }
-                                                                        acc.tc_names[idx] = nm
-                                                                        got_token = true
-                                                                    }
-                                                                }
-                                                                Err(_) {}
-                                                            }
-                                                            match json_get_str(fobj, "arguments") {
-                                                                Ok(ag) {
-                                                                    if ag != "" {
-                                                                        let mut frags = acc.tc_arg_parts[idx]
-                                                                        frags.push(ag)
-                                                                        acc.tc_arg_parts[idx] = frags
-                                                                        got_token = true
-                                                                    }
-                                                                }
-                                                                Err(_) {}
-                                                            }
-                                                        }
-                                                        Err(_) {}
-                                                    }
-                                                }
-                                            }
-                                            Err(_) {}
-                                        }
+                                let raw_calls = json_get_raw(delta, "tool_calls").unwrap_or("null")
+                                if raw_calls != "null" {
+                                    for tc in json_array_items(raw_calls)? {
+                                        if feed_chat_stream_call(mut acc, tc)? { got_token = true }
                                     }
-                                    Err(_) {}
                                 }
                             }
                             Err(_) {}
@@ -1153,42 +1230,33 @@ priv fn build_openai_assistant_raw(assistant_text: str, calls: [ToolCall]) -> st
 }
 
 fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, total_ms: i64) -> Result<ProviderResponse, str> {
-    let mut has_partial_tc = false
-    let mut pi: i64 = 0
-    while pi < acc.tc_names.len() {
-        if acc.tc_names[pi] != "" {
-            let pj = str_join(acc.tc_arg_parts[pi], "")
-            if pj != "" and not json_valid(pj) {
-                has_partial_tc = true
-                break
-            }
+    let mut indices = acc.call_indices
+    indices.sort()
+    for index in indices {
+        if acc.calls.get(index).unwrap_or(chat_stream_call_new()).name.trim() == "" {
+            return Err("sse_incomplete: unnamed chat tool call")
         }
-        pi += 1
-    }
-    if not acc.saw_done and not acc.saw_finish_reason and not has_partial_tc {
-        return Err("sse_incomplete: stream ended without [DONE] or finish_reason")
     }
     let text = str_join(acc.text_parts, "")
     let mut calls: [ToolCall] = []
+    let mut seen: Map<str, i64> = {}
     let mut truncated_tc = false
     let mut truncated_name = ""
-    let mut i: i64 = 0
-    while i < acc.tc_names.len() {
-        let nm = acc.tc_names[i]
-        if nm != "" {
-            let cid = if acc.tc_ids[i] != "" { acc.tc_ids[i] } else { f"call_{i}" }
-            let joined_args = str_join(acc.tc_arg_parts[i], "")
-            let raw_args = if joined_args != "" { joined_args } else { "{}" }
-            if not json_valid(raw_args) {
-                truncated_tc = true
-                truncated_name = nm
-                break
-            }
-            calls.push(ToolCall(id: cid, name: nm, input_json: raw_args))
+    for index in indices {
+        let call = acc.calls.get(index).unwrap_or(chat_stream_call_new())
+        let id = if call.call_id != "" { call.call_id } else if call.id != "" { call.id } else { f"call_{index}" }
+        register_tool_identities(mut seen, index, [id, call.id, call.call_id])?
+        let joined = str_join(call.argument_parts, "")
+        let args = if joined == "" { "{}" } else { joined }
+        if not json_valid(args) {
+            truncated_tc = true
+            truncated_name = call.name
         }
-        i += 1
+        calls.push(ToolCall(id: id, name: call.name, input_json: args))
     }
-    check_tool_call_ids(calls)?
+    if not acc.saw_done and not acc.saw_finish_reason and not truncated_tc {
+        return Err("sse_incomplete: stream ended without [DONE] or finish_reason")
+    }
     let mut eff_stop = if acc.stop_reason == "max_tokens" { "length" } else { acc.stop_reason }
     let mut eff_text = text
     if truncated_tc {
@@ -1337,6 +1405,7 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
                 }
                 acc.block_types[idx] = btype
                 if btype == "tool_use" {
+                    acc.block_raw[idx] = cb
                     acc.block_ids[idx] = effective_tool_call_id(cb, idx)
                     acc.block_names[idx] = match json_get_str(cb, "name") { Ok(s) => s, Err(_) => "" }
                     match json_get_raw(cb, "input") {
@@ -1452,6 +1521,7 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
     for i in range(0, acc.block_types.len()) {
         if acc.block_types[i] != "" and not acc.block_closed[i] { return Err("sse_incomplete: unclosed anthropic content block") }
     }
+    validate_tool_records(acc.block_raw, true)?
     let nblocks = acc.block_types.len()
     let mut grouped: Map<i64, [str]> = {}
     let mut ci: i64 = 0
@@ -1612,6 +1682,7 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
     let stop_reason = provider_stop_reason(body, "stop_reason", "end_turn", true)?
     let raw_content = json_get_raw(body, "content")?
     let blocks = json_array_items(raw_content)?
+    validate_tool_records(blocks, true)?
 
     let text_buf = StrBuf.new(256)
     let mut calls: [ToolCall] = []
