@@ -2245,6 +2245,14 @@ priv fn rf_integrate_in_worktree(
     }
     let tree_sha = t_out.trim()
 
+    let mod_for_verify = rf_promotion_diff(wp, iw.base_sha, merged_sha, "MTDR", hard_deadline_ms)?
+    if mod_for_verify != "" {
+        let (mode_snap_v, _) = rf_snapshot_modified_modes(iw.repo_dir, mod_for_verify, hard_deadline_ms)?
+        if mode_snap_v != "" {
+            rf_restore_modified_modes(wp, mode_snap_v, hard_deadline_ms)?
+        }
+    }
+
     let mut verify_passed = false
     let mut verify_status = "unverified"
     let mut verify_rc: i64 = -1

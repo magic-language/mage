@@ -2530,7 +2530,7 @@ fn can_remove_worker_worktree(wt_path: str, owned: bool, resumed: bool) -> bool 
 }
 
 priv fn is_worker_mage_runtime_untracked(path: str) -> bool {
-    return path == ".mage/trace.jsonl" or path == ".mage/repair_trace.jsonl" or path == ".mage/best.index" or path == ".mage/error_summary.json" or path == ".mage/worktree_owner.json" or path == ".mage/trajectory.jsonl" or path == ".mage/checkpoint.json" or path == ".mage/best_checkpoint.json"
+    return path == ".mage/trace.jsonl" or path == ".mage/repair_trace.jsonl" or path == ".mage/best.index" or path == ".mage/error_summary.json" or path == ".mage/worktree_owner.json" or path == ".mage/trajectory.jsonl" or path == ".mage/checkpoint.json" or path == ".mage/best_checkpoint.json" or path == ".mage/unresolved_checks.txt"
 }
 
 priv fn worker_filename_digits(s: str) -> bool {
@@ -4577,8 +4577,11 @@ priv fn run_agent_worker_wd_deadline(
     let mut wd_call_guard = repeat_call_guard_new()
 
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
-    let mut pending_batch_rejection = false
-    let mut unresolved_check_files: Map<str, bool> = {}
+    let mut unresolved_check_files = load_unresolved_check_files(state_dir)
+    if unresolved_check_files.len() > 0 and not str_list_contains(runtime_files, ".mage/unresolved_checks.txt") {
+        runtime_files.push(".mage/unresolved_checks.txt")
+    }
+    let mut pending_batch_rejection = unresolved_check_files.len() > 0
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
@@ -5245,6 +5248,7 @@ priv fn run_agent_worker_wd_deadline(
                     } else {
                         unresolved_check_files.set(cp, true)
                     }
+                    save_unresolved_check_files(state_dir, unresolved_check_files, mut runtime_files)
                 }
             }
             be_i += 1
@@ -5258,7 +5262,7 @@ priv fn run_agent_worker_wd_deadline(
             let tc = resp.tool_calls[ti]
             let mut oc = outcomes[ti]
 
-            if oc.ok and oc.is_submit and (batch_has_error or has_unresolved_inline_checks(workdir, mut unresolved_check_files, hard_deadline_ms)) {
+            if oc.ok and oc.is_submit and (batch_has_error or has_unresolved_inline_checks(workdir, state_dir, mut unresolved_check_files, mut runtime_files, hard_deadline_ms)) {
                 oc.ok = false
                 oc.is_submit = false
                 oc.exit_code = 1
@@ -6584,7 +6588,37 @@ priv fn empty_oracle_report() -> OracleReport {
     )
 }
 
-priv fn has_unresolved_inline_checks(workdir: str, mut unresolved: Map<str, bool>, deadline_ms: i64) -> bool needs { fs, exec, env, clock } {
+priv fn load_unresolved_check_files(state_dir: str) -> Map<str, bool> needs { fs } {
+    let mut out: Map<str, bool> = {}
+    let path = f"{state_dir}/unresolved_checks.txt"
+    match fs_read_text(path) {
+        Ok(raw) {
+            for line in raw.lines() {
+                let t = line.trim()
+                if t != "" {
+                    out.set(t, true)
+                }
+            }
+        }
+        Err(_) {}
+    }
+    return out
+}
+
+priv fn save_unresolved_check_files(state_dir: str, unresolved: Map<str, bool>, mut runtime_files: [str]) needs { fs } {
+    let path = f"{state_dir}/unresolved_checks.txt"
+    if unresolved.len() == 0 {
+        let _ = fs_remove(path)
+        return
+    }
+    let _ = fs_mkdir_all(state_dir)
+    let _ = fs_write_text(path, str_join(unresolved.keys(), "\n") + "\n")
+    if not str_list_contains(runtime_files, ".mage/unresolved_checks.txt") {
+        runtime_files.push(".mage/unresolved_checks.txt")
+    }
+}
+
+priv fn has_unresolved_inline_checks(workdir: str, state_dir: str, mut unresolved: Map<str, bool>, mut runtime_files: [str], deadline_ms: i64) -> bool needs { fs, exec, env, clock } {
     if unresolved.len() == 0 {
         return false
     }
@@ -6622,6 +6656,7 @@ priv fn has_unresolved_inline_checks(workdir: str, mut unresolved: Map<str, bool
             }
         }
     }
+    save_unresolved_check_files(state_dir, unresolved, mut runtime_files)
     return still_failing
 }
 
@@ -9568,8 +9603,11 @@ priv fn run_agent_worker_route_with_jobs_deadline(
     }
     let mut next_soft_check_ms = soft_timeout_ms
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
-    let mut pending_batch_rejection = false
-    let mut unresolved_check_files: Map<str, bool> = {}
+    let mut unresolved_check_files = load_unresolved_check_files(state_dir)
+    if unresolved_check_files.len() > 0 and not str_list_contains(runtime_files, ".mage/unresolved_checks.txt") {
+        runtime_files.push(".mage/unresolved_checks.txt")
+    }
+    let mut pending_batch_rejection = unresolved_check_files.len() > 0
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
@@ -10462,6 +10500,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                     } else {
                         unresolved_check_files.set(cp, true)
                     }
+                    save_unresolved_check_files(state_dir, unresolved_check_files, mut runtime_files)
                 }
             }
             be_i += 1
@@ -10473,7 +10512,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         while ti < resp.tool_calls.len() {
             let tc = resp.tool_calls[ti]
             let mut oc = outcomes[ti]
-            if oc.ok and oc.is_submit and (batch_has_error or has_unresolved_inline_checks(workdir, mut unresolved_check_files, hard_deadline_ms)) {
+            if oc.ok and oc.is_submit and (batch_has_error or has_unresolved_inline_checks(workdir, state_dir, mut unresolved_check_files, mut runtime_files, hard_deadline_ms)) {
                 oc.ok = false
                 oc.is_submit = false
                 oc.exit_code = 1
@@ -11803,7 +11842,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.32 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.33 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11922,7 +11961,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.32 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.33 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
