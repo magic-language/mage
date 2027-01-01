@@ -835,7 +835,7 @@ priv fn native_finish_reason(choice: str) -> Result<str, str> {
     }
     if reason == "length" or reason == "max_tokens" or reason == "max_output_tokens" {
         let fr = json_get_str(choice, "finish_reason").unwrap_or("").trim().to_lower()
-        if fr == "length" or fr == "max_tokens" {
+        if fr == "" or fr == "length" or fr == "max_tokens" {
             return Ok(reason)
         }
     }
