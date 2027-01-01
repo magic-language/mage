@@ -117,6 +117,8 @@ priv fn pricing_table() -> [ModelPrice] {
     rows.push(price_entry("google", "gemini-2.5-pro", 1250, 10000, 312, 0))
     rows.push(price_entry("google", "gemini-2.5-flash", 300, 2500, 75, 0))
     rows.push(price_entry("deepseek", "deepseek-v4.1-flash", 140, 280, 14, 0))
+    rows.push(price_entry("deepseek", "deepseek-v4-flash", 140, 280, 14, 0))
+    rows.push(price_entry("deepseek", "deepseek-v4-pro", 300, 1200, 30, 0))
     rows.push(price_entry("deepseek", "deepseek-reasoner", 550, 2190, 140, 0))
     rows.push(price_entry("deepseek", "deepseek-chat", 270, 1100, 70, 0))
     return rows

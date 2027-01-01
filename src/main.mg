@@ -4546,7 +4546,7 @@ priv fn run_agent_worker_wd_deadline(
         timeout_ms: raw_worker_route.timeout_ms
     )
     let worker_bmode = parse_billing_mode(worker_route.billing_mode)
-    let eff_max_tokens = clamp(if max_output_tokens <= 0 { 16384 } else { max_output_tokens }, 1, 1000000)
+    let eff_max_tokens = clamp(if max_output_tokens <= 0 { 32768 } else { max_output_tokens }, 1, 1000000)
     let max_retries: i64 = 4
 
     let mut known_revs: Map<str, str> = {}
@@ -5088,6 +5088,24 @@ priv fn run_agent_worker_wd_deadline(
         }
 
         if fatal_turn_status != "" {
+            let low_fatal = fatal_turn_status.to_lower()
+            let is_native_len_trunc = low_fatal.contains("native_finish_reason: length") or low_fatal.contains("native_finish_reason: max_tokens") or low_fatal.contains("native_finish_reason: max_output_tokens")
+            if is_native_len_trunc {
+                consecutive_length_stops += 1
+                failed_attempts.push(f"turn_{turns_done}_incomplete_stop:native_length")
+                if consecutive_length_stops >= 3 or (max_turns > 0 and turns_done >= max_turns) {
+                    status = "incomplete_turn: length"
+                    break
+                }
+                if use_openai {
+                    messages.push(f"{{\"role\":\"assistant\",\"content\":{json_escape(\"(truncated)\")}}}")
+                } else {
+                    messages.push(make_assistant_message_raw(f"[{{\"type\":\"text\",\"text\":{json_escape(\"(truncated)\")}}}]"))
+                }
+                messages.push(make_user_text_message("Your previous response hit max_tokens and truncated a tool call before completion. Keep your reasoning brief and emit a smaller write/edit call (or split into 2 smaller edits)."))
+                turns_since_mutation += 1
+                continue
+            }
             status = fatal_turn_status
             break
         }
@@ -10436,6 +10454,32 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         }
 
         if fatal_turn_status != "" {
+            let low_fatal = fatal_turn_status.to_lower()
+            let is_native_len_trunc = low_fatal.contains("native_finish_reason: length") or low_fatal.contains("native_finish_reason: max_tokens") or low_fatal.contains("native_finish_reason: max_output_tokens")
+            if is_native_len_trunc {
+                consecutive_length_stops += 1
+                failed_attempts.push(f"turn_{turns_done}_incomplete_stop:native_length")
+                if consecutive_length_stops >= 3 or (max_turns > 0 and turns_done >= max_turns) {
+                    status = "incomplete_turn: length"
+                    break
+                }
+                history.push(CanonicalMessage(
+                    role: "assistant",
+                    content: "(truncated)",
+                    tool_call_id: "",
+                    tool_calls: [],
+                    continuation: []
+                ))
+                history.push(CanonicalMessage(
+                    role: "user",
+                    content: "Your previous response hit max_tokens and truncated a tool call before completion. Keep your reasoning concise and emit a smaller write/edit call (or split into 2 smaller edits).",
+                    tool_call_id: "",
+                    tool_calls: [],
+                    continuation: []
+                ))
+                turns_since_mutation += 1
+                continue
+            }
             status = fatal_turn_status
             break
         }
@@ -12164,7 +12208,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.6.1 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.6.2 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -12283,7 +12327,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.6.1 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.6.2 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
