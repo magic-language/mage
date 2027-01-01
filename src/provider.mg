@@ -830,10 +830,16 @@ priv fn native_finish_reason(choice: str) -> Result<str, str> {
     let raw = json_get_raw(choice, "native_finish_reason").unwrap_or("null")
     if raw == "null" { return Ok("") }
     let reason = json_parse_str(raw)?.trim().to_lower()
-    if not ["stop", "end_turn", "stop_sequence", "tool_calls", "tool_use", "function_call"].contains(reason) {
-        return Err(f"provider: invalid native_finish_reason: {reason}")
+    if ["stop", "end_turn", "stop_sequence", "tool_calls", "tool_use", "function_call"].contains(reason) {
+        return Ok(reason)
     }
-    return Ok(reason)
+    if reason == "length" or reason == "max_tokens" or reason == "max_output_tokens" {
+        let fr = json_get_str(choice, "finish_reason").unwrap_or("").trim().to_lower()
+        if fr == "length" or fr == "max_tokens" {
+            return Ok(reason)
+        }
+    }
+    return Err(f"provider: invalid native_finish_reason: {reason}")
 }
 
 fn validate_chat_choices(choices: [str], streaming: bool) -> Result<void, str> {
@@ -1338,7 +1344,14 @@ fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, 
         let id = if call.call_id != "" { call.call_id } else if call.id != "" { call.id } else { f"call_{index}" }
         register_tool_identities(mut seen, index, [id, call.id, call.call_id])?
         let args = str_join(call.argument_parts, "")
-        if not args.trim().starts_with("{") { return Err("provider: tool arguments must be a JSON object") }
+        if not args.trim().starts_with("{") {
+            if acc.stop_reason == "length" or acc.stop_reason == "max_tokens" {
+                truncated_tc = true
+                truncated_name = call.name
+                continue
+            }
+            return Err("provider: tool arguments must be a JSON object")
+        }
         if not json_valid(args) {
             truncated_tc = true
             truncated_name = call.name
