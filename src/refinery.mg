@@ -104,21 +104,28 @@ priv fn rf_git_deadline(repo_dir: str, args: [str], timeout_ms: i64, hard_deadli
     return rf_exec_deadline("git", args, repo_dir, timeout_ms, hard_deadline_ms, false)
 }
 
+priv fn rf_worktree_registrations(repo: str, path: str, realpath_flag: str) -> Result<(str, str), str> needs { exec } {
+    let env_map: Map<str, str> = {}
+    let script = "realpath \"$1\" -- \"$2\" && exec git worktree list --porcelain -z"
+    let (rc, out, err) = exec_run_ex("sh", ["-c", script, "sh", realpath_flag, path], repo, env_map, "", 500)?
+    let boundary = out.find("\0")
+    if rc != 0 or err != "" or boundary <= 0 or out.len() >= 16 * 1024 * 1024 or not out.ends_with("\0\0") {
+        return Err("worktree registration inconclusive")
+    }
+    return Ok((out[..boundary], out[boundary + 1..]))
+}
+
 fn worktree_registration(repo: str, path: str, expected_branch: str) -> str needs { exec } {
     if path == "" or expected_branch == "" { return "mismatch" }
-    let env_map: Map<str, str> = {}
-    let script = "realpath -ez -- \"$1\" && exec git worktree list --porcelain -z"
-    let (rc, out, err) = match exec_run_ex("sh", ["-c", script, "sh", path], repo, env_map, "", 500) {
-        Ok(t) => t
+    let (canonical_path, records) = match rf_worktree_registrations(repo, path, "-ez") {
+        Ok(v) => v
         Err(_) => return "inconclusive"
     }
-    let boundary = out.find("\0")
-    if rc != 0 or err != "" or boundary <= 0 or out.len() >= 16 * 1024 * 1024 or not out.ends_with("\0\0") { return "inconclusive" }
-    let expected_path = f"worktree {out[..boundary]}"
+    let expected_path = f"worktree {canonical_path}"
     let expected_ref = f"branch refs/heads/{expected_branch}"
     let mut path_matches = false
     let mut initializing = false
-    for field in out[boundary + 1..].split("\0") {
+    for field in records.split("\0") {
         if field == "" { path_matches = false }
         if field.starts_with("worktree ") { path_matches = field == expected_path }
         if path_matches and field == expected_ref { return "match" }
@@ -131,6 +138,32 @@ fn worktree_registration(repo: str, path: str, expected_branch: str) -> str need
 
 fn unverified_worktree_note(label: str, path: str) -> str {
     return f"[unverified {label}={path}] (registration inconclusive)"
+}
+
+fn missing_worktree_recovery(repo: str, path: str, branch: str, label: str) -> (str, str) needs { exec } {
+    if path == "" { return ("", "") }
+    let (canonical_path, records) = match rf_worktree_registrations(repo, path, "-mz") {
+        Ok(v) => v
+        Err(_) => return (unverified_worktree_note(label, path), "")
+    }
+    let expected_ref = f"branch refs/heads/{branch}"
+    let mut stale = ""
+    let mut moved = ""
+    for record in records.split("\0\0") {
+        let fields = record.split("\0")
+        if fields.len() == 0 or not fields[0].starts_with("worktree ") { continue }
+        let registered = fields[0][9..]
+        if registered == canonical_path {
+            stale = f"[stale worktree={registered}]"
+        } else if branch != "" {
+            for field in fields {
+                if field == expected_ref { moved = registered }
+            }
+        }
+    }
+    if moved == "" { return (stale, "") }
+    let note = f"[preserved {label}={moved}] (worktree registration moved)"
+    return (if stale == "" { note } else { f"{note} {stale}" }, moved)
 }
 
 fn rf_worktree_owner_script() -> str {
@@ -1051,13 +1084,15 @@ priv fn rf_promotion_lock_retry(cwd: str, locks: [str], packed_lock: str, hard_d
     return Ok("")
 }
 
-struct RefineryPromotionTimeout {
+struct RefineryPromotionIssue {
     detail: str
     state: str
-    verified: bool
+    checkout_verified: bool
+    timed_out: bool
+    marker_clear_failed: bool
 }
 
-priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, merged_sha: str, hard_deadline_ms: i64) -> Result<Option<RefineryPromotionTimeout>, str> needs { clock, exec, rand } {
+priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, merged_sha: str, hard_deadline_ms: i64) -> Result<Option<RefineryPromotionIssue>, str> needs { clock, exec, rand } {
     let branch_ref = f"refs/heads/{iw.base_branch}"
     let cur_sha = iw.base_sha
     let git_dir = rf_promotion_git(cwd, ["rev-parse", "--absolute-git-dir"], hard_deadline_ms)?.trim()
@@ -1122,17 +1157,17 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
             } else {
                 f"promotion_uncertain: {recovery_error}; {timing}; marker retained: {marker} {status}"
             }
-            return Ok(Some(RefineryPromotionTimeout(detail: detail, state: state, verified: false)))
+            return Ok(Some(RefineryPromotionIssue(detail: detail, state: state, checkout_verified: false, timed_out: true, marker_clear_failed: false)))
         }
         match rf_clear_promotion_marker(cwd, marker, hard_deadline_ms) {
             Ok(_) {}
             Err(e) {
                 let detail = f"{timing}; {e}; marker not verified cleared {status}"
-                return Ok(Some(RefineryPromotionTimeout(detail: detail, state: state, verified: false)))
+                return Ok(Some(RefineryPromotionIssue(detail: detail, state: state, checkout_verified: true, timed_out: true, marker_clear_failed: true)))
             }
         }
         let detail = if state == "advanced" { f"{timing}; uncertain marker cleared {status}" } else { f"{timing} {status}" }
-        return Ok(Some(RefineryPromotionTimeout(detail: detail, state: state, verified: true)))
+        return Ok(Some(RefineryPromotionIssue(detail: detail, state: state, checkout_verified: true, timed_out: true, marker_clear_failed: false)))
     }
     if rc != 0 {
         let blocked = err.contains(".lock") or err.contains("File exists") or err.contains("Unable to create")
@@ -1159,25 +1194,25 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
                 Ok(_) { return Ok(None) }
                 Err(e) {
                     let status = "[ref_advanced=true checkout_verified=true]"
-                    if rf_check_deadline(hard_deadline_ms).is_err() {
-                        let detail = f"hard_timeout after promotion (base branch already advanced); {e}; marker not verified cleared {status}"
-                        return Ok(Some(RefineryPromotionTimeout(detail: detail, state: "advanced", verified: false)))
-                    }
-                    return Err(f"{e} {status}")
+                    let expired = rf_check_deadline(hard_deadline_ms).is_err()
+                    let detail = if expired {
+                        f"hard_timeout after promotion (base branch already advanced); {e}; marker not verified cleared {status}"
+                    } else { f"{e} {status}" }
+                    return Ok(Some(RefineryPromotionIssue(detail: detail, state: "advanced", checkout_verified: true, timed_out: expired, marker_clear_failed: true)))
                 }
             }
         }
         Err(e) {
             if e.starts_with("hard_timeout") or rf_check_deadline(hard_deadline_ms).is_err() {
                 let detail = f"hard_timeout after promotion (Git reported success; post-promotion verification timed out); promotion_uncertain: marker retained: {marker}"
-                return Ok(Some(RefineryPromotionTimeout(detail: detail, state: "advanced", verified: false)))
+                return Ok(Some(RefineryPromotionIssue(detail: detail, state: "advanced", checkout_verified: false, timed_out: true, marker_clear_failed: false)))
             }
             return Err(f"promotion_uncertain: {marker}: base_verify_failed: {e}")
         }
     }
 }
 
-priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str, hard_deadline_ms: i64) -> Result<Option<RefineryPromotionTimeout>, str> needs { clock, exec, rand } {
+priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str, hard_deadline_ms: i64) -> Result<Option<RefineryPromotionIssue>, str> needs { clock, exec, rand } {
     let bb = iw.base_branch
     let branch_ref = f"refs/heads/{bb}"
     let cur_sha = rf_promotion_git(iw.repo_dir, ["rev-parse", "--verify", branch_ref], hard_deadline_ms)?.trim()
@@ -1214,7 +1249,7 @@ fn promote_integration_commit_deadline(
 ) -> Result<void, str> needs { clock, exec, rand } {
     match promote_integration_commit_with_status(iw, evaluated_sha, evaluated_tree, hard_deadline_ms)? {
         None => return Ok()
-        Some(timeout) => return Err(timeout.detail)
+        Some(issue) => return Err(issue.detail)
     }
 }
 
@@ -1223,7 +1258,7 @@ fn promote_integration_commit_with_status(
     evaluated_sha: str,
     evaluated_tree: str,
     hard_deadline_ms: i64
-) -> Result<Option<RefineryPromotionTimeout>, str> needs { clock, exec, rand } {
+) -> Result<Option<RefineryPromotionIssue>, str> needs { clock, exec, rand } {
     rf_check_deadline(hard_deadline_ms)?
     let want_sha = evaluated_sha.trim()
     let want_tree = evaluated_tree.trim()
@@ -1804,7 +1839,7 @@ exit 0
 
 priv fn rf_cleanup_integration(iw: IntegrationWorktree, budget: i64) -> Result<str, str> needs { fs, exec, rand } {
     let wp = iw.worktree_path
-    if not rf_path_present(wp) { return Ok("") }
+    if not rf_path_present(wp) { return Ok(missing_worktree_recovery(iw.repo_dir, wp, iw.temp_branch, "integration_worktree").0) }
     let registration = worktree_registration(iw.repo_dir, wp, iw.temp_branch)
     if registration == "inconclusive" { return Ok(unverified_worktree_note("integration_worktree", wp)) }
     if registration != "match" { return Ok(f"[preserved integration_worktree={wp}] cleanup skipped: worktree path and branch do not match registration") }

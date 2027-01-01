@@ -1299,3 +1299,44 @@ test "native Gemini rejects contradictory failure signals at every envelope leve
     assert result.tool_calls.len() == 1
     assert result.tool_calls[0].input_json.contains(r#""type":"response.incomplete""#)
 }
+
+test "D1 JSON routes reject foreign termination markers while preserving tool data" {
+    let data = r#"{"stop_reason":"max_tokens","finish_reason":"length","finishReason":"SAFETY","refusal":{"reason":"argument"},"incomplete_details":true}"#
+    let chat = r#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"c","function":{"name":"write","arguments":"# + data + "}}]}}]}"
+    let anth = r#"{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"c","name":"write","input":"# + data + "}]}"
+    let gemini = r#"{"tools":[{"functionDeclarations":[{"name":"write","parameters":{"properties":"# + data + r#"}}]}],"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"write","args":"# + data + "}}]}}]}"
+    let responses = r#"{"status":"completed","output":[{"type":"function_call","call_id":"c","name":"write","arguments":"# + json_escape(data) + "}]}"
+    for route in [("openai_chat", chat), ("anthropic_messages", anth), ("gemini", gemini), ("openai_responses", responses)] {
+        let (protocol, body) = route
+        let parsed = parse_adapter_response_body(protocol, "test", "model", body, 100)?
+        assert parsed.tool_calls.len() == 1 and parsed.tool_calls[0].input_json == data
+        let prefix = body[..body.len() - 1] + r#","records":[{"#
+        for marker in [r#""stop_reason":"max_tokens""#, r#""finish_reason":"length""#, r#""finish_reason":"unexpected""#, r#""finishReason":"MAX_TOKENS""#, r#""promptFeedback":{"blockReason":"SAFETY"}"#, r#""safetyRatings":[{"blocked":true}]"#, r#""type":"response.refusal.done""#, r#""status":"failed""#, r#""status":"incomplete""#, r#""incomplete_details":{}"#] {
+            assert parse_adapter_response_body(protocol, "test", "model", prefix + marker + "}]}", 100).is_err()
+        }
+        let clean = prefix + r#""refusal":null},{"refusal":""},{"refusal":{ }},{"refusal":[ ]},{"finishReason":"STOP"}]}"#
+        assert parse_adapter_response_body(protocol, "test", "model", clean, 100)?.tool_calls[0].input_json == data
+    }
+    let mixed_chat = chat[..chat.len() - 1] + r#","stop_reason":"max_tokens"}"#
+    let mixed_anth = anth[..anth.len() - 1] + r#","choices":[{"finish_reason":"length"}]}"#
+    assert parse_adapter_response_body("openai_chat", "test", "model", mixed_chat, 100).is_err()
+    assert parse_adapter_response_body("anthropic_messages", "test", "model", mixed_anth, 100).is_err()
+    assert parse_openai_response(mixed_chat).is_err()
+    assert parse_anthropic_response(mixed_anth).is_err()
+    let nested_candidate = gemini[..gemini.len() - 1] + r#","records":{"candidates":{"finishReason":"MAX_TOKENS"}}}"#
+    assert parse_adapter_response_body("gemini", "test", "model", nested_candidate, 100).is_err()
+    let native_limit = gemini.replace(r#""finishReason":"STOP""#, r#""finishReason":"MAX_TOKENS""#)
+    assert parse_adapter_response_body("gemini", "test", "model", native_limit, 100)?.stop_reason == "length"
+}
+
+test "D1 CLI bridges reject explicit refusal outside tool arguments" {
+    let args = r#"{"refusal":["tool data"],"finishReason":"MAX_TOKENS","stop_reason":"max_tokens"}"#
+    let output = r#"{"output":{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"c","function":{"name":"write","arguments":"# + args + "}}]}}]}}"
+    for provider in ["generic", "agy", "claude", "gemini"] {
+        assert parse_adapter_response_body("cli_bridge", provider, "model", output, 100)?.tool_calls[0].input_json == args
+        let prefix = output[..output.len() - 1] + r#","records":[{"response":{"refusal":"#
+        for refusal in [r#""denied""#, r#"{"reason":"denied"}"#, r#"["denied"]"#] {
+            assert parse_adapter_response_body("cli_bridge", provider, "model", prefix + refusal + "}}]}", 100).is_err()
+        }
+    }
+}

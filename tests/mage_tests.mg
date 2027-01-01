@@ -1807,3 +1807,20 @@ test "Codex JSONL keeps MCP arguments opaque and rejects item envelope failures"
         assert parse_codex_jsonl_result("codex", "model", start + item.replace("mcp_tool_call", "command_execution") + finish, 100).is_err()
     }
 }
+
+test "D1 Codex JSONL rejects foreign truncation before returning a completed message" {
+    let start = r#"{"type":"turn.started"}"# + "\n"
+    let item = r#"{"type":"item.completed","item":{"type":"agent_message","id":"a","text":"finished"}}"# + "\n"
+    let complete = r#"{"type":"turn.completed"}"#
+    let data = r#"{"stop_reason":"max_tokens","finish_reason":"length","finishReason":"MAX_TOKENS","refusal":{"reason":"MCP data"}}"#
+    let mcp = r#"{"type":"item.completed","item":{"type":"mcp_tool_call","id":"m","arguments":"# + data + r#","input":"# + data + "}}\n"
+    let parsed = parse_codex_jsonl_result("codex", "model", start + mcp + item + complete, 100)?
+    assert parsed.assistant_text == "finished" and parsed.tool_calls.len() == 0
+    for marker in [r#""stop_reason":"max_tokens""#, r#""finish_reason":"length""#, r#""finishReason":"MAX_TOKENS""#, r#""refusal":{"reason":"denied"}"#] {
+        let record = r#","records":[{"# + marker + "}]}"
+        let early = start.trim()[..start.trim().len() - 1] + record + "\n"
+        let terminal = complete[..complete.len() - 1] + record
+        assert parse_codex_jsonl_result("codex", "model", early + item + complete, 100).is_err()
+        assert parse_codex_jsonl_result("codex", "model", start + item + terminal, 100).is_err()
+    }
+}

@@ -906,3 +906,34 @@ test "Chat and Anthropic streams reject mixed Gemini markers and preserve named 
         assert call_provider_wire("anthropic_messages", anth + named + frame + anth_end).is_err()
     }
 }
+
+test "D1 Chat and Anthropic SSE reject each other's truncation markers" with net, fake_clock(4600), async {
+    let input = r#"{"stop_reason":"max_tokens","finish_reason":"length","refusal":["tool input"]}"#
+    let chat = r#"{"choices":[{"delta":{"tool_calls":[{"id":"c","function":{"name":"write","arguments":"# + json_escape(input) + r#"}}]},"finish_reason":"tool_calls"}]"#
+    let chat_end = response_data("[DONE]")
+    assert call_provider_wire("openai_chat", response_data(chat + "}") + chat_end)?.tool_calls[0].input_json == input
+    assert call_provider_wire("openai_chat", response_data(chat + r#","stop_reason":"max_tokens"}"#) + chat_end).is_err()
+    let anth = responses_wire_event("content_block_start", r#"{"index":0,"content_block":{"type":"tool_use","id":"c","name":"write","input":"# + input + "}}")
+    let anth_end = responses_wire_event("content_block_stop", r#"{"index":0}"#) + responses_wire_event("message_delta", r#"{"delta":{"stop_reason":"tool_use"}}"#)
+    assert call_provider_wire("anthropic_messages", anth + anth_end + responses_wire_event("message_stop", "{}"))?.tool_calls[0].input_json == input
+    assert call_provider_wire("anthropic_messages", anth + anth_end + responses_wire_event("message_stop", r#"{"choices":[{"finish_reason":"length"}]}"#)).is_err()
+}
+
+test "D1 Responses SSE validates failure markers on early events and on completion" with net, fake_clock(4700), async {
+    let input = r#"{"promptFeedback":{"blockReason":"SAFETY"},"finish_reason":"length","refusal":{"reason":"tool data"}}"#
+    let call = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"# + input + "}"
+    let created = response_data(r#"{"type":"response.created","response":{"status":"in_progress"}}"#)
+    let added = responses_wire_event("response.output_item.added", r#"{"output_index":0,"item":"# + call + "}")
+    let complete = response_completion_data(call)
+    let accepted = created + added + complete
+    assert call_responses_wire(accepted)?.tool_calls[0].input_json == input
+    assert parse_adapter_response_body("openai_responses", "test", "model", accepted, 100)?.tool_calls[0].input_json == input
+    for marker in [r#""promptFeedback":{"blockReason":"SAFETY"}"#, r#""safetyRatings":[{"blocked":true}]"#, r#""candidates":[{"finishReason":"MAX_TOKENS"}]"#, r#""finish_reason":"content_filter""#, r#""stop_reason":"max_tokens""#, r#""incomplete_details":{}"#, r#""refusal":["denied"]"#] {
+        let early = response_data(r#"{"type":"response.created","response":{"status":"in_progress"},"# + marker + "}")
+        let terminal = complete.replace(r#""status":"completed""#, r#""status":"completed","# + marker)
+        for wire in [early + complete, created + terminal] {
+            assert parse_adapter_response_body("openai_responses", "test", "model", wire, 100).is_err()
+            assert call_responses_wire(wire).is_err()
+        }
+    }
+}

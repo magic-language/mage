@@ -497,8 +497,9 @@ priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec
     let status_writer = scenario == "status_writer"
     let uncertain = scenario == "uncertain"
     let integration_timeout = scenario == "integration_timeout"
+    let verify_timeout = scenario == "verify_timeout"
     let switched = scenario == "switched"
-    let timeout = if cleanup_timeout or post_marker { "6" } else if original_mismatch { "15" } else if uncertain or integration_timeout { "4" } else if scenario == "verify_phrase" or preserve or cleanup_failure or status_writer or switched or scenario == "dirfd" { "10" } else { "2" }
+    let timeout = if cleanup_timeout or post_marker { "6" } else if original_mismatch { "15" } else if uncertain or integration_timeout or verify_timeout { "4" } else if scenario == "verify_phrase" or preserve or cleanup_failure or status_writer or switched or scenario == "dirfd" { "10" } else { "2" }
     let mut vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": timeout}
     if uncertain {
         install_uncertain_promotion_hook(dir, marker, true)?
@@ -614,7 +615,7 @@ exec /usr/bin/rmdir "$@"
         if rc != 0 { return Err(err) }
         let path = env_get("PATH").unwrap_or("/usr/bin:/bin")
         vars.insert("PATH", f"{scratch}:{path}")
-    } else if scenario != "verify_phrase" {
+    } else if scenario != "verify_phrase" and not verify_timeout {
         install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_wt_*) pwd > {marker}; sleep 2.5; touch {finished};; esac")?
     }
     let recipe = f"{scratch}/recipe.json"
@@ -626,10 +627,13 @@ exec /usr/bin/rmdir "$@"
     let url = f"{host}:{port}/v1/chat/completions"
     let root = deadline_test_root()?
     let magic = resolve_magic_bin()
+    let verify = if scenario == "verify_phrase" { timeout_phrase_verifier() } else if verify_timeout {
+        f"case \"$PWD\" in /tmp/mage_refinery_*) touch {marker}; exec sleep 8;; esac"
+    } else { "true" }
     let mut result: Result<(i64, str, str), str> = Err("not run")
     scope {
         spawn deadline_test_server(srv, "")
-        result = exec_run_ex(magic, ["run", "src/main.mg", "--", "team", "--recipe", recipe, "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--workers", "1", "--watchdog-ms", "10", "--verify-cmd", if scenario == "verify_phrase" { timeout_phrase_verifier() } else { "true" }], root, vars, "", 30000)
+        result = exec_run_ex(magic, ["run", "src/main.mg", "--", "team", "--recipe", recipe, "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--workers", "1", "--watchdog-ms", "10", "--verify-cmd", verify], root, vars, "", 30000)
         let _ = http_get(f"{host}:{port}/shutdown")
     }
     let (rc, out, err) = result?
@@ -706,6 +710,12 @@ exec /usr/bin/rmdir "$@"
         assert out.contains("\"failure_phase\":\"verify_failed\"")
         assert out.contains("verify_failed (rc=7): hard_timeout after promotion post_promotion_verify_timed_out")
         assert not out.contains("\"status\":\"hard_timeout\"")
+        assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
+    } else if verify_timeout {
+        assert rc != 0
+        assert fs_exists(marker)?
+        assert out.contains("\"failure_phase\":\"hard_timeout\"")
+        assert out.split("hard_timeout before promotion").len() == 2
         assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
     } else if post_marker {
         let path = fs_read_text(marker)?.trim()
@@ -791,7 +801,19 @@ test "v0521 team reports hard_timeout on integration timeout" with fs, exec, net
 test "team classifies timeout phrases printed by a verifier as verify_failed" with fs, exec, net, env, async, rand {
     check_team_checkout("verify_phrase")?
 }
-priv fn astra_parent_server(srv: i64) -> Result<void, str> needs { net } {
+
+test "team reports an expired integration verifier phase once" with fs, exec, net, env, async, rand {
+    check_team_checkout("verify_timeout")?
+}
+priv fn astra_parent_server(srv: i64, file_list: str) -> Result<void, str> needs { net } {
+    let files = file_list.split(",")
+    let mut specs: [str] = []
+    for i in 0..files.len() {
+        let file = files[i]
+        let id = if files.len() == 1 { "fix" } else { f"fix{i}" }
+        specs.push(f"{{\"id\":\"{id}\",\"prompt\":\"ASTRA_WORKER_FIX {file}\",\"owned_files\":[\"{file}\"]}}")
+    }
+    let delegate_args = f"{{\"tasks\":[{specs.join(",")}]}}"
     let mut requests: i64 = 0
     while true {
         let conn = http_accept(srv)?
@@ -804,15 +826,19 @@ priv fn astra_parent_server(srv: i64) -> Result<void, str> needs { net } {
         let mut tool = "submit"
         let mut args = r#"{"summary":"parent fixed summary"}"#
         if body.contains("ASTRA_WORKER_FIX") and not body.contains("ASTRA_PARENT_DELEGATE") {
-            if body.contains("ok path=val.txt") {
-                args = r#"{"summary":"worker finished"}"#
-            } else {
-                tool = "write"
-                args = r#"{"path":"val.txt","content":"fixed\n"}"#
+            for file in files {
+                if not body.contains(f"ASTRA_WORKER_FIX {file}") { continue }
+                if body.contains(f"ok path={file}") {
+                    args = r#"{"summary":"worker finished"}"#
+                } else {
+                    tool = "write"
+                    args = f"{{\"path\":\"{file}\",\"content\":\"fixed\\n\"}}"
+                }
+                break
             }
         } else if not body.contains("delegate_result merged=") {
             tool = "delegate"
-            args = r#"{"tasks":[{"id":"fix","prompt":"ASTRA_WORKER_FIX val.txt","owned_files":["val.txt"]}]}"#
+            args = delegate_args
         }
         if body.contains("verify_failed (rc=7): hard_timeout after promotion post_promotion_verify_timed_out") and body.contains("delegate_result merged=0/1 pool=1") and not body.contains("pool=1 hard_timeout") {
             args = r#"{"summary":"parent fixed summary with verify_failed"}"#
@@ -835,9 +861,18 @@ priv fn check_astra_session(scenario: str, json: bool) -> Result<void, str> need
     let preexisting = scenario == "preexisting"
     let tagged = scenario == "tagged"
     let original_mismatch = scenario == "original_mismatch"
+    let marker_failure = scenario == "marker_failure"
+    let marker_timeout = scenario == "marker_timeout"
     if preexisting { fs_write_text(f"{dir}/.git/mage-promotion-uncertain", "existing marker\n")? }
     let promoted = f"{scratch}/promoted"
     if uncertain { install_uncertain_promotion_hook(dir, promoted, true)? }
+    let promotion_marker = f"{dir}/.git/mage-promotion-uncertain"
+    if marker_failure {
+        let hook = f"{dir}/.git/hooks/post-merge"
+        fs_write_text(hook, f"#!/bin/sh\nif [ \"$PWD\" = '{dir}' ]; then echo keep > '{promotion_marker}/draft'; fi\n")?
+        let (rc, _, err) = exec_run("chmod", ["+x", hook], dir, 2000)?
+        if rc != 0 { return Err(err) }
+    }
     let spill = if cleanup_timeout { "" } else { "; mkdir -p .mage/spill; echo keep > .mage/spill/step_user" }
     install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret{delay};; /tmp/mage_delegate_*) pwd > {worker}{spill};; esac")?
     let srv = http_listen("127.0.0.1:0")?
@@ -846,7 +881,15 @@ priv fn check_astra_session(scenario: str, json: bool) -> Result<void, str> need
     let host = "http:" + "/" + "/127.0.0.1"
     let url = f"{host}:{port}/v1/chat/completions"
     let root = deadline_test_root()?
-    let mut vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": if scenario == "timeout" { "3" } else if uncertain { "4" } else if cleanup_timeout { "5" } else { "15" }}
+    let mut vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": if scenario == "timeout" { "3" } else if uncertain or marker_timeout { "4" } else if cleanup_timeout { "5" } else { "15" }}
+    if marker_timeout {
+        let shim = f"{scratch}/rmdir"
+        fs_write_text(shim, f"#!/bin/sh\nif [ \"$1\" = -- ] && [ \"$2\" = '{promotion_marker}' ]; then exec sleep 8; fi\nexec /usr/bin/rmdir \"$@\"\n")?
+        let (rc, _, err) = exec_run("chmod", ["+x", shim], scratch, 2000)?
+        if rc != 0 { return Err(err) }
+        let path = env_get("PATH").unwrap_or("/usr/bin:/bin")
+        vars.insert("PATH", f"{scratch}:{path}")
+    }
     if cleanup_timeout or original_mismatch {
         let shim = f"{scratch}/git"
         let script = if original_mismatch {
@@ -877,7 +920,7 @@ exec /usr/bin/git "$@"
     let mut result: Result<(i64, str, str), str> = Err("not run")
     let bin = resolve_magic_bin()
     scope {
-        spawn astra_parent_server(srv)
+        spawn astra_parent_server(srv, "val.txt")
         result = exec_run_ex(bin, args, root, vars, "", 20000)
         let _ = http_get(f"{host}:{port}/shutdown")
     }
@@ -889,6 +932,11 @@ exec /usr/bin/git "$@"
         assert not out.contains("hard_timeout")
         assert out.contains("[uncertain_marker=present marker=")
         assert fs_read_text(f"{dir}/.git/mage-promotion-uncertain")? == "existing marker\n"
+    } else if marker_failure or marker_timeout {
+        assert out.contains("[promotion_uncertain=true]")
+        assert out.contains("[ref_advanced=true checkout_verified=true]")
+        assert out.contains(f"[uncertain_marker=present marker={promotion_marker}]")
+        assert out.contains("hard_timeout after promotion") == marker_timeout
     } else if scenario == "timeout" or uncertain or cleanup_timeout {
         assert out.contains("hard_timeout")
     } else {
@@ -920,6 +968,13 @@ exec /usr/bin/git "$@"
         if not out.contains("hard_timeout after promotion") { return Err(f"missing post-promotion timeout: {out} {err}") }
         assert out.contains("\"tasks_merged\":0")
         assert_uncertain_promotion(dir, base, promoted, out)?
+    } else if marker_failure or marker_timeout {
+        assert rc != 0
+        assert deadline_test_git(dir, ["rev-parse", "HEAD"])? != base
+        assert deadline_test_git(dir, ["status", "--porcelain", "--untracked-files=no"])? == ""
+        assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+        assert fs_exists(promotion_marker)?
+        if marker_failure { assert fs_read_text(f"{promotion_marker}/draft")? == "keep\n" }
     } else {
         assert rc != 0
         assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
@@ -1002,4 +1057,219 @@ test "delegate ignores recovery tags printed by its verifier" with fs, exec, net
 
 test "delegate reports a switched original integration worktree path" with fs, exec, net, env, async, rand {
     check_astra_session("original_mismatch", true)?
+}
+
+test "delegate retains checkout verification when promotion marker removal fails" with fs, exec, net, env, async, rand {
+    check_astra_session("marker_failure", true)?
+}
+
+test "delegate retains checkout verification when promotion marker removal times out" with fs, exec, net, env, async, rand {
+    check_astra_session("marker_timeout", true)?
+}
+
+priv fn recovery_test_server(srv: i64, mode: str) -> Result<void, str> needs { net } {
+    if mode == "delegate" { return astra_parent_server(srv, "val.txt") }
+    let _ = deadline_test_server(srv, "")?
+    return Ok()
+}
+
+priv fn check_recovery_reporting(mode: str, checkout: str, movement: str) -> Result<void, str> needs { fs, exec, net, env, async, rand } {
+    let scratch = f"/tmp/mage_recovery_reporting_{rand_u64()}"
+    let dir = f"{scratch}/repo"
+    let _ = deadline_test_repo(dir)?
+    defer exec_run("rm", ["-rf", "--", scratch], "/tmp", 2000)
+    let worker = f"{scratch}/worker"
+    let integration = f"{scratch}/integration"
+    install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {integration};; /tmp/mage_wt_*|/tmp/mage_repair_*|/tmp/mage_delegate_*) pwd > {worker};; esac")?
+    let moved = f"{scratch}/saved checkout"
+    let original_file = if checkout == "worker" { worker } else { integration }
+    let mut verify = "true"
+    if movement == "ignored" {
+        verify = "case \"$PWD\" in /tmp/mage_refinery_*) echo keep > local.secret;; esac"
+    } else {
+        let hook = f"{dir}/.git/hooks/post-merge"
+        let move_cmd = if movement == "registered" { "git worktree move" } else { "mv --" }
+        fs_write_text(hook, f"#!/bin/sh\nif [ \"$PWD\" = '{dir}' ]; then\n original=$(cat '{original_file}') && {move_cmd} \"$original\" '{moved}' && echo keep > '{moved}/draft.txt'\nfi\n")?
+        let (rc, _, err) = exec_run("chmod", ["+x", hook], dir, 2000)?
+        if rc != 0 { return Err(err) }
+    }
+    let recipe = f"{scratch}/recipe.json"
+    let oracle = f"{scratch}/oracle.sh"
+    if mode == "team" {
+        fs_write_text(recipe, f"{{\"repo_dir\":{json_escape(dir)},\"tasks\":[{{\"id\":\"fix\",\"prompt\":\"Fix val.txt\",\"owned_files\":[\"val.txt\"]}}]}}")?
+    } else if mode == "repair" {
+        let passing = r#"{"score":1,"total":1,"holdout_score":1,"holdout_total":1,"passing_fixtures":["f1"],"clusters":[]}"#
+        let failing = r#"{"score":0,"total":1,"holdout_score":0,"holdout_total":1,"passing_fixtures":[],"clusters":[{"id":"c1","summary":"Fix val.txt","files":["val.txt"]}]}"#
+        fs_write_text(oracle, f"if grep -q fixed val.txt; then echo '{passing}'; else echo '{failing}'; fi\n")?
+    }
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let host = "http:" + "/" + "/127.0.0.1"
+    let url = f"{host}:{port}/v1/chat/completions"
+    let mut args = ["run", "src/main.mg", "--"]
+    let mode_args = if mode == "team" {
+        ["team", "--recipe", recipe, "--workers", "1", "--verify-cmd", verify, "--watchdog-ms", "10"]
+    } else if mode == "repair" {
+        ["repair", "--repo", dir, "--oracle-cmd", f"sh {oracle}", "--workers", "1", "--max-waves", "1", "--verify-cmd", verify, "--watchdog-ms", "10"]
+    } else {
+        ["ASTRA_PARENT_DELEGATE", "--dir", dir, "--workers", "2", "--mode", "swarm", "--verify", verify, "--json"]
+    }
+    for arg in mode_args { args.push(arg) }
+    for arg in ["--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini"] { args.push(arg) }
+    let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": "5"}
+    let root = deadline_test_root()?
+    let mut result: Result<(i64, str, str), str> = Err("not run")
+    scope {
+        spawn recovery_test_server(srv, mode)
+        result = exec_run_ex(resolve_magic_bin(), args, root, vars, "", 12000)
+        let _ = http_get(f"{host}:{port}/shutdown")
+    }
+    let (rc, out, err) = result?
+    let merged = if mode == "team" { "\"merge_ok\":true" } else if mode == "repair" { "\"merges_ok\":1" } else { "\"tasks_merged\":1" }
+    if rc != 0 or not out.contains(merged) { return Err(f"{mode} did not merge: {out} {err}") }
+    let worker_path = fs_read_text(worker)?.trim()
+    let segments = worker_path.split("/")
+    let leaf = segments[segments.len() - 1]
+    let wave = if mode == "repair" { "/wave_1" } else { "" }
+    let worker_root = worker_path[..worker_path.len() - leaf.len() - 1 - wave.len()]
+    assert not fs_exists(worker_root)?
+    if mode != "delegate" { assert out.contains("\"preserved_worktrees_root\":\"\"") }
+    if movement == "ignored" {
+        assert_preservation_note(dir, integration, out)?
+    } else {
+        let original = fs_read_text(original_file)?.trim()
+        assert not fs_exists(original)?
+        assert fs_read_text(f"{moved}/draft.txt")? == "keep\n"
+        let registrations = deadline_test_git(dir, ["worktree", "list", "--porcelain"])?
+        if movement == "registered" {
+            assert registrations.contains(f"worktree {moved}")
+            let branch = deadline_test_git(moved, ["branch", "--show-current"])?
+            let label = if checkout == "worker" { f"branch={branch} worktree" } else { "integration_worktree" }
+            assert out.contains(f"[preserved {label}={moved}]")
+        } else {
+            assert registrations.contains(f"worktree {original}")
+            assert registrations.contains("prunable")
+            assert out.contains(f"[stale worktree={original}]")
+        }
+    }
+    return Ok()
+}
+
+test "team reports a moved worker registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("team", "worker", "registered")?
+}
+
+test "team reports a stale worker registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("team", "worker", "filesystem")?
+}
+
+test "team reports a moved integration registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("team", "integration", "registered")?
+}
+
+test "team reports a stale integration registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("team", "integration", "filesystem")?
+}
+
+test "repair reports a moved worker registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("repair", "worker", "registered")?
+}
+
+test "repair reports a stale worker registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("repair", "worker", "filesystem")?
+}
+
+test "repair reports a moved integration registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("repair", "integration", "registered")?
+}
+
+test "repair reports a stale integration registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("repair", "integration", "filesystem")?
+}
+
+test "delegate reports a moved worker registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("delegate", "worker", "registered")?
+}
+
+test "delegate reports a stale worker registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("delegate", "worker", "filesystem")?
+}
+
+test "delegate reports a moved integration registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("delegate", "integration", "registered")?
+}
+
+test "delegate reports a stale integration registration" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("delegate", "integration", "filesystem")?
+}
+
+test "team removes the worker root when only integration survives" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("team", "integration", "ignored")?
+}
+
+test "repair removes the worker root when only integration survives" with fs, exec, net, env, async, rand {
+    check_recovery_reporting("repair", "integration", "ignored")?
+}
+
+priv fn check_delegate_timeout_tasks(count: i64) -> Result<void, str> needs { fs, exec, net, env, async, rand } {
+    let scratch = f"/tmp/mage_delegate_timeout_tasks_{rand_u64()}"
+    let dir = f"{scratch}/repo"
+    let _ = deadline_test_repo(dir)?
+    defer exec_run("rm", ["-rf", "--", scratch], "/tmp", 2000)
+    let mut files: [str] = []
+    for i in 0..count {
+        let file = f"task{i}.txt"
+        fs_write_text(f"{dir}/{file}", "broken\n")?
+        files.push(file)
+    }
+    let _ = deadline_test_git(dir, ["add", "."])?
+    let _ = deadline_test_git(dir, ["commit", "-m", "add task files"])?
+    let worker_path_file = f"{scratch}/worker"
+    install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_delegate_*) pwd > {worker_path_file};; esac")?
+    let shim = f"{scratch}/git"
+    fs_write_text(shim, r#"#!/bin/sh
+case "$PWD:$*" in /tmp/mage_delegate_*.cleanup_*:'ls-files -v -z') exec sleep 10;; esac
+exec /usr/bin/git "$@"
+"#)?
+    let (mode_rc, _, mode_err) = exec_run("chmod", ["+x", shim], scratch, 2000)?
+    if mode_rc != 0 { return Err(mode_err) }
+    let path = env_get("PATH").unwrap_or("/usr/bin:/bin")
+    let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": "5", "PATH": f"{scratch}:{path}"}
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let host = "http:" + "/" + "/127.0.0.1"
+    let url = f"{host}:{port}/v1/chat/completions"
+    let root = deadline_test_root()?
+    let args = ["run", "src/main.mg", "--", "ASTRA_PARENT_DELEGATE", "--dir", dir, "--workers", f"{count}", "--mode", "swarm", "--verify", "true", "--json", "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini"]
+    let file_list = files.join(",")
+    let mut result: Result<(i64, str, str), str> = Err("not run")
+    scope {
+        spawn astra_parent_server(srv, file_list)
+        result = exec_run_ex(resolve_magic_bin(), args, root, vars, "", 12500)
+        let _ = http_get(f"{host}:{port}/shutdown")
+    }
+    let (rc, out, err) = result?
+    let worker_path = fs_read_text(worker_path_file)?.trim()
+    let components = worker_path.split("/")
+    let leaf = components[components.len() - 1]
+    let worker_root = worker_path[..worker_path.len() - leaf.len() - 1]
+    if worker_root.starts_with("/tmp/mage_delegate_") {
+        let _ = exec_run("rm", ["-rf", "--", worker_root], "/tmp", 2000)?
+    }
+    if rc == 0 or not out.contains("\"tasks_merged\":1") { return Err(f"expected one promoted task: {out} {err}") }
+    for i in 0..count {
+        let phase = if fs_read_text(f"{dir}/{files[i]}")? == "fixed\n" { "after" } else { "before" }
+        assert out.contains(f"hard_timeout {phase} promotion (task=fix{i})")
+    }
+    return Ok()
+}
+
+test "delegate attributes each timeout phase to its task in a two task run" with fs, exec, net, env, async, rand {
+    check_delegate_timeout_tasks(2)?
+}
+
+test "delegate attributes each timeout phase to its task in a four task run" with fs, exec, net, env, async, rand {
+    check_delegate_timeout_tasks(4)?
 }

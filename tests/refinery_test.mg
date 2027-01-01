@@ -1751,3 +1751,24 @@ test "committed cleanup recovery purges trash and restores exact admin modes" wi
     assert not fs_exists(dest)?
     assert t_shell(dir, "stat -c %a -- \"$1\" \"$1/HEAD\"", [admin])? == "775\n664"
 }
+
+test "integration cleanup reports moved and stale registrations for missing paths" with fs, exec, rand, fake_clock(2000) {
+    let dir = f"/tmp/mage_rf_missing_{rand_u64()}"
+    let moved = f"{dir}/saved checkout"
+    init_test_repo(dir)?
+    defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+    let iw = create_integration_worktree(dir, "master", "moved_checkout")?
+    let original = iw.worktree_path
+    defer t_shell("/tmp", "rm -rf -- \"$1\"", [original])
+    let _ = tgit_ok(dir, ["worktree", "move", original, moved], 1000)?
+    fs_write_text(f"{moved}/draft.txt", "draft\n")?
+    assert not fs_exists(original)?
+    assert cleanup_integration_worktree(iw)?.contains(f"[preserved integration_worktree={moved}]")
+    assert fs_read_text(f"{moved}/draft.txt")? == "draft\n"
+    let _ = tgit_ok(dir, ["worktree", "move", moved, original], 1000)?
+    let _ = t_shell(dir, "mv -- \"$1\" \"$2\"", [original, moved])?
+    assert cleanup_integration_worktree(iw)? == f"[stale worktree={original}]"
+    assert fs_read_text(f"{moved}/draft.txt")? == "draft\n"
+    let _ = tgit_ok(dir, ["worktree", "prune", "--expire", "now"], 1000)?
+    assert cleanup_integration_worktree(iw)? == ""
+}

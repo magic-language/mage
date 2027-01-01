@@ -675,6 +675,7 @@ fn parse_reported_cost_micro_usd(usage_json: str) -> i64 {
 
 fn provider_failure_event(event_name: str) -> bool {
     let kind = event_name.trim().to_lower()
+    if kind == "response.refusal.delta" or kind == "response.refusal.done" { return true }
     for failure in ["failed", "failure", "error", "incomplete", "cancelled", "canceled", "aborted", "timed_out", "timeout", "expired", "denied", "refused", "rejected", "refusal", "content_filter", "filtered", "truncated", "length", "max_tokens", "max_output_tokens"] {
         if kind == failure or kind.ends_with("." + failure) { return true }
     }
@@ -689,8 +690,16 @@ fn terminal_provider_status(status: str) -> bool {
     return status == "completed" or status == "complete" or status == "succeeded" or status == "success" or status == "ok" or status == "done" or status == "finished"
 }
 
-fn provider_failure_field(key: str, token: str) -> bool {
-    return (key == "error" and token != "null") or (key == "is_error" and token == "true") or ((key == "ok" or key == "success") and token == "false")
+fn provider_progress_status(status: str) -> bool {
+    return status == "in_progress" or status == "queued"
+}
+
+fn validate_provider_status(token: str, allow_progress: bool) -> Result<str, str> {
+    let status = json_parse_str(token)?.trim().to_lower()
+    if status != "" and not terminal_provider_status(status) and not (allow_progress and provider_progress_status(status)) {
+        return Err("provider: json envelope status indicates failure or non-completion")
+    }
+    return Ok(status)
 }
 
 fn provider_tool_data(obj: str, key: str, context: str, streaming: bool) -> Result<bool, str> {
@@ -714,20 +723,22 @@ fn provider_tool_data(obj: str, key: str, context: str, streaming: bool) -> Resu
 }
 
 fn provider_schema_field(context: str, key: str) -> bool {
-    if context == "tool_definition" { return ["parameters", "input_schema", "schema"].contains(key) }
-    if context == "tool_function" { return ["parameters", "input_schema", "schema"].contains(key) }
+    if context == "tool_definition" or context == "tool_function" {
+        return ["parameters", "parametersJsonSchema", "input_schema", "schema"].contains(key)
+    }
     return context == "schema_record" and key == "schema"
 }
 
 fn provider_child_context(context: str, key: str, kind: str) -> str {
     if key == "" { return context }
     if key == "choices" { return "chat_choice" }
-    if context == "chat_choice" and (key == "message" or key == "delta") { return "chat_message" }
+    if (context == "chat_choice" or context == "chat_root_choice") and (key == "message" or key == "delta") { return "chat_message" }
     if context == "chat_message" and key == "tool_calls" { return "chat_call" }
     if context == "chat_call" and key == "function" { return "chat_function" }
     if context == "tool_definition" and key == "function" { return "tool_function" }
+    if context == "tool_definition" and key == "functionDeclarations" { return "tools_array" }
     if key == "output" or (key == "item" and (kind == "response.output_item.added" or kind == "response.output_item.done")) { return "responses_item" }
-    if key == "content" and context == "gemini_candidate" { return "gemini_content" }
+    if key == "content" and (context == "gemini_candidate" or context == "gemini_root_candidate") { return "gemini_content" }
     if key == "content" or (key == "content_block" and kind == "content_block_start") { return "anthropic_block" }
     if key == "delta" and kind == "content_block_delta" { return "anthropic_delta" }
     if key == "delta" and kind == "message_delta" { return "anthropic_message_delta" }
@@ -823,10 +834,6 @@ fn validate_chat_choices(choices: [str], streaming: bool) -> Result<void, str> {
         for key in ["message", "delta"] {
             let mut indices: Map<i64, bool> = {}
             let msg = json_get_raw(choice, key).unwrap_or("{}")
-            let refusal = json_get_raw(msg, "refusal").unwrap_or("null")
-            if refusal != "null" and json_parse_str(refusal).unwrap_or("refusal") != "" {
-                return Err("provider: chat refusal")
-            }
             let calls = json_get_raw(msg, "tool_calls").unwrap_or("null")
             if calls != "null" {
                 let records = json_array_items(calls)?
@@ -853,6 +860,36 @@ fn provider_stop_reason(obj: str, key: str, fallback: str, anthropic: bool) -> R
     let allowed = if anthropic { reason == "stop_sequence" or reason == "pause_turn" } else { reason == "stop" or reason == "tool_calls" or reason == "function_call" }
     if not common and not allowed { return Err(f"provider: invalid {key}: {reason}") }
     return Ok(reason)
+}
+
+priv fn provider_has_refusal(token: str) -> bool {
+    if token == "null" { return false }
+    if token.starts_with("{") { return token.byte_at(envelope_json_ws(token, 1)) != 125 }
+    if token.starts_with("[") { return token.byte_at(envelope_json_ws(token, 1)) != 93 }
+    return json_parse_str(token).unwrap_or("refusal") != ""
+}
+
+fn validate_provider_markers(obj: str, key: str, token: str, context: str, native_stop: bool) -> Result<void, str> {
+    if key == "incomplete_details" and token != "null" {
+        return Err("provider: incomplete_details indicates non-completion")
+    }
+    if key == "refusal" and provider_has_refusal(token) {
+        return Err("provider: refusal in json envelope")
+    }
+    if key == "error" and token != "null" {
+        return Err("provider: json envelope contains an error")
+    }
+    if (key == "is_error" and token == "true") or ((key == "ok" or key == "success") and token == "false") {
+        return Err("provider: json envelope contains a failure flag")
+    }
+    if key == "finish_reason" or key == "stop_reason" {
+        let reason = provider_stop_reason(obj, key, "", key == "stop_reason")?
+        if not native_stop and provider_failure_event(reason) {
+            return Err(f"provider: incomplete json envelope {key}")
+        }
+    }
+    if key == "native_finish_reason" { let _ = native_finish_reason(obj)? }
+    return validate_gemini_marker(obj, key, token, context, native_stop)
 }
 
 fn envelope_json_ws(body: str, start: i64) -> i64 {
@@ -948,13 +985,15 @@ priv fn provider_json_values_equal(left: str, right: str, depth: i64) -> bool {
     return a.starts_with("\"") and json_parse_str(a).unwrap_or("") == json_parse_str(b).unwrap_or(b)
 }
 
-priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bool, context: str, event_kind: str) -> Result<i64, str> {
+priv fn validate_provider_value(body: str, start: i64, depth: i64, protocol: str, streaming: bool, context: str, event_kind: str) -> Result<i64, str> {
     let first = body.byte_at(start)
     if first != 123 and first != 91 { return Ok(envelope_json_scalar_end(body, start)) }
     if depth >= 16 { return Err("provider: json envelope exceeds nesting limit") }
     let close = if first == 123 { 125 } else { 93 }
     let mut pos = envelope_json_ws(body, start + 1)
     let mut seen: [str] = []
+    let obj = if first == 123 { body[start..envelope_json_end(body, start)] } else { "" }
+    let kind = if event_kind == "" { json_get_str(obj, "type").unwrap_or("") } else { event_kind }
     while body.byte_at(pos) != close {
         let mut key = ""
         if first == 123 {
@@ -964,26 +1003,25 @@ priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bo
             seen.push(key)
             pos = envelope_json_ws(body, envelope_json_ws(body, key_end) + 1)
         }
-        let obj = if first == 123 { body[start..envelope_json_end(body, start)] } else { "" }
-        let kind = if event_kind == "" { json_get_str(obj, "type").unwrap_or("") } else { event_kind }
         let tools = key == "tools" and body.byte_at(pos) == 91 and (depth == 0 or context == "schema_record" or context == "wrapper" or context == "responses_item")
-        let next_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" { if body.byte_at(pos) == 123 { "tool_definition" } else { "" } } else { provider_child_context(context, key, kind) }
+        let next_context = if protocol == "openai_chat" and depth == 0 and key == "choices" and body.byte_at(pos) == 91 {
+            "chat_root_choices"
+        } else if first == 91 and context == "chat_root_choices" and body.byte_at(pos) == 123 {
+            "chat_root_choice"
+        } else if tools {
+            "tools_array"
+        } else if first == 91 and context == "tools_array" {
+            if body.byte_at(pos) == 123 { "tool_definition" } else { "" }
+        } else {
+            provider_child_context(context, key, kind)
+        }
         let tool_data = ["arguments", "input", "partial_json", "args"].contains(key) and provider_tool_data(obj, key, context, streaming)?
         let opaque = (provider_schema_field(context, key) and body.byte_at(pos) == 123) or tool_data
-        let end = if opaque { envelope_json_end(body, pos) } else { validate_provider_value(body, pos, depth + 1, streaming, next_context, "")? }
+        let end = if opaque { envelope_json_end(body, pos) } else { validate_provider_value(body, pos, depth + 1, protocol, streaming, next_context, "")? }
         let token = body[pos..end]
-        if key == "incomplete_details" and token != "null" { return Err("provider: incomplete_details indicates non-completion") }
-        validate_gemini_marker(obj, key, token, context, false)?
-        if provider_failure_field(key, token) { return Err("provider: json envelope contains a failure marker") }
-        if key == "finish_reason" or key == "stop_reason" {
-            let reason = provider_stop_reason(obj, key, "", key == "stop_reason")?
-            let top_level_reason = (key == "finish_reason" and context == "chat_choice" and depth == 2) or (key == "stop_reason" and (depth == 0 or (streaming and depth == 1 and context == "anthropic_message_delta")))
-            if not top_level_reason and provider_failure_event(reason) { return Err("provider: incomplete nested provider record") }
-        }
-        if key == "native_finish_reason" { let _ = native_finish_reason(obj)? }
-        if key == "refusal" and token != "null" and json_parse_str(token).unwrap_or("refusal") != "" {
-            return Err("provider: refusal in json envelope")
-        }
+        let chat_stop = key == "finish_reason" and context == "chat_root_choice" and depth == 2
+        let anthropic_stop = protocol == "anthropic_messages" and key == "stop_reason" and (depth == 0 or (streaming and depth == 1 and context == "anthropic_message_delta"))
+        validate_provider_markers(obj, key, token, context, chat_stop or anthropic_stop)?
         if key == "choices" { validate_chat_choices(json_array_items(token)?, streaming)? }
         if key == "type" {
             let kind = json_parse_str(token).unwrap_or("").trim().to_lower()
@@ -992,10 +1030,7 @@ priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bo
             }
         }
         if key == "status" {
-            let status = json_parse_str(token)?.trim().to_lower()
-            if status != "" and not terminal_provider_status(status) and not (streaming and (status == "in_progress" or status == "queued")) {
-                return Err("provider: json envelope status indicates failure or non-completion")
-            }
+            let _ = validate_provider_status(token, streaming)?
         }
         pos = envelope_json_ws(body, end)
         if body.byte_at(pos) == 44 { pos = envelope_json_ws(body, pos + 1) }
@@ -1003,16 +1038,16 @@ priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bo
     return Ok(pos + 1)
 }
 
-fn validate_provider_envelope(body: str, streaming: bool) -> Result<void, str> {
-    return validate_provider_event_envelope(body, streaming, "")
+fn validate_provider_envelope(body: str, protocol: str) -> Result<void, str> {
+    return validate_provider_event_envelope(body, protocol, false, "")
 }
 
-priv fn validate_provider_event_envelope(body: str, streaming: bool, event_kind: str) -> Result<void, str> {
+priv fn validate_provider_event_envelope(body: str, protocol: str, streaming: bool, event_kind: str) -> Result<void, str> {
     let trimmed = body.trim()
     if not trimmed.starts_with("{") or not json_valid(trimmed) {
         return Err(if streaming { "sse_malformed_json" } else { "provider: invalid json envelope" })
     }
-    let _ = validate_provider_value(trimmed, 0, 0, streaming, "", event_kind)?
+    let _ = validate_provider_value(trimmed, 0, 0, protocol, streaming, "", event_kind)?
     return Ok()
 }
 priv fn chat_stream_call_new() -> ChatStreamCall {
@@ -1104,7 +1139,7 @@ fn openai_stream_acc_feed_event(mut acc: OpenAiStreamAcc, event_name: str, data_
         acc.saw_done = true
         return Ok(false)
     }
-    validate_provider_envelope(trimmed, true)?
+    validate_provider_event_envelope(trimmed, "openai_chat", true, "")?
     match json_get_str(trimmed, "provider") {
         Ok(p) {
             if p != "" {
@@ -1392,7 +1427,7 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
         return Err("sse_conflicting_anthropic_event_type")
     }
     let kind = if data_kind == "" { event } else { data_kind }
-    validate_provider_event_envelope(body, true, kind)?
+    validate_provider_event_envelope(body, "anthropic_messages", true, kind)?
     if acc.saw_stop_reason and (kind == "content_block_start" or kind == "content_block_delta" or kind == "message_start") {
         return Err("sse_activity_after_stop_reason")
     }
@@ -1730,7 +1765,7 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
 }
 
 fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
-    validate_provider_envelope(body, false)?
+    validate_provider_envelope(body, "anthropic_messages")?
     let stop_reason = provider_stop_reason(body, "stop_reason", "end_turn", true)?
     let raw_content = json_get_raw(body, "content")?
     let blocks = json_array_items(raw_content)?
@@ -1837,7 +1872,7 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
 }
 
 fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
-    validate_provider_envelope(body, false)?
+    validate_provider_envelope(body, "openai_chat")?
     let prov = match json_get_str(body, "provider") {
         Ok(p) => p
         Err(_) => ""
