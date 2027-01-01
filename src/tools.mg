@@ -1793,7 +1793,7 @@ while [ "$n" -le 10000 ]; do
     else
         name="${stem}_n${n}${ext}"
     fi
-    p="${dir}/${name}"
+    p="${name}"
     if [ ! -e "$p" ] && [ ! -L "$p" ] && (set -C; cat > "$p") 2>/dev/null; then
         printf '%s' "$name"
         exit 0

@@ -149,3 +149,15 @@ git worktree add -q -b w_col_only ../w_col_only
     assert n2 == ""
     assert not fs_exists(w_col_only)?
 }
+
+test "run returns command output when the spill directory is relative" with fs, exec, rand, fake_clock(1000) {
+    let dir = f"./mage_relative_spill_{rand_u64()}"
+    let spill = dir + "/.mage/spill"
+    fs_mkdir_all(dir)?
+    defer exec_run("rm", ["-rf", "--", dir], ".", 5000)
+
+    let (rc, out) = tool_run_ex(dir, spill, 3, 0, "echo", ["passed"], 5000)?
+    assert rc == 0
+    assert out.contains("artifact=step_3_c0.log")
+    assert fs_read_text(spill + "/step_3_c0.log")? == "passed\n"
+}
