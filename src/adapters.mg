@@ -730,6 +730,72 @@ priv fn make_turn_result(
     )
 }
 
+fn unique_json_object_keys(raw: str) -> Result<[str], str> {
+    let body = raw.trim()
+    if not tool_arguments_are_object(body) {
+        return Err("expected one JSON object")
+    }
+    let mut keys: [str] = []
+    let mut seen: Set<str> = Set.new()
+    let mut pos = envelope_json_ws(body, 1)
+    while body.byte_at(pos) != 125 {
+        let end = envelope_json_scalar_end(body, pos)
+        let key = json_parse_str(body[pos..end])?
+        if not seen.insert(key) {
+            return Err(f"duplicate JSON field: {key}")
+        }
+        keys.push(key)
+        let value = envelope_json_ws(body, envelope_json_ws(body, end) + 1)
+        pos = envelope_json_ws(body, envelope_json_end(body, value))
+        if body.byte_at(pos) == 44 { pos = envelope_json_ws(body, pos + 1) }
+    }
+    return Ok(keys)
+}
+
+fn provider_stop_is_incomplete(reason: str) -> bool {
+    let stop = reason.trim().to_lower()
+    return stop == "pause_turn" or stop == "paused" or provider_failure_event(stop)
+}
+
+fn validate_adapter_tool_calls(calls: [ToolCall]) -> Result<void, str> {
+    check_tool_call_ids(calls)?
+    for call in calls {
+        if call.name == "submit" or call.name == "submit_task" {
+            let keys = unique_json_object_keys(call.input_json)?
+            if keys.len() != 1 or json_get_str(call.input_json, "summary")?.trim() == "" {
+                return Err("adapters: submission requires one nonblank summary")
+            }
+        }
+    }
+    return Ok()
+}
+
+priv fn validate_tool_identity_fields(record: str) -> Result<void, str> {
+    for field in ["id", "call_id"] {
+        let raw = j_raw_or(record, field, "null")
+        if raw != "null" {
+            let id = json_parse_str(raw)?
+            if id != "" and id.trim() == "" { return Err("adapters: blank tool call id") }
+        }
+    }
+    return Ok()
+}
+
+priv fn stop_declares_tools(reason: str) -> bool {
+    return reason == "tool_calls" or reason == "tool_use" or reason == "function_call"
+}
+
+priv fn validate_native_tool_finish(reason: str, calls: [ToolCall]) -> Result<void, str> {
+    if reason != "" and stop_declares_tools(reason) != (calls.len() > 0) {
+        return Err("adapters: terminal reason contradicts tool calls")
+    }
+    return Ok()
+}
+
+priv fn sse_body(body: str) -> bool {
+    return body.starts_with("event:") or body.starts_with("data:") or body.starts_with(":") or body.starts_with("id:") or body.starts_with("retry:")
+}
+
 priv fn responses_error_event(kind: str) -> bool {
     return provider_failure_event(kind)
 }
@@ -886,6 +952,7 @@ priv fn responses_item_record(item: str, id: str, index: i64, done: bool, final_
     if not item.starts_with("{") {
         return Err("adapters: responses output item is not an object")
     }
+    validate_tool_identity_fields(item)?
     let kind = j_str_or(item, "type", "")
     let complete = done or j_str_or(item, "status", "") == "completed"
     let mut parts: [ResponsesPart] = []
@@ -898,8 +965,9 @@ priv fn responses_item_record(item: str, id: str, index: i64, done: bool, final_
     } else if kind == "output_text" {
         parts.push(responses_part_record(item, 0, not complete)?)
     }
-    let args = responses_value(item, "arguments")
-    let prefix = not complete and kind == "function_call" and args.starts_with("s:")
+    let argument_token = j_raw_or(item, "arguments", "")
+    let args = if argument_token.starts_with("{") { "s:" + argument_token } else { responses_value(item, "arguments") }
+    let prefix = not complete and kind == "function_call" and argument_token.starts_with("\"")
     return Ok(ResponsesItem(id: id, index: index, kind: kind, call_id: j_str_or(item, "call_id", ""), name: responses_value(item, "name"), arguments: if complete or (kind == "function_call" and not prefix) { args } else { "" }, initial_arguments: if prefix { args } else { "" }, parts: parts, parts_complete: complete and (kind == "message" or kind == "output_text"), done_seen: done and not final_output, finalized: final_output))
 }
 
@@ -949,7 +1017,7 @@ priv fn responses_merge_item(a: ResponsesItem, b: ResponsesItem) -> Result<Respo
     if a.done_seen and b.done_seen {
         return Err("adapters: duplicate responses output_item.done")
     }
-    let id = responses_merge_value(a.id, b.id, false)?
+    let id = responses_merge_value(a.id, b.id, b.finalized)?
     let kind = responses_merge_value(a.kind, b.kind, b.finalized)?
     let call_id = responses_merge_value(a.call_id, b.call_id, b.finalized)?
     let name = responses_merge_value(a.name, b.name, b.finalized)?
@@ -1268,6 +1336,7 @@ priv fn parse_responses_output(provider_name: str, model: str, body: str, elapse
             return Err("adapters: conflicting responses output item indices")
         }
         index += 1
+        validate_tool_identity_fields(it)?
         let id = j_str_or(it, "id", "")
         let call_id = j_str_or(it, "call_id", "")
         if (id != "" and item_ids.get(id).unwrap_or(false)) or (call_id != "" and call_ids.get(call_id).unwrap_or(false)) {
@@ -1313,7 +1382,7 @@ priv fn parse_responses_output(provider_name: str, model: str, body: str, elapse
             continuation.push(it)
         }
     }
-    check_tool_call_ids(calls)?
+    validate_adapter_tool_calls(calls)?
     let stop_reason = "stop"
     let usage_obj = j_raw_or(body, "usage", "{}")
     let inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", 0))
@@ -1326,7 +1395,7 @@ priv fn parse_responses_output(provider_name: str, model: str, body: str, elapse
         Err(_) {}
     }
     let hit_pct = compute_openai_cache_hit_pct(inp, cached)
-    return Ok(make_turn_result_ex(
+    let mut result = make_turn_result_ex(
         "openai_responses",
         provider_name,
         model,
@@ -1339,7 +1408,9 @@ priv fn parse_responses_output(provider_name: str, model: str, body: str, elapse
         elapsed_ms,
         200,
         false
-    ))
+    )
+    result.reported_cost_micro_usd = parse_reported_cost_micro_usd(usage_obj)
+    return Ok(result)
 }
 
 priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
@@ -1349,46 +1420,54 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
         return Err("adapters: chat response has empty choices")
     }
     validate_chat_choices(choices, false)?
-    let c0 = choices[0]
-    let reason = provider_stop_reason(c0, "finish_reason", "stop", false)?
-    let mut stop_reason = if reason == "max_tokens" { "length" } else { reason }
-    let msg = j_raw_or(c0, "message", "{}")
-    let mut text = j_str_or(msg, "content", "")
     let mut calls: [ToolCall] = []
-    let mut truncated_tc = false
-    let mut truncated_nm = ""
-    match json_get_raw(msg, "tool_calls") {
-        Ok(tcs_raw) {
-            match json_array_items(tcs_raw) {
-                Ok(tcs) {
-                    let mut i: i64 = 0
-                    while i < tcs.len() {
-                        let tc = tcs[i]
-                        let id = effective_tool_call_id(tc, i)
-                        let fn_obj = j_raw_or(tc, "function", "{}")
-                        let nm = j_str_or(fn_obj, "name", "")
-                        let raw = json_get_raw(fn_obj, "arguments")?
-                        let args = if raw.starts_with("\"") { json_parse_str(raw)? } else { raw }
-                        if args.trim().starts_with("{") and not json_valid(args) {
-                            truncated_tc = true
-                            truncated_nm = nm
-                            break
-                        }
-                        calls.push(ToolCall(id: id, name: nm, input_json: args))
-                        i += 1
-                    }
+    let mut stop_reason = ""
+    let mut text = ""
+    for i in range(0, choices.len()) {
+        let choice = choices[i]
+        let msg = json_get_raw(choice, "message")?
+        if not msg.starts_with("{") {
+            return Err("adapters: chat message must be an object")
+        }
+        if j_raw_or(choice, "delta", "null") != "null" {
+            return Err("adapters: unexpected delta in completed chat response")
+        }
+        let reason = provider_stop_reason(choice, "finish_reason", "", false)?
+        let native_reason = j_str_or(choice, "native_finish_reason", "").trim().to_lower()
+        let records = j_raw_or(msg, "tool_calls", "null")
+        let mut choice_calls: [ToolCall] = []
+        let mut truncated_name = ""
+        if records != "null" {
+            for tc in json_array_items(records)? {
+                validate_tool_identity_fields(tc)?
+                let call_type = j_str_or(tc, "type", "function")
+                if call_type != "function" { return Err("adapters: unsupported chat tool call type") }
+                let fn_obj = json_get_raw(tc, "function")?
+                let name = json_get_str(fn_obj, "name")?
+                let raw = json_get_raw(fn_obj, "arguments")?
+                let args = if raw.starts_with("\"") { json_parse_str(raw)? } else { raw }
+                if args.trim().starts_with("{") and not json_valid(args) {
+                    truncated_name = name
                 }
-                Err(_) {}
+                choice_calls.push(ToolCall(id: effective_tool_call_id(tc, choice_calls.len()), name: name, input_json: args))
             }
         }
-        Err(_) {}
-    }
-    check_tool_call_ids(calls)?
-    if truncated_tc {
-        calls = []
-        stop_reason = "length"
-        if text.trim() == "" {
-            text = f"(truncated tool_call arguments JSON for `{truncated_nm}`)"
+        let incomplete = provider_stop_is_incomplete(reason) or truncated_name != ""
+        if incomplete {
+            choice_calls = []
+            if choices.len() > 1 { return Err("adapters: incomplete chat choice") }
+        } else {
+            validate_adapter_tool_calls(choice_calls)?
+            validate_native_tool_finish(reason, choice_calls)?
+            validate_native_tool_finish(native_reason, choice_calls)?
+        }
+        if i == 0 {
+            calls = choice_calls
+            stop_reason = if incomplete or (reason == "" and calls.len() == 0) { "length" } else if reason == "" { "tool_calls" } else { reason }
+            text = j_str_or(msg, "content", "")
+            if text.trim() == "" and truncated_name != "" {
+                text = f"(truncated tool_call arguments JSON for `{truncated_name}`)"
+            }
         }
     }
     let usage_obj = j_raw_or(body, "usage", "{}")
@@ -1427,8 +1506,8 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
 
 priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
     validate_provider_envelope(body, "anthropic_messages")?
-    let reason = provider_stop_reason(body, "stop_reason", "end_turn", true)?
-    let stop_reason = if reason == "max_tokens" { "length" } else { reason }
+    let reason = provider_stop_reason(body, "stop_reason", "", true)?
+    let incomplete = provider_stop_is_incomplete(reason)
     let blocks = match json_array_items(j_raw_or(body, "content", "[]")) {
         Ok(v) => v
         Err(_) => return Err("adapters: anthropic content is not an array")
@@ -1457,6 +1536,7 @@ priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapse
                 continuation.push(blk)
             }
         } else if kind == "tool_use" {
+            validate_tool_identity_fields(blk)?
             let id = effective_tool_call_id(blk, calls.len())
             let nm = j_str_or(blk, "name", "")
             let input_json = json_get_raw(blk, "input")?
@@ -1465,14 +1545,20 @@ priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapse
             }
         }
     }
-    check_tool_call_ids(calls)?
+    if incomplete {
+        calls = []
+    } else {
+        validate_adapter_tool_calls(calls)?
+        validate_native_tool_finish(reason, calls)?
+    }
+    let stop_reason = if incomplete or (reason == "" and calls.len() == 0) { "length" } else if reason == "" { "tool_use" } else { reason }
     let usage_obj = j_raw_or(body, "usage", "{}")
     let inp = clamp_usage(j_i64_or(usage_obj, "input_tokens", 0))
     let outp = clamp_usage(j_i64_or(usage_obj, "output_tokens", 0))
     let cr = clamp_usage(j_i64_or(usage_obj, "cache_read_input_tokens", 0))
     let cw = clamp_usage(j_i64_or(usage_obj, "cache_creation_input_tokens", 0))
     let hit_pct = compute_anthropic_cache_hit_pct(inp, cr, cw)
-    return Ok(make_turn_result_ex(
+    let mut result = make_turn_result_ex(
         "anthropic_messages",
         provider_name,
         model,
@@ -1485,7 +1571,9 @@ priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapse
         elapsed_ms,
         200,
         false
-    ))
+    )
+    result.reported_cost_micro_usd = parse_reported_cost_micro_usd(usage_obj)
+    return Ok(result)
 }
 
 priv fn validate_gemini_feedback(feedback: str) -> Result<void, str> {
@@ -1527,9 +1615,24 @@ struct GeminiTurn {
     candidate_tokens: i64
     thought_tokens: i64
     cached_tokens: i64
+    reported_cost_micro_usd: i64
 }
 
-priv fn gemini_feed(mut turn: GeminiTurn, body: str, streaming: bool) -> Result<void, str> {
+priv fn gemini_part_tool(part: str, index: i64) -> Result<Option<ToolCall>, str> {
+    let raw = j_raw_or(part, "functionCall", "")
+    if raw == "" { return Ok(None) }
+    if not raw.starts_with("{") { return Err("adapters: invalid Gemini functionCall") }
+    validate_tool_identity_fields(raw)?
+    let id = j_str_or(raw, "id", "")
+    let call_id = j_str_or(raw, "call_id", "")
+    if id != "" and call_id != "" and id != call_id {
+        return Err("adapters: conflicting Gemini tool call identifiers")
+    }
+    let call = ToolCall(id: effective_tool_call_id(raw, index), name: json_get_str(raw, "name")?, input_json: json_get_raw(raw, "args")?)
+    return Ok(Some(call))
+}
+
+priv fn gemini_feed(mut turn: GeminiTurn, body: str) -> Result<void, str> {
     if not body.starts_with("{") or not json_valid(body) {
         return Err("adapters: malformed gemini response")
     }
@@ -1538,42 +1641,60 @@ priv fn gemini_feed(mut turn: GeminiTurn, body: str, streaming: bool) -> Result<
         Ok(v) => v
         Err(_) => return Err("adapters: gemini candidates is not an array")
     }
+    let mut seen_indices: Set<i64> = Set.new()
     for i in range(0, cands.len()) {
         let candidate = cands[i]
         let reason = gemini_finish_reason(candidate)?
         if cands.len() > 1 and reason == "length" { return Err("adapters: incomplete gemini candidate") }
-        let index = if streaming { provider_index(candidate, "index", i)? } else { i }
-        if index != 0 { continue }
+        let index = provider_index(candidate, "index", i)?
+        if not seen_indices.insert(index) {
+            return Err("adapters: duplicate Gemini candidate index")
+        }
         let content = j_raw_or(candidate, "content", "{}")
         let parts = json_array_items(j_raw_or(content, "parts", "[]"))?
         let terminal = j_raw_or(candidate, "finishReason", "null") != "null"
-        if turn.stop_reason != "" and (terminal or parts.len() > 0) {
-            return Err("adapters: gemini activity after candidate completion")
+        if index == 0 {
+            if turn.stop_reason != "" and (terminal or parts.len() > 0) {
+                return Err("adapters: gemini activity after candidate completion")
+            }
+            for part in parts {
+                if not part.starts_with("{") { return Err("adapters: gemini part is not an object") }
+                turn.parts.push(part)
+            }
+            if terminal { turn.stop_reason = reason }
+        } else {
+            let mut calls: [ToolCall] = []
+            for part_index in range(0, parts.len()) {
+                let part = parts[part_index]
+                if not part.starts_with("{") { return Err("adapters: gemini part is not an object") }
+                match gemini_part_tool(part, part_index)? {
+                    Some(call) { calls.push(call) }
+                    None {}
+                }
+            }
+            validate_adapter_tool_calls(calls)?
         }
-        for part in parts {
-            if not part.starts_with("{") { return Err("adapters: gemini part is not an object") }
-            turn.parts.push(part)
-        }
-        if terminal { turn.stop_reason = reason }
     }
     let usage_obj = j_raw_or(body, "usageMetadata", "{}")
     turn.input_tokens = clamp_usage(j_i64_or(usage_obj, "promptTokenCount", turn.input_tokens))
     turn.candidate_tokens = clamp_usage(j_i64_or(usage_obj, "candidatesTokenCount", turn.candidate_tokens))
     turn.thought_tokens = clamp_usage(j_i64_or(usage_obj, "thoughtsTokenCount", j_i64_or(usage_obj, "thinkingTokenCount", turn.thought_tokens)))
     turn.cached_tokens = clamp_usage(j_i64_or(usage_obj, "cachedContentTokenCount", turn.cached_tokens))
+    let reported = parse_reported_cost_micro_usd(usage_obj)
+    if reported >= 0 { turn.reported_cost_micro_usd = reported }
     return Ok()
 }
 
 priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
     let streaming = not body.starts_with("{")
-    let mut turn = GeminiTurn(parts: [], stop_reason: "", input_tokens: 0, candidate_tokens: 0, thought_tokens: 0, cached_tokens: 0)
+    let mut turn = GeminiTurn(parts: [], stop_reason: "", input_tokens: 0, candidate_tokens: 0, thought_tokens: 0, cached_tokens: 0, reported_cost_micro_usd: -1)
     if not streaming {
-        gemini_feed(mut turn, body, false)?
+        gemini_feed(mut turn, body)?
     } else if body.starts_with("[") {
         for frame in json_array_items(body)? {
-            gemini_feed(mut turn, frame, true)?
+            gemini_feed(mut turn, frame)?
         }
-    } else if body.starts_with("data:") or body.starts_with("event:") or body.starts_with(":") or body.starts_with("id:") or body.starts_with("retry:") {
+    } else if sse_body(body) {
         let mut data = ""
         for raw_line in (body + "\n\n").lines() {
             let line = raw_line.trim()
@@ -1583,7 +1704,7 @@ priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_m
             if line.starts_with("data:") {
                 data = data + line[5..] + "\n"
             } else if line == "" and data != "" {
-                gemini_feed(mut turn, data.trim(), true)?
+                gemini_feed(mut turn, data.trim())?
                 data = ""
             }
         }
@@ -1603,22 +1724,24 @@ priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_m
         if j_raw_or(part, "thought", "false") != "true" and text != "" {
             texts.push(text)
         }
-        match json_get_raw(part, "functionCall") {
-            Ok(fc) {
-                let id = j_str_or(fc, "id", "")
-                calls.push(ToolCall(id: if id == "" { f"call_{i}" } else { id }, name: j_str_or(fc, "name", ""), input_json: json_get_raw(fc, "args")?))
+        if turn.stop_reason != "length" {
+            match gemini_part_tool(part, i)? {
+                Some(call) { calls.push(call) }
+                None {}
             }
-            Err(_) {}
         }
     }
-    check_tool_call_ids(calls)?
+    validate_adapter_tool_calls(calls)?
+    if calls.len() > 0 and turn.stop_reason == "" {
+        return Err("adapters: gemini tool response missing finishReason")
+    }
     let outp = gemini_generated_tokens(turn.candidate_tokens, turn.thought_tokens)
     let hit_pct = compute_openai_cache_hit_pct(turn.input_tokens, turn.cached_tokens)
-    return Ok(make_turn_result_ex(
+    let mut result = make_turn_result_ex(
         "gemini",
         provider_name,
         model,
-        if turn.stop_reason == "" { "stop" } else { turn.stop_reason },
+        if turn.stop_reason == "" { "length" } else { turn.stop_reason },
         str_join(texts, if streaming { "" } else { "\n" }),
         calls,
         continuation,
@@ -1627,7 +1750,9 @@ priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_m
         elapsed_ms,
         200,
         streaming
-    ))
+    )
+    result.reported_cost_micro_usd = turn.reported_cost_micro_usd
+    return Ok(result)
 }
 
 fn parse_adapter_response_body(
@@ -1642,7 +1767,7 @@ fn parse_adapter_response_body(
     if trimmed == "" {
         return Err("adapters: empty response body")
     }
-    if (proto == "openai_responses" or proto == "openai_codex") and (trimmed.starts_with("event:") or trimmed.starts_with("data:")) {
+    if (proto == "openai_responses" or proto == "openai_codex") and sse_body(trimmed) {
         let mut r = parse_responses_sse_result(provider_name, model, trimmed, elapsed_ms)?
         r.protocol = proto
         return Ok(r)
@@ -1652,6 +1777,9 @@ fn parse_adapter_response_body(
     }
     if proto == "gemini" {
         return parse_gemini_result(provider_name, model, trimmed, elapsed_ms)
+    }
+    if sse_body(trimmed) and (proto == "anthropic_messages" or proto == "openai_chat" or proto == "openrouter" or proto == "local" or proto == "github_copilot") {
+        return parse_native_sse_result(proto, provider_name, model, trimmed, elapsed_ms)
     }
     if not json_valid(trimmed) {
         return Err("adapters: invalid json response")
@@ -2029,6 +2157,9 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         let token = body[pos..end]
         let gemini_stop = key == "finishReason" and context == "gemini_root_candidate" and depth == 2
         validate_provider_markers(obj, key, token, context, gemini_stop)?
+        if key == "stop_reason" and json_parse_str(token).unwrap_or("") == "pause_turn" {
+            return Err("adapters: paused response")
+        }
         if codex_id {
             let id = codex_id_token(token)?
             if active_turn_id != "" and id != active_turn_id {
@@ -2537,10 +2668,87 @@ priv fn turn_result_from_stream(
     )
 }
 
+fn validate_provider_turn_for_dispatch(response: ProviderResponse) -> Result<ProviderResponse, str> {
+    let mut result = response
+    if provider_stop_is_incomplete(result.stop_reason) {
+        result.stop_reason = "length"
+        result.tool_calls = []
+        result.raw_content_json = ""
+    } else {
+        validate_adapter_tool_calls(result.tool_calls)?
+    }
+    return Ok(result)
+}
+
 priv fn validated_provider_stream(finished: Result<ProviderResponse, str>) -> Result<ProviderResponse, str> {
-    let resp = finished?
-    check_tool_call_ids(resp.tool_calls)?
-    return Ok(resp)
+    let response = validate_provider_turn_for_dispatch(finished?)?
+    if response.stop_reason != "length" {
+        validate_native_tool_finish(response.stop_reason, response.tool_calls)?
+    }
+    return Ok(response)
+}
+
+priv fn finish_adapter_chat_stream(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, total_ms: i64) -> Result<ProviderResponse, str> {
+    let response = validated_provider_stream(openai_stream_acc_finish(acc, ttft_ms, decode_ms, total_ms))?
+    if response.stop_reason != "length" {
+        validate_native_tool_finish(acc.native_reason, response.tool_calls)?
+    }
+    return Ok(response)
+}
+
+priv fn finish_adapter_anthropic_stream(mut acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms: i64, total_ms: i64, reported_cost: i64) -> Result<ProviderResponse, str> {
+    if not acc.saw_message_stop {
+        return Err("adapters: anthropic stream ended before message_stop")
+    }
+    let mut tool_index = 0
+    for block_index in range(0, acc.block_types.len()) {
+        if acc.block_types[block_index] == "tool_use" {
+            if acc.block_ids[block_index] == "" { acc.block_ids[block_index] = f"call_{tool_index}" }
+            tool_index += 1
+        }
+    }
+    let mut response = validated_provider_stream(anthropic_stream_acc_finish(acc, ttft_ms, decode_ms, total_ms))?
+    response.reported_cost_micro_usd = reported_cost
+    return Ok(response)
+}
+
+priv fn anthropic_stream_reported_cost(frame: str, previous: i64) -> i64 {
+    let usage = j_raw_or(frame, "usage", j_raw_or(j_raw_or(frame, "message", "{}"), "usage", "{}"))
+    let cost = parse_reported_cost_micro_usd(usage)
+    return if cost >= 0 { cost } else { previous }
+}
+
+priv fn parse_native_sse_result(protocol: str, provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    let anthropic = protocol == "anthropic_messages"
+    let mut chat = openai_stream_acc_new()
+    let mut messages = anthropic_stream_acc_new()
+    let mut anthropic_cost = -1
+    let mut event = ""
+    let mut data = ""
+    for raw in (body + "\n\n").lines() {
+        let line = raw.trim()
+        if line.starts_with("event:") {
+            event = line[6..].trim()
+        } else if line.starts_with("data:") {
+            data = data + line[5..] + "\n"
+        } else if line == "" {
+            if anthropic {
+                let _ = anthropic_stream_acc_feed(mut messages, event, data.trim())?
+                anthropic_cost = anthropic_stream_reported_cost(data.trim(), anthropic_cost)
+            } else {
+                let _ = openai_stream_acc_feed_event(mut chat, event, data.trim())?
+            }
+            event = ""
+            data = ""
+        }
+    }
+    let elapsed = max(elapsed_ms, 1)
+    let response = if anthropic {
+        finish_adapter_anthropic_stream(mut messages, elapsed, -1, elapsed, anthropic_cost)?
+    } else {
+        finish_adapter_chat_stream(chat, elapsed, -1, elapsed)?
+    }
+    return Ok(turn_result_from_stream(protocol, provider_name, model, response, 200))
 }
 
 
@@ -2766,6 +2974,7 @@ priv fn call_http_adapter_at_url(
         }
         if proto == "anthropic_messages" {
             let mut aacc = anthropic_stream_acc_new()
+            let mut a_cost = -1
             let mut a_first_ms: i64 = -1
             while true {
                 let rem = deadline_ms - now_ms()
@@ -2812,6 +3021,7 @@ priv fn call_http_adapter_at_url(
                                 message: feed_err
                             ))
                             Ok(got_tok) {
+                                a_cost = anthropic_stream_reported_cost(ev.data, a_cost)
                                 if got_tok and a_first_ms < 0 {
                                     a_first_ms = now_ms()
                                 }
@@ -2824,17 +3034,7 @@ priv fn call_http_adapter_at_url(
             let a_total = max(a_end - t0, 1)
             let a_ttft = if a_first_ms >= 0 { max(a_first_ms - t0, 0) } else { a_total }
             let a_decode = if a_first_ms >= 0 { a_total - a_ttft } else { -1 }
-            let mut block_index = 0
-            let mut tool_index = 0
-            for kind in aacc.block_types {
-                if kind == "tool_use" {
-                    if aacc.block_ids[block_index] == "" { aacc.block_ids[block_index] = f"call_{tool_index}" }
-                    tool_index += 1
-                }
-                block_index += 1
-            }
-            let a_finished = anthropic_stream_acc_finish(aacc, a_ttft, a_decode, a_total)
-            let a_resp = match validated_provider_stream(a_finished) {
+            let a_resp = match finish_adapter_anthropic_stream(mut aacc, a_ttft, a_decode, a_total, a_cost) {
                 Ok(r) => r
                 Err(fin_err) => return Err(ProviderError(
                     kind: "ambiguous_transport",
@@ -2909,8 +3109,7 @@ priv fn call_http_adapter_at_url(
         let total_ms = max(end_ms - t0, 1)
         let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
         let decode_ms = if first_token_ms >= 0 { total_ms - ttft_ms } else { -1 }
-        let finished = openai_stream_acc_finish(acc, ttft_ms, decode_ms, total_ms)
-        let resp = match validated_provider_stream(finished) {
+        let resp = match finish_adapter_chat_stream(acc, ttft_ms, decode_ms, total_ms) {
             Ok(r) => r
             Err(fin_err) => return Err(ProviderError(
                 kind: "ambiguous_transport",

@@ -1,5 +1,6 @@
 import budget
 import billing
+import planner
 
 struct PermitPool {
     max_workers: i64
@@ -359,37 +360,18 @@ fn parse_team_recipe(raw_json: str) -> Result<TeamRecipe, str> {
     if recipe.max_provider_inflight < 0 {
         return Err("recipe: max_provider_inflight must be >= 0")
     }
-    if recipe.budget_micro_usd < 0 {
-        return Err("recipe: budget_micro_usd must be >= 0")
+    if not budget_cap_is_valid(recipe.budget_micro_usd) {
+        return Err("recipe: budget_micro_usd is outside the supported range")
     }
     if recipe.max_tokens < 0 {
         return Err("recipe: max_tokens must be >= 0")
     }
-    let mut seen_ids: Set<str> = Set.new()
-    let mut seen_sanitized: Set<str> = Set.new()
-    for t in recipe.tasks {
-        let tid = t.id.trim()
-        if tid == "" {
-            return Err("recipe: task id cannot be empty")
-        }
-        if not seen_ids.insert(tid) {
-            return Err(f"recipe: duplicate task id: {tid}")
-        }
-        let sb = StrBuf.new(tid.len() + 8)
-        for i in 0..tid.len() {
-            let b = tid.byte_at(i)
-            let ok_c = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
-            if ok_c {
-                sb.push(tid[i..i + 1])
-            } else {
-                sb.push("_")
-            }
-        }
-        let san = if sb.len() == 0 { "task" } else { sb.to_str() }
-        if not seen_sanitized.insert(san) {
-            return Err(f"recipe: task id collides after sanitization: {tid} ({san})")
-        }
+    let parallel = recipe.tasks.len() > 1 and recipe.max_workers > 1
+    let mut scopes: [DelegateSpec] = []
+    for task in recipe.tasks {
+        scopes.push(DelegateSpec(task_id: task.id, role: task.role, prompt: task.prompt, owned_files: task.owned_files, depends_on: []))
     }
+    validate_task_assignments(scopes, parallel)?
     return Ok(recipe)
 }
 
@@ -729,12 +711,14 @@ fn coord_settle_provider_turn_ex(
         if c.permits.provider_inflight > 0 {
             release_provider(mut c.permits)
         }
+        let prior_overrun = c.budget.overrun_cents
         if ambiguous_failed_after_send {
             match forfeit_turn_lease(move lease, mut c.budget) {
                 Ok(rem) {
                     rem_out = rem
+                    overrun_out = c.budget.overrun_cents - prior_overrun
                     c.total_ambiguous_forfeits = c.total_ambiguous_forfeits + 1
-                    c.total_forfeited_units = c.total_forfeited_units + hold
+                    c.total_forfeited_units = add_cost_units(c.total_forfeited_units, hold)
                     forfeited_out = hold
                 }
                 Err(code) {
@@ -808,6 +792,7 @@ fn coord_forfeit_provider_retry_ex(
 ) -> Result<(i64, i64, i64), str> needs { async } {
     let hold = lease.hold_cents
     let mut rem_out: i64 = 0
+    let mut overrun_out: i64 = 0
     let mut err_code: i64 = 0
     let mut forfeited_out: i64 = 0
     let mut wakes: [chan<bool>] = []
@@ -815,11 +800,13 @@ fn coord_forfeit_provider_retry_ex(
         if c.permits.provider_inflight > 0 {
             release_provider(mut c.permits)
         }
+        let prior_overrun = c.budget.overrun_cents
         match forfeit_turn_lease_retry(move lease, mut c.budget) {
             Ok(rem) {
                 rem_out = rem
+                overrun_out = c.budget.overrun_cents - prior_overrun
                 c.total_ambiguous_forfeits = c.total_ambiguous_forfeits + 1
-                c.total_forfeited_units = c.total_forfeited_units + hold
+                c.total_forfeited_units = add_cost_units(c.total_forfeited_units, hold)
                 forfeited_out = hold
             }
             Err(code) {
@@ -848,7 +835,7 @@ fn coord_forfeit_provider_retry_ex(
     if err_code != 0 {
         return Err(budget_err_msg(err_code))
     }
-    return Ok((rem_out, 0, forfeited_out))
+    return Ok((rem_out, overrun_out, forfeited_out))
 }
 
 fn coord_refund_provider_turn(
@@ -861,8 +848,10 @@ fn coord_refund_provider_turn(
         if c.permits.provider_inflight > 0 {
             release_provider(mut c.permits)
         }
-        c.total_refunds = c.total_refunds + 1
         res = refund_turn_lease_pre_gen(move lease, mut c.budget)
+        if res.is_ok() {
+            c.total_refunds = c.total_refunds + 1
+        }
         if c.budget.turns_used >= c.budget.max_turns {
             wakes = fifo_pop_all(mut c.provider_waiters)
         } else {
@@ -1094,13 +1083,17 @@ fn coord_acquire_refinery_ex(coord: Mutex<Coordinator>, timeout_ms: i64) -> Resu
     while true {
         let mut got = false
         let mut expired = false
+        let mut poisoned = false
+        let mut poison_reason = ""
         let mut wait_ch: Option<chan<bool>> = None
         lock coord as mut c {
             if wait_id > 0 {
                 let _ = fifo_cancel(mut c.refinery_waiters, wait_id)
                 expired = now_ms() >= deadline
             }
-            if not expired {
+            poisoned = c.refinery_poisoned
+            poison_reason = c.poison_reason
+            if not expired and not poisoned {
                 got = try_acquire_refinery(mut c.permits)
                 if got {
                     c.refinery_heartbeat_ms = now_ms()
@@ -1110,6 +1103,9 @@ fn coord_acquire_refinery_ex(coord: Mutex<Coordinator>, timeout_ms: i64) -> Resu
                     wait_ch = Some(ch)
                 }
             }
+        }
+        if poisoned {
+            return Err(f"refinery_poisoned: {poison_reason}")
         }
         if got {
             return Ok(max(now_ms() - t0, 0))

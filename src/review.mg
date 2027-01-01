@@ -1,3 +1,5 @@
+import adapters
+
 struct PeerReviewVerdict {
     verdict: str
     approve: bool
@@ -168,55 +170,44 @@ fn extract_review_json_object(raw: str) -> str {
 
 fn parse_peer_review_verdict(raw_text: str) -> Result<PeerReviewVerdict, str> {
     let obj = extract_review_json_object(raw_text)
-    if not json_valid(obj) {
-        let clip = if raw_text.len() > 200 { raw_text[..200] } else { raw_text }
-        return Err(f"peer_review: invalid JSON response: {clip}")
-    }
-    let raw_v_tok = match json_get_raw(obj, "verdict") {
-        Ok(tok) => tok.trim()
-        Err(_) => return Err("peer_review: missing required `verdict` field (expected approve or reject)")
-    }
-    if not raw_v_tok.starts_with("\"") {
-        return Err(f"peer_review: `verdict` must be a string (got `{raw_v_tok}`)")
-    }
-    let raw_verdict = json_get_str(obj, "verdict")?.trim().to_lower()
-    if raw_verdict != "approve" and raw_verdict != "reject" {
-        return Err(f"peer_review: invalid verdict `{raw_verdict}` (expected approve or reject)")
-    }
-    let reason = match json_get_str(obj, "reason") {
-        Ok(r) => r.trim()
-        Err(_) => ""
-    }
-    let mut issues: [str] = []
-    match json_get_raw(obj, "issues") {
-        Ok(arr_raw) {
-            match json_array_items(arr_raw) {
-                Ok(items) {
-                    for item in items {
-                        let wrapped = f"{{\"v\":{item}}}"
-                        match json_get_str(wrapped, "v") {
-                            Ok(s) {
-                                let clean = s.trim()
-                                if clean != "" {
-                                    issues.push(clean)
-                                }
-                            }
-                            Err(_) {}
-                        }
-                    }
-                }
-                Err(_) {}
-            }
+    let keys = unique_json_object_keys(obj)?
+    for key in keys {
+        if not ["verdict", "reason", "issues", "partial_review"].contains(key) {
+            return Err(f"peer_review: unexpected verdict field: {key}")
         }
-        Err(_) {}
+    }
+    let verdict = json_get_str(obj, "verdict")?.trim().to_lower()
+    if verdict != "approve" and verdict != "reject" {
+        return Err(f"peer_review: invalid verdict {verdict}")
+    }
+    if verdict == "approve" and obj != raw_text.trim() {
+        return Err("peer_review: approval must consist of one complete JSON verdict")
+    }
+    let reason = json_get_str(obj, "reason")?.trim()
+    if reason == "" {
+        return Err("peer_review: missing verdict reason")
+    }
+    let partial_token = json_get_raw(obj, "partial_review").unwrap_or("false")
+    if partial_token != "true" and partial_token != "false" {
+        return Err("peer_review: partial_review must be boolean")
+    }
+    let partial = partial_token == "true"
+    let mut issues: [str] = []
+    for item in json_array_items(json_get_raw(obj, "issues")?)? {
+        let issue = json_parse_str(item)?.trim()
+        issues.push(issue)
     }
     return Ok(PeerReviewVerdict(
-        verdict: raw_verdict,
-        approve: raw_verdict == "approve",
-        partial_review: false,
+        verdict: if verdict == "approve" and (partial or issues.len() > 0) { "reject" } else { verdict },
+        approve: verdict == "approve" and not partial and issues.len() == 0,
+        partial_review: partial,
         reason: reason,
         issues: issues
     ))
+}
+
+fn peer_review_turn_is_complete(stop_reason: str, tool_calls: [ToolCall]) -> bool {
+    return tool_calls.len() == 0 and ["stop", "end_turn", "stop_sequence"].contains(stop_reason.trim().to_lower())
 }
 
 fn peer_review_default_max_tokens() -> i64 {
@@ -321,11 +312,19 @@ fn peer_review_merge_blocked(v: PeerReviewVerdict, is_partial: bool) -> bool {
 }
 
 fn parse_peer_review_verdict_ex(raw_text: str, is_partial: bool) -> Result<PeerReviewVerdict, str> {
-    let base = parse_peer_review_verdict(raw_text)?
+    let raw = raw_text.trim()
+    if not tool_arguments_are_object(raw) {
+        return Err("peer_review: expected one complete JSON verdict")
+    }
+    let base = parse_peer_review_verdict(raw_text.trim())?
     return Ok(apply_partial_review_policy(base, is_partial))
 }
 
 fn parse_peer_review_verdict_strict(raw_text: str, is_partial: bool) -> Result<PeerReviewVerdict, str> {
+    let raw = raw_text.trim()
+    if not tool_arguments_are_object(raw) {
+        return Err("peer_review: expected one complete JSON verdict")
+    }
     let base = parse_peer_review_verdict(raw_text)?
     let applied = apply_partial_review_policy(base, is_partial)
     if peer_review_partial_blocks_merge(base, is_partial) {
