@@ -38,7 +38,7 @@ struct IsolatedMergeResult {
 }
 
 fn evidence_matches_rev(ev: RevisionEvidence, current_head_sha: str, current_tree_sha: str) -> bool {
-    if not ev.verify_passed {
+    if not ev.verify_passed or ev.verify_exit_code != 0 {
         return false
     }
     if ev.verify_cmd.trim() == "" or ev.verify_status != "passed" {
@@ -389,28 +389,6 @@ priv fn rf_count_lines(raw: str) -> i64 {
     return n
 }
 
-priv fn rf_symbolic_head_ref(repo_dir: str, hard_deadline_ms: i64) -> Result<str, str> needs { clock, exec } {
-    let (rc, out, err) = rf_git_deadline(repo_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"], 10000, hard_deadline_ms)?
-    if rc == 0 {
-        return Ok(out.trim())
-    }
-    let det_rc = rf_git_deadline(repo_dir, ["rev-parse", "--verify", "HEAD"], 10000, hard_deadline_ms)
-    match det_rc {
-        Ok(t) {
-            let (drc, _, _) = t
-            if drc == 0 {
-                return Ok("")
-            }
-        }
-        Err(e) {
-            if e == "hard_timeout before promotion" {
-                return Err(e)
-            }
-        }
-    }
-    return Err(f"symbolic_ref_failed: git symbolic-ref failed (rc={rc}): {rf_clip(err.trim(), 300)}")
-}
-
 priv fn rf_list_worktrees(repo_dir: str, hard_deadline_ms: i64) -> Result<[WorktreeEntry], str> needs { clock, exec } {
     let (rc, out, err) = rf_git_deadline(repo_dir, ["worktree", "list", "--porcelain"], 15000, hard_deadline_ms)?
     if rc != 0 {
@@ -455,12 +433,16 @@ priv fn rf_list_worktrees(repo_dir: str, hard_deadline_ms: i64) -> Result<[Workt
 
 priv fn rf_find_worktree_owner(repo_dir: str, branch_ref: str, hard_deadline_ms: i64) -> Result<str, str> needs { clock, exec } {
     let entries = rf_list_worktrees(repo_dir, hard_deadline_ms)?
+    let mut owner = ""
     for e in entries {
         if e.branch == branch_ref and e.path != "" {
-            return Ok(e.path)
+            if owner != "" {
+                return Err(f"base_owner_ambiguous: {branch_ref} is checked out in both {owner} and {e.path}")
+            }
+            owner = e.path
         }
     }
-    return Ok("")
+    return Ok(owner)
 }
 
 priv fn rf_strip_slashes(p: str) -> str {
@@ -555,15 +537,6 @@ priv fn rf_str_in_list(items: [str], needle: str) -> bool {
 }
 
 priv fn rf_resolve_link(link_path: str, target: str) -> str {
-    let mut t = target
-    while t.len() > 0 {
-        let b = t.byte_at(t.len() - 1)
-        if b == 10 or b == 13 {
-            t = t[..t.len() - 1]
-            continue
-        }
-        break
-    }
     let mut parts: [str] = []
     for seg in link_path.split("/") {
         if seg == "" or seg == "." {
@@ -574,7 +547,7 @@ priv fn rf_resolve_link(link_path: str, target: str) -> str {
     if parts.len() > 0 {
         let _ = parts.pop()
     }
-    for seg in t.split("/") {
+    for seg in target.split("/") {
         if seg == "" or seg == "." {
             continue
         }
@@ -605,10 +578,10 @@ priv fn rf_scope_check(
     }
     let (ns_rc, ns_out, ns_err) = rf_git_deadline(
         wp,
-        ["-c", "core.quotePath=false", "diff", "--name-status", "-M", f"{base}..HEAD"],
+        ["diff", "--name-status", "-z", "-M", f"{base}..HEAD", "--"],
         15000, hard_deadline_ms
     )?
-    if ns_rc != 0 {
+    if ns_rc != 0 or ns_err != "" or not rf_complete_nul_output(ns_out) {
         return Err(f"scope_check_failed: git diff --name-status failed (rc={ns_rc}): {rf_clip(ns_err.trim(), 300)}")
     }
     verify_diff_name_status_ownership(ns_out, owned_files, allow_unrestricted)?
@@ -617,14 +590,14 @@ priv fn rf_scope_check(
     if changed.len() == 0 {
         return Ok()
     }
-    let (ls_rc, ls_out, ls_err) = rf_git_deadline(wp, ["-c", "core.quotePath=false", "ls-tree", "-r", "HEAD"], 15000, hard_deadline_ms)?
-    if ls_rc != 0 {
+    let (ls_rc, ls_out, ls_err) = rf_git_deadline(wp, ["ls-tree", "-r", "-z", "HEAD"], 15000, hard_deadline_ms)?
+    if ls_rc != 0 or ls_err != "" or not rf_complete_nul_output(ls_out) {
         return Err(f"scope_check_failed: git ls-tree failed (rc={ls_rc}): {rf_clip(ls_err.trim(), 300)}")
     }
     let mut all_paths: [str] = []
     let mut sym_links: [str] = []
     let mut sym_shas: [str] = []
-    for line in ls_out.lines() {
+    for line in rf_split_nul(ls_out) {
         let tab = line.find("\t")
         if tab < 0 {
             continue
@@ -693,8 +666,8 @@ fn is_allowed_mage_untracked_path(path: str) -> bool {
 }
 
 fn verify_branch_owned_files_deadline(worktree_path: str, base_sha: str, target_sha: str, owned_files: [str], hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
-    let (rc, out, err) = rf_git_deadline(worktree_path, ["-c", "core.quotePath=false", "diff", "--name-status", "-M", base_sha, target_sha, "--"], 15000, hard_deadline_ms)?
-    if rc != 0 or err.trim() != "" or out.len() >= 16 * 1024 * 1024 {
+    let (rc, out, err) = rf_git_deadline(worktree_path, ["diff", "--name-status", "-z", "-M", base_sha, target_sha, "--"], 15000, hard_deadline_ms)?
+    if rc != 0 or err.trim() != "" or not rf_complete_nul_output(out) {
         return Err(f"scope_check_failed: {rf_clip(err.trim(), 300)}")
     }
     return verify_diff_name_status_ownership(out, owned_files, owned_files.len() == 0)
@@ -753,7 +726,9 @@ priv fn rf_split_nul(raw: str) -> [str] {
 }
 
 fn rf_paths_collide(a: str, b: str) -> bool {
-    return a == b or a.starts_with(b + "/") or b.starts_with(a + "/")
+    let (left, _) = normalize_owned_path(a)
+    let (right, _) = normalize_owned_path(b)
+    return left != "" and right != "" and (left == right or left.starts_with(right + "/") or right.starts_with(left + "/"))
 }
 
 priv fn rf_path_prefixes(path: str) -> [str] {
@@ -899,66 +874,6 @@ priv fn rf_sort_dirs_deepest(items: [str]) -> [str] {
     return out
 }
 
-priv fn rf_promotion_added_paths(cwd: str, mode: str, paths: str, deadline: i64) -> Result<str, str> needs { clock, exec } {
-    let items = rf_split_nul(paths)
-    for p in items {
-        if not rf_safe_rel_path(p) {
-            return Err(f"unsafe_promotion_path: {p}")
-        }
-    }
-    if mode == "snapshot" {
-        let mut seen: Set<str> = Set::new()
-        let mut dirs: [str] = []
-        for p in items {
-            let mut cur = p
-            while true {
-                let mut slash = -1
-                let mut i = cur.len() - 1
-                while i >= 0 {
-                    if cur.byte_at(i) == 47 {
-                        slash = i
-                        break
-                    }
-                    i -= 1
-                }
-                if slash <= 0 {
-                    break
-                }
-                cur = cur[..slash]
-                if not seen.contains(cur) {
-                    seen.insert(cur)
-                    dirs.push(cur)
-                }
-            }
-        }
-        if dirs.len() == 0 {
-            return Ok("")
-        }
-        let mut args = ["-c", "for d do if [ ! -d \"$d\" ] || [ -L \"$d\" ]; then printf '%s\\0' \"$d\"; fi; done", "sh"]
-        for d in dirs {
-            args.push(d)
-        }
-        let raw = rf_command_deadline("sh", args, cwd, "", deadline)?
-        let missing = rf_sort_dirs_deepest(rf_split_nul(raw))
-        if missing.len() == 0 {
-            return Ok("")
-        }
-        let mut sb = StrBuf::new(64)
-        for d in missing {
-            sb.push(d)
-            sb.push_byte(0)
-        }
-        return Ok(sb.to_str())
-    }
-    if mode == "rmdir" {
-        for d in items {
-            let _ = rf_exec_deadline("rmdir", ["--", d], cwd, 1000, deadline, false)?
-        }
-        return Ok("")
-    }
-    return Err(f"unknown_promotion_path_mode: {mode}")
-}
-
 priv fn rf_promotion_verify_deadline(cwd: str, branch_ref: str, sha: str, checked_out: bool, locks: [str], hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
     rf_check_deadline(hard_deadline_ms)?
     let actual = rf_promotion_git(cwd, ["rev-parse", "--verify", branch_ref], hard_deadline_ms)?
@@ -993,7 +908,9 @@ priv fn rf_promotion_concurrent_error(added: bool) -> str {
     return "concurrent_base_edit_preserved"
 }
 
-priv fn rf_recover_checkout(cwd: str, sha: str, cur_sha: str, merged_sha: str, added: str, modified: str, new_dirs: str, locks: [str], deadline: i64) -> Result<void, str> needs { clock, exec, rand } {
+priv fn rf_recover_checkout(cwd: str, sha: str, policy: RefineryTargetPolicy, locks: [str], deadline: i64) -> Result<void, str> needs { clock, exec, rand } {
+    let cur_sha = policy.base_sha
+    let merged_sha = policy.commit
     let old = rf_tree_blobs(rf_promotion_git(cwd, ["ls-tree", "-r", "-z", cur_sha], deadline)?)?
     let new = rf_tree_blobs(rf_promotion_git(cwd, ["ls-tree", "-r", "-z", merged_sha], deadline)?)?
     let mut paths: [str] = []
@@ -1001,7 +918,9 @@ priv fn rf_recover_checkout(cwd: str, sha: str, cur_sha: str, merged_sha: str, a
     let mut after: [str] = []
     let mut was_added: [bool] = []
     let mut materialize = StrBuf::new(64)
-    for p in rf_split_nul(f"{added}{modified}") {
+    let mut restore_modes: [str] = []
+    let modes = if sha == cur_sha { rf_inspect_modes(cwd, policy.paths, deadline)? } else { policy.source_modes }
+    for p in rf_split_nul(policy.added + policy.modified) {
         let base = old.get(p).unwrap_or("")
         let merged = new.get(p).unwrap_or("")
         let actual = rf_file_identity(cwd, cwd, p, deadline)?
@@ -1009,6 +928,12 @@ priv fn rf_recover_checkout(cwd: str, sha: str, cur_sha: str, merged_sha: str, a
             return Err(f"{rf_promotion_concurrent_error(base == \"\")}: {cwd}/{p}")
         }
         if sha == cur_sha and base != actual {
+            let got = modes.get(p).unwrap_or("")
+            let original = policy.source_modes.get(p).unwrap_or("")
+            let expected = policy.target_modes.get(p).unwrap_or("")
+            if got != "" and got != original and got != expected and got != rf_git_checkout_mode(policy, p) {
+                return Err(f"concurrent_base_edit_preserved: permissions changed in {cwd}/{p}")
+            }
             paths.push(p)
             before.push(actual)
             after.push(base)
@@ -1016,6 +941,7 @@ priv fn rf_recover_checkout(cwd: str, sha: str, cur_sha: str, merged_sha: str, a
             if base != "" {
                 materialize.push(p)
                 materialize.push_byte(0)
+                if original.starts_with("f ") { restore_modes.push(f"{original}\t{p}") }
             }
         }
     }
@@ -1035,7 +961,7 @@ priv fn rf_recover_checkout(cwd: str, sha: str, cur_sha: str, merged_sha: str, a
     }
     let raw = rf_command_deadline("mktemp", ["-d", "--", f"{cwd}/.mage-promotion-recovery_XXXXXXXXXX"], cwd, "", deadline)?
     let scratch = raw[..raw.len() - 1]
-    match rf_recover_staged_paths(cwd, scratch, paths, before, after, was_added, materialize.to_str(), deadline) {
+    match rf_recover_staged_paths(cwd, scratch, paths, before, after, was_added, materialize.to_str(), rf_path_list(restore_modes), deadline) {
         Ok(_) {}
         Err(e) {
             let reason = match rf_restore_file_writes(cwd, f"{scratch}/parked") {
@@ -1046,18 +972,20 @@ priv fn rf_recover_checkout(cwd: str, sha: str, cur_sha: str, merged_sha: str, a
         }
     }
     let _ = rf_command_deadline("find", [scratch, "-depth", "-type", "d", "-exec", "rmdir", "--", "{}", ";"], cwd, "", deadline)?
-    if new_dirs != "" {
-        let _ = rf_promotion_added_paths(cwd, "rmdir", new_dirs, deadline)?
+    let dirs = rf_sort_dirs_deepest(policy.new_dirs)
+    for dir in dirs {
+        let _ = rf_exec_deadline("rmdir", ["--", dir], cwd, 1000, deadline, false)?
     }
     return Ok()
 }
 
-priv fn rf_recover_staged_paths(cwd: str, scratch: str, paths: [str], before: [str], after: [str], was_added: [bool], materialize: str, deadline: i64) -> Result<void, str> needs { clock, exec, rand } {
+priv fn rf_recover_staged_paths(cwd: str, scratch: str, paths: [str], before: [str], after: [str], was_added: [bool], materialize: str, restore_modes: str, deadline: i64) -> Result<void, str> needs { clock, exec, rand } {
     let restore = f"{scratch}/restore"
     let parked = f"{scratch}/parked"
     let _ = rf_command_deadline("mkdir", ["--", restore, parked], cwd, "", deadline)?
     if materialize != "" {
         let _ = rf_command_deadline("git", ["checkout-index", f"--prefix={restore}/", "-z", "--stdin"], cwd, materialize, deadline)?
+        rf_apply_modes(restore, restore_modes, deadline)?
     }
     for i in 0..paths.len() {
         let p = paths[i]
@@ -1147,229 +1075,449 @@ priv fn rf_verify_parked_files(cwd: str, parked: str, paths: [str], before: [str
     return Ok()
 }
 
-priv fn rf_verify_recovered_promotion(cwd: str, branch_ref: str, sha: str, cur_sha: str, merged_sha: str, checked_out: bool, locks: [str], added: str, modified: str, new_dirs: str, deadline: i64) -> Result<void, str> needs { clock, exec, rand } {
-    if checked_out {
-        let head = rf_promotion_git(cwd, ["symbolic-ref", "HEAD"], deadline)?
-        if head.trim() != branch_ref {
-            return Err(f"HEAD no longer points at {branch_ref}")
-        }
-        rf_recover_checkout(cwd, sha, cur_sha, merged_sha, added, modified, new_dirs, locks, deadline)?
-    }
-    return rf_promotion_verify_deadline(cwd, branch_ref, sha, checked_out, locks, deadline)
-}
-
-priv fn rf_recover_promotion(cwd: str, branch_ref: str, cur_sha: str, merged_sha: str, checked_out: bool, locks: [str], added: str, modified: str, new_dirs: str, deadline: i64) -> (str, str) needs { clock, exec, rand } {
-    let actual = match rf_promotion_git(cwd, ["rev-parse", "--verify", branch_ref], deadline) {
-        Ok(v) => v
+priv fn rf_recover_promotion(cwd: str, policy: RefineryTargetPolicy, locks: [str], deadline: i64) -> (str, str) needs { clock, exec, rand } {
+    let actual = match rf_promotion_git(cwd, ["rev-parse", "--verify", policy.branch], deadline) {
+        Ok(v) => v.trim()
         Err(e) => return ("uncertain", e)
     }
-    let sha = actual.trim()
-    if sha != cur_sha and sha != merged_sha {
-        return ("uncertain", f"unexpected {branch_ref}: {sha}")
+    if actual != policy.base_sha and actual != policy.commit {
+        return ("uncertain", f"unexpected {policy.branch}: {actual}")
     }
-    let state = if sha == merged_sha { "advanced" } else { "unchanged" }
-    match rf_verify_recovered_promotion(cwd, branch_ref, sha, cur_sha, merged_sha, checked_out, locks, added, modified, new_dirs, deadline) {
+    let checked_out = policy.owner != ""
+    let state = if actual == policy.commit { "advanced" } else { "unchanged" }
+    match rf_verify_recovered_promotion(cwd, actual, policy, checked_out, locks, deadline) {
         Ok(_) => return (state, "")
         Err(e) => return (state, e)
     }
 }
 
-priv fn rf_clear_promotion_marker(cwd: str, marker: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
-    match rf_command_deadline("rmdir", ["--", marker], cwd, "", deadline) {
-        Ok(_) => return Ok()
-        Err(e) => return Err(f"promotion_uncertain: {marker}: {e}")
+priv fn rf_verify_recovered_promotion(cwd: str, sha: str, policy: RefineryTargetPolicy, checked_out: bool, locks: [str], deadline: i64) -> Result<void, str> needs { clock, exec, rand } {
+    if checked_out {
+        let head = rf_promotion_git(cwd, ["symbolic-ref", "HEAD"], deadline)?
+        if head.trim() != policy.branch { return Err(f"HEAD no longer points at {policy.branch}") }
+        rf_recover_checkout(cwd, sha, policy, locks, deadline)?
+        if sha == policy.base_sha {
+            rf_verify_source_modes(policy, deadline)?
+        } else {
+            rf_finalize_target_modes(policy, deadline)?
+        }
     }
+    return rf_promotion_verify_deadline(cwd, policy.branch, sha, checked_out, locks, deadline)
 }
 
-priv fn rf_snapshot_modified_modes(cwd: str, modified_nul: str, hard_deadline_ms: i64) -> Result<(str, bool), str> needs { clock, exec } {
-    if modified_nul == "" {
-        return Ok(("", false))
-    }
+priv fn rf_reserve_promotion(cwd: str, marker: str, token: str, policy: RefineryTargetPolicy, deadline: i64) -> Result<str, str> needs { clock, exec } {
     let script = r#"
-restrictive=0
-while IFS= read -r -d '' p; do
-    [ -f "$p" ] && [ ! -L "$p" ] || continue
-    m=$(stat -c '%a' -- "$p" 2>/dev/null || true)
-    [ -n "$m" ] || continue
-    dec=$((8#$m))
-    go=$((dec & 63))
-    if [ "$go" -ne 36 ] && [ "$go" -ne 45 ] && [ "$go" -ne 54 ]; then
-        restrictive=1
-    fi
-    if [ $((dec & 63)) -eq 0 ] || [ $((dec & 7)) -eq 0 ]; then
-        restrictive=1
-    fi
-    printf '%s\t%s\0' "$m" "$p"
-done
-if [ "$restrictive" -eq 1 ]; then
-    printf 'RESTRICTIVE\0'
-fi
+set -e
+umask 0077
+mkdir -- "$1"
+set -C
+cat > "$1/$2"
+stat -c '%d:%i' -- "$1"
 "#
-    let env_map: Map<str, str> = {}
-    let cap = if hard_deadline_ms > 0 { max(100, min(10000, hard_deadline_ms - now_ms())) } else { 10000 }
-    let (rc, out, err) = exec_run_ex("bash", ["-c", script], cwd, env_map, modified_nul, cap)?
-    if rc != 0 {
-        return Err(f"rf_snapshot_modified_modes failed: {err.trim()}")
-    }
-    let has_res = out.ends_with("RESTRICTIVE\0")
-    let snap = if has_res { out[..out.len() - 12] } else { out }
-    return Ok((snap, has_res))
+    let record = f"branch={policy.branch}\nbase={policy.base_sha}\nbase_tree={policy.base_tree}\ncandidate={policy.commit}\nevaluated_tree={policy.tree}\nowner={policy.owner}\nworktree={policy.worktree}\nguard={token}\n"
+    return rf_command_deadline("sh", ["-c", script, "sh", marker, token], cwd, record, deadline)
 }
 
-priv fn rf_restore_modified_modes(cwd: str, mode_snapshot: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
-    if mode_snapshot == "" {
-        return Ok()
-    }
+priv fn rf_clear_promotion_marker(cwd: str, marker: str, token: str, identity: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
     let script = r#"
-while IFS= read -r -d '' entry; do
-    m=${entry%%	*}
-    p=${entry#*	}
-    [ -n "$m" ] && [ -n "$p" ] && [ -f "$p" ] && [ ! -L "$p" ] || continue
-    cur=$(stat -c '%a' -- "$p" 2>/dev/null || true)
-    [ -n "$cur" ] || continue
-    orig=$((8#$m))
-    now=$((8#$cur))
-    orig_x=$((orig & 64))
-    now_x=$((now & 64))
-    if [ "$orig_x" -eq "$now_x" ]; then
-        target=$orig
-    elif [ "$now_x" -ne 0 ]; then
-        gx=0
-        ox=0
-        [ $((orig & 32)) -ne 0 ] && gx=8
-        [ $((orig & 4)) -ne 0 ] && ox=1
-        target=$((orig | 64 | gx | ox))
-    else
-        target=$((orig & ~73))
-    fi
-    if [ "$target" -ne "$now" ]; then
-        chmod "$(printf '%04o' "$target")" -- "$p" || exit 1
-    fi
-done
+set -e
+[ ! -L "$1" ] && [ "$(stat -c '%d:%i' -- "$1")" = "$3" ] || exit 1
+[ -f "$1/$2" ] && [ ! -L "$1/$2" ] || exit 1
+rm -- "$1/$2"
+[ "$(stat -c '%d:%i' -- "$1")" = "$3" ]
+rmdir -- "$1"
 "#
-    let env_map: Map<str, str> = {}
-    let cap = if hard_deadline_ms > 0 { max(100, min(10000, hard_deadline_ms - now_ms())) } else { 10000 }
-    let (rc, _, err) = exec_run_ex("bash", ["-c", script], cwd, env_map, mode_snapshot, cap)?
-    if rc != 0 {
-        return Err(f"rf_restore_modified_modes failed: {err.trim()}")
-    }
+    let _ = rf_command_deadline("sh", ["-c", script, "sh", marker, token, identity.trim()], cwd, "", deadline)?
     return Ok()
+}
+
+priv fn rf_record_promotion_problem(cwd: str, marker: str, token: str, identity: str, reason: str) needs { clock, exec } {
+    let script = r#"
+set -euC
+[ ! -L "$1" ] && [ "$(stat -c '%d:%i' -- "$1")" = "$3" ] || exit 1
+[ -f "$1/$2" ] && [ ! -L "$1/$2" ] || exit 1
+umask 0077
+cat > "$1/$2.reason"
+"#
+    let _ = rf_command_deadline("sh", ["-c", script, "sh", marker, token, identity.trim()], cwd, reason + "\n", now_ms() + 250)
+}
+
+priv fn rf_guard_promotion_dirs(cwd: str, dirs: [str], token: str, deadline: i64) -> Result<str, str> needs { clock, exec } {
+    if dirs.len() == 0 { return Ok("") }
+    let script = r#"
+set -e
+umask 0077
+while IFS= read -r -d '' p; do
+    [ -d "./$p" ] && [ ! -L "./$p" ] || exit 1
+    guard=./$p/$1
+    mkdir -- "$guard"
+    printf '%s\t%s\0' "$(stat -c '%d:%i' -- "$guard")" "$p"
+done
+"#
+    return rf_command_deadline("bash", ["-c", script, "bash", token], cwd, rf_path_list(dirs), deadline)
+}
+
+priv fn rf_remove_promotion_guards(cwd: str, guards: str, token: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    if guards == "" { return Ok() }
+    let script = r#"
+set -e
+while IFS= read -r -d '' entry; do
+    guard=./${entry#*	}/$1
+    [ ! -L "$guard" ] && [ "$(stat -c '%d:%i' -- "$guard")" = "${entry%%	*}" ] || exit 1
+    rmdir -- "$guard"
+done
+"#
+    let _ = rf_command_deadline("bash", ["-c", script, "bash", token], cwd, guards, deadline)?
+    return Ok()
+}
+
+struct RefineryTargetPolicy {
+    repo_dir: str
+    worktree: str
+    owner: str
+    common: str
+    branch: str
+    base_sha: str
+    base_tree: str
+    commit: str
+    tree: str
+    paths: str
+    source_modes: Map<str, str>
+    target_modes: Map<str, str>
+    checkout_modes: Map<str, str>
+    guarded_dirs: [str]
+    new_dirs: [str]
+    layout_conflict: str
+    added: str
+    modified: str
+    private_checkout: bool
+    file_mode: str
+    exec_mode: str
+    dir_mode: str
+}
+
+priv fn rf_path_list(paths: [str]) -> str {
+    let mut result = StrBuf::new(256)
+    for path in paths {
+        result.push(path)
+        result.push_byte(0)
+    }
+    return result.to_str()
+}
+
+priv fn rf_mode_tree(cwd: str, tree: str, deadline: i64) -> Result<Map<str, str>, str> needs { clock, exec } {
+    let raw = rf_promotion_git(cwd, ["ls-tree", "-r", "-t", "-z", tree], deadline)?
+    if not rf_complete_nul_output(raw) { return Err("truncated tree inventory") }
+    let mut modes: Map<str, str> = {}
+    for entry in rf_split_nul(raw) {
+        let sep = entry.find("\t")
+        if sep < 6 { return Err("invalid tree inventory") }
+        let path = entry[sep + 1..]
+        let mode = entry[..6]
+        if not rf_safe_rel_path(path) or not ["040000", "100644", "100755", "120000"].contains(mode) {
+            return Err(f"unsupported checkout path or Git mode: {path}")
+        }
+        modes.set(path, mode)
+    }
+    return Ok(modes)
+}
+
+priv fn rf_inspect_modes(cwd: str, paths: str, deadline: i64) -> Result<Map<str, str>, str> needs { clock, exec } {
+    let script = r#"
+set -eo pipefail
+declare -A dirs=([.]=1)
+{
+    printf '.\0'
+    while IFS= read -r -d '' p; do
+        name=./$p
+        parent=${name%"/"*}
+        if [ "${dirs[$parent]:-}" != 1 ]; then continue; fi
+        if [ ! -L "$name" ] && [ -d "$name" ]; then
+            [ -x "$name" ] || { printf 'cannot traverse %s\n' "$p" >&2; exit 1; }
+            dirs["$name"]=1
+        elif [ ! -L "$name" ] && [ ! -e "$name" ]; then
+            continue
+        fi
+        printf '%s\0' "$name"
+    done
+} | find -files0-from - -maxdepth 0 -printf '%y %m\t%p\0'
+"#
+    let raw = rf_command_deadline("bash", ["-c", script], cwd, paths, deadline)?
+    if not rf_complete_nul_output(raw) { return Err("truncated checkout mode inventory") }
+    let mut modes: Map<str, str> = {}
+    for entry in rf_split_nul(raw) {
+        let sep = entry.find("\t")
+        if sep < 3 { return Err("invalid checkout mode inventory") }
+        let name = entry[sep + 1..]
+        let path = if name == "." { "." } else { name[2..] }
+        let mode = if entry.starts_with("l ") { "l" } else { entry[..sep] }
+        modes.set(path, mode)
+    }
+    return Ok(modes)
+}
+
+priv fn rf_apply_modes(cwd: str, planned: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    if planned == "" { return Ok() }
+    let script = r#"
+set -e
+safe_parents() {
+    parent=${1%"/"*}
+    while [ "$parent" != . ]; do
+        [ -d "$parent" ] && [ ! -L "$parent" ] || return 1
+        parent=${parent%"/"*}
+    done
+}
+dirs=()
+while IFS= read -r -d '' entry; do
+    p=./${entry#*	}
+    case "$entry" in
+        'd '*) dirs+=("$entry") ;;
+        'f '*)
+            mode=${entry%%	*}
+            safe_parents "$p" && [ -f "$p" ] && [ ! -L "$p" ] || exit 1
+            chmod "00${mode#? }" -- "$p"
+            ;;
+        *) exit 1 ;;
+    esac
+done
+for ((i=${#dirs[@]}-1; i>=0; i--)); do
+    entry=${dirs[i]}
+    p=./${entry#*	}
+    mode=${entry%%	*}
+    safe_parents "$p" && [ -d "$p" ] && [ ! -L "$p" ] || exit 1
+    chmod "00${mode#? }" -- "$p"
+done
+"#
+    let _ = rf_command_deadline("bash", ["-c", script], cwd, planned, deadline)?
+    return Ok()
+}
+
+priv fn rf_file_policy(old_git: str, new_git: str, mode: str, plain: str, executable: str) -> str {
+    if not mode.starts_with("f ") or (old_git != "100644" and old_git != "100755") {
+        return if new_git == "100755" { executable } else { plain }
+    }
+    if old_git == new_git { return mode }
+    let mut perm = mode[2..]
+    while perm.len() < 3 { perm = "0" + perm }
+    let digits = "01234567"
+    let mut projected = "f "
+    for i in 0..3 {
+        let d = digits.find(perm[i..i + 1])
+        let ordinary = d - d % 2
+        let x = if new_git == "100755" and (i == 0 or ordinary >= 4) { 1 } else { 0 }
+        let n = ordinary + x
+        projected += digits[n..n + 1]
+    }
+    let mut suffix = projected[2..]
+    while suffix.len() > 1 and suffix.starts_with("0") { suffix = suffix[1..] }
+    return "f " + suffix
+}
+
+priv fn rf_git_mode_matches(git_mode: str, actual: str) -> bool {
+    if git_mode == "040000" { return actual.starts_with("d ") }
+    if git_mode == "120000" { return actual == "l" }
+    return actual.starts_with("f ")
+}
+
+priv fn rf_policy_owner(repo: str, branch: str, base_sha: str, deadline: i64) -> Result<(str, str), str> needs { clock, exec } {
+    let actual = rf_promotion_git(repo, ["rev-parse", "--verify", branch], deadline)?.trim()
+    if actual != base_sha {
+        return Err(f"base_moved: {branch} moved from {base_sha} to {actual}")
+    }
+    let owner = rf_find_worktree_owner(repo, branch, deadline)?
+    let common = rf_promotion_git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"], deadline)?.trim()
+    if owner != "" {
+        let ref = rf_promotion_git(owner, ["symbolic-ref", "HEAD"], deadline)?.trim()
+        let owner_common = rf_promotion_git(owner, ["rev-parse", "--path-format=absolute", "--git-common-dir"], deadline)?.trim()
+        if ref != branch or common != owner_common {
+            return Err(f"base_owner_mismatch: {owner} does not own {branch}")
+        }
+    }
+    return Ok((owner, common))
+}
+
+fn rf_prepare_verification(iw: IntegrationWorktree, commit: str, tree: str, deadline: i64) -> Result<RefineryTargetPolicy, str> needs { clock, exec } {
+    let branch = f"refs/heads/{iw.base_branch}"
+    let (owner, common) = rf_policy_owner(iw.repo_dir, branch, iw.base_sha, deadline)?
+    let wp = iw.worktree_path
+    let base_tree = rf_promotion_git(wp, ["rev-parse", f"{iw.base_sha}^{{tree}}"], deadline)?.trim()
+    let old = rf_mode_tree(wp, base_tree, deadline)?
+    let next = rf_mode_tree(wp, tree, deadline)?
+    let mut all = old.keys()
+    for p in next.keys() {
+        if not old.contains(p) { all.push(p) }
+    }
+    all.sort()
+    let paths = rf_path_list(all)
+    let mut source: Map<str, str> = {}
+    if owner != "" { source = rf_inspect_modes(owner, paths, deadline)? }
+    let mask = rf_command_deadline("bash", ["-c", "u=$(umask); printf '%o %o %o' $((0666 & ~8#$u)) $((0777 & ~8#$u)) $((0777 & ~8#$u))"], wp, "", deadline)?.split(" ")
+    let plain = "f " + mask[0]
+    let executable = "f " + mask[1]
+    let directory = "d " + mask[2]
+    let added = rf_promotion_diff(wp, iw.base_sha, commit, "A", deadline)?
+    let modified = rf_promotion_diff(wp, iw.base_sha, commit, "MTD", deadline)?
+    let mut changed: Set<str> = Set::new()
+    let mut deleted_dirs: Set<str> = Set::new()
+    for p in rf_split_nul(modified) {
+        changed.insert(p)
+        if not next.contains(p) or next.get(p).unwrap_or("") == "040000" {
+            for prefix in rf_path_prefixes(p) {
+                if prefix != p { deleted_dirs.insert(prefix) }
+            }
+        }
+    }
+    let mut target: Map<str, str> = {}
+    let mut checkout: Map<str, str> = {}
+    let mut guards: [str] = []
+    let mut new_dirs: [str] = []
+    let mut conflict = ""
+    let mut private_checkout = false
+    for p in all {
+        let before = old.get(p).unwrap_or("")
+        let after = next.get(p).unwrap_or("")
+        let mode = source.get(p).unwrap_or("")
+        if owner != "" and before != "" and not rf_git_mode_matches(before, mode) {
+            return Err(f"base_dirty: tracked path type differs from {branch}: {owner}/{p}")
+        }
+        if (mode.starts_with("f ") or mode.starts_with("d ")) and mode.len() > 5 {
+            return Err(f"unsupported checkout permission bits: {owner}/{p}")
+        }
+        if owner != "" and ((after == "040000" and before != "" and before != after) or (after != "" and after != "040000" and mode.starts_with("d "))) {
+            conflict = p
+        }
+        if deleted_dirs.contains(p) and mode.starts_with("d ") and (after == "" or after == "040000") {
+            guards.push(p)
+        }
+        if after != "" { checkout.set(p, after) }
+        if after == "040000" {
+            if not mode.starts_with("d ") { new_dirs.push(p) }
+            target.set(p, if mode.starts_with("d ") { mode } else { directory })
+        } else if after == "120000" {
+            target.set(p, "l")
+        } else if after != "" {
+            let policy = rf_file_policy(before, after, mode, plain, executable)
+            let defaults = if after == "100755" { executable } else { plain }
+            if changed.contains(p) and policy != defaults {
+                private_checkout = true
+            }
+            target.set(p, policy)
+        }
+    }
+    let checked = rf_inspect_modes(wp, paths, deadline)?
+    let policy = RefineryTargetPolicy(repo_dir: iw.repo_dir, worktree: wp, owner: owner, common: common, branch: branch,
+        base_sha: iw.base_sha, base_tree: base_tree, commit: commit, tree: tree, paths: paths, source_modes: source,
+        target_modes: target, checkout_modes: checkout, guarded_dirs: guards, new_dirs: new_dirs, layout_conflict: conflict, added: added, modified: modified,
+        private_checkout: private_checkout, file_mode: plain, exec_mode: executable, dir_mode: directory)
+    rf_check_candidate_revision(wp, commit, tree, deadline)?
+    if checked.get(".").unwrap_or("") != "d 700" { return Err("integration checkout root is not private") }
+    let mut updates: [str] = []
+    for p in all {
+        let expected = target.get(p).unwrap_or("")
+        let actual = checked.get(p).unwrap_or("")
+        if expected == actual or expected == "" { continue }
+        if (actual == "" or expected[..1] != actual[..1]) {
+            return Err(f"integration checkout path type differs from the evaluated tree: {p}")
+        }
+        updates.push(f"{expected}\t{p}")
+    }
+    rf_apply_modes(wp, rf_path_list(updates), deadline)?
+    rf_verify_target_modes(policy, wp, true, deadline)?
+    return Ok(policy)
 }
 
 fn rf_align_verify_modes(iw: IntegrationWorktree, target_sha: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
-    let wp = iw.worktree_path
-    let bb = iw.base_branch
-    let branch_ref = f"refs/heads/{bb}"
-    let head_ref = rf_symbolic_head_ref(iw.repo_dir, hard_deadline_ms)?
-    let mut snap_dir = ""
-    if head_ref == bb {
-        snap_dir = iw.repo_dir
-    } else {
-        let owner = rf_find_worktree_owner(iw.repo_dir, branch_ref, hard_deadline_ms)?
-        if owner != "" {
-            snap_dir = owner
-        }
-    }
-    if snap_dir == "" {
-        return Ok()
-    }
-    let mod_for_verify = rf_promotion_diff(wp, iw.base_sha, target_sha, "MTDR", hard_deadline_ms)?
-    if mod_for_verify != "" {
-        let (mode_snap_v, _) = rf_snapshot_modified_modes(snap_dir, mod_for_verify, hard_deadline_ms)?
-        if mode_snap_v != "" {
-            rf_restore_modified_modes(wp, mode_snap_v, hard_deadline_ms)?
-        }
-    }
-    let all_for_dirs = rf_promotion_diff(wp, iw.base_sha, target_sha, "AMTDR", hard_deadline_ms)?
-    let dir_script = r#"
-u=$(umask)
-dir_m=$(printf '%04o' $((0777 & ~8#$u)))
-snap="$1"
-wp="$2"
-declare -A seen=()
-while IFS= read -r -d '' p; do
-    [ -n "$p" ] || continue
-    d="$p"
-    while :; do
-        case "$d" in
-            */*) d="${d%/*}" ;;
-            *) break ;;
-        esac
-        [ -n "$d" ] && [ "$d" != "." ] || break
-        if [ -z "${seen[$d]+x}" ]; then
-            seen["$d"]=1
-            if [ -d "$snap/$d" ] && [ ! -L "$snap/$d" ] && [ -d "$wp/$d" ] && [ ! -L "$wp/$d" ]; then
-                m=$(stat -c '%a' -- "$snap/$d" 2>/dev/null || true)
-                [ -n "$m" ] && chmod "$m" -- "$wp/$d" || exit 1
-            fi
-        fi
-    done
-done
-entries=()
-while IFS= read -r -d '' entry; do
-    entries+=("$entry")
-done < <(find "$snap" -path "$snap/.git" -prune -o -mindepth 1 -type d ! -perm "$dir_m" -printf '%m\t%P\0')
-i=$((${#entries[@]} - 1))
-while [ "$i" -ge 0 ]; do
-    entry="${entries[$i]}"
-    m=${entry%%	*}
-    d=${entry#*	}
-    if [ -n "$m" ] && [ -n "$d" ] && [ -d "$wp/$d" ] && [ ! -L "$wp/$d" ]; then
-        chmod "$m" -- "$wp/$d" || exit 1
-    fi
-    i=$((i - 1))
-done
-"#
-    let env_map: Map<str, str> = {}
-    let cap = if hard_deadline_ms > 0 { max(100, min(10000, hard_deadline_ms - now_ms())) } else { 10000 }
-    let (d_rc, _, d_err) = exec_run_ex("bash", ["-c", dir_script, "bash", snap_dir, wp], snap_dir, env_map, all_for_dirs, cap)?
-    if d_rc != 0 {
-        return Err(f"rf_align_verify_modes dir sync failed: {d_err.trim()}")
+    let tree = rf_promotion_git(iw.worktree_path, ["rev-parse", "HEAD^{tree}"], hard_deadline_ms)?.trim()
+    let _ = rf_prepare_verification(iw, target_sha, tree, hard_deadline_ms)?
+    return Ok()
+}
+
+priv fn rf_check_candidate_revision(wp: str, commit: str, tree: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    check_integration_worktree_clean_deadline(wp, deadline)?
+    let got = rf_promotion_git(wp, ["rev-parse", "HEAD", "HEAD^{tree}"], deadline)?.lines()
+    if got.len() != 2 or got[0] != commit or got[1] != tree {
+        return Err(f"promote_revision_mismatch: expected HEAD {commit} tree {tree}")
     }
     return Ok()
 }
 
-priv fn rf_restore_added_modes(cwd: str, added_nul: str, new_dirs_nul: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
-    if added_nul == "" and new_dirs_nul == "" {
-        return Ok()
+priv fn rf_check_source_modes(policy: RefineryTargetPolicy, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    let (owner, common) = rf_policy_owner(policy.repo_dir, policy.branch, policy.base_sha, deadline)?
+    if owner != policy.owner or common != policy.common {
+        return Err(f"base_owner_mismatch: {policy.branch} changed owner during verification")
     }
-    let dir_script = r#"
-u=$(umask)
-dir_m=$(printf '%04o' $((0777 & ~8#$u)))
-while IFS= read -r -d '' d; do
-    [ -n "$d" ] && [ -d "$d" ] && [ ! -L "$d" ] || continue
-    chmod "$dir_m" -- "$d" || exit 1
-done
-"#
-    let file_script = r#"
-u=$(umask)
-file_m=$(printf '%04o' $((0666 & ~8#$u)))
-exec_m=$(printf '%04o' $((0777 & ~8#$u)))
-while IFS= read -r -d '' p; do
-    [ -n "$p" ] && [ -f "$p" ] && [ ! -L "$p" ] || continue
-    if [ -x "$p" ]; then
-        chmod "$exec_m" -- "$p" || exit 1
-    else
-        chmod "$file_m" -- "$p" || exit 1
-    fi
-done
-"#
-    let env_map: Map<str, str> = {}
-    if new_dirs_nul != "" {
-        let cap1 = if hard_deadline_ms > 0 { max(100, min(10000, hard_deadline_ms - now_ms())) } else { 10000 }
-        let (rc1, _, err1) = exec_run_ex("bash", ["-c", dir_script], cwd, env_map, new_dirs_nul, cap1)?
-        if rc1 != 0 {
-            return Err(f"rf_restore_added_modes(dirs) failed: {err1.trim()}")
+    if owner != "" {
+        if rf_worktree_dirty(owner, deadline)? {
+            return Err(f"base_dirty: {policy.branch} has uncommitted changes in {owner}")
         }
+        rf_check_base_path_collisions(owner, policy.base_sha, policy.commit, deadline)?
+        rf_verify_source_modes(policy, deadline)?
     }
-    if added_nul != "" {
-        let cap2 = if hard_deadline_ms > 0 { max(100, min(10000, hard_deadline_ms - now_ms())) } else { 10000 }
-        let (rc2, _, err2) = exec_run_ex("bash", ["-c", file_script], cwd, env_map, added_nul, cap2)?
-        if rc2 != 0 {
-            return Err(f"rf_restore_added_modes(files) failed: {err2.trim()}")
+    return Ok()
+}
+
+priv fn rf_verify_source_modes(policy: RefineryTargetPolicy, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    let actual = rf_inspect_modes(policy.owner, policy.paths, deadline)?
+    let mut paths = rf_split_nul(policy.paths)
+    paths.push(".")
+    for p in paths {
+        if actual.get(p) != policy.source_modes.get(p) {
+            return Err(f"base_policy_drift: type or permissions changed in {policy.owner}/{p}")
         }
     }
     return Ok()
+}
+
+priv fn rf_verify_target_modes(policy: RefineryTargetPolicy, cwd: str, evaluation: bool, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    let actual = rf_inspect_modes(cwd, policy.paths, deadline)?
+    let expected_root = if evaluation { "d 700" } else { policy.source_modes.get(".").unwrap_or("") }
+    if actual.get(".").unwrap_or("") != expected_root {
+        return Err(f"checkout_policy_drift: root permissions changed in {cwd}")
+    }
+    for p in rf_split_nul(policy.paths) {
+        let mode = actual.get(p).unwrap_or("")
+        let expected = policy.target_modes.get(p).unwrap_or("")
+        if mode == expected { continue }
+        if not evaluation and expected == "" and mode.starts_with("d ") and policy.source_modes.get(p).unwrap_or("") == mode {
+            continue
+        }
+        return Err(f"checkout_policy_drift: {cwd}/{p}: expected '{expected}', found '{mode}'")
+    }
+    return Ok()
+}
+
+fn rf_revalidate_verification(policy: RefineryTargetPolicy, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    rf_check_candidate_revision(policy.worktree, policy.commit, policy.tree, deadline)?
+    rf_verify_target_modes(policy, policy.worktree, true, deadline)?
+    return rf_check_source_modes(policy, deadline)
+}
+
+priv fn rf_git_checkout_mode(policy: RefineryTargetPolicy, path: str) -> str {
+    let mode = policy.checkout_modes.get(path).unwrap_or("")
+    if mode == "040000" { return if policy.private_checkout { "d 700" } else { policy.dir_mode } }
+    if mode == "100755" { return if policy.private_checkout { "f 700" } else { policy.exec_mode } }
+    if mode == "100644" { return if policy.private_checkout { "f 600" } else { policy.file_mode } }
+    return if mode == "120000" { "l" } else { "" }
+}
+
+priv fn rf_finalize_target_modes(policy: RefineryTargetPolicy, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    let actual = rf_inspect_modes(policy.owner, policy.paths, deadline)?
+    let mut rewritable: Set<str> = Set::new()
+    for p in rf_split_nul(policy.added + policy.modified) { rewritable.insert(p) }
+    for p in policy.new_dirs { rewritable.insert(p) }
+    let mut updates: [str] = []
+    for p in rf_split_nul(policy.paths) {
+        let expected = policy.target_modes.get(p).unwrap_or("")
+        let got = actual.get(p).unwrap_or("")
+        if got == expected or (expected == "" and got == policy.source_modes.get(p).unwrap_or("")) { continue }
+        let derived = rf_git_checkout_mode(policy, p)
+        if not rewritable.contains(p) or expected == "" or got == "" or expected[..1] != got[..1] or (got != derived and got != policy.source_modes.get(p).unwrap_or("")) {
+            return Err(f"checkout_policy_drift: {policy.owner}/{p}: expected '{expected}', found '{got}'")
+        }
+        updates.push(f"{expected}\t{p}")
+    }
+    rf_apply_modes(policy.owner, rf_path_list(updates), deadline)?
+    return rf_verify_target_modes(policy, policy.owner, false, deadline)
 }
 
 priv fn rf_run_promotion(cwd: str, args: [str], use_private_umask: bool, hard_deadline_ms: i64) -> Result<(bool, i64, str, str), str> needs { clock, exec } {
@@ -1430,19 +1578,21 @@ struct RefineryPromotionIssue {
     marker_clear_failed: bool
 }
 
-priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, merged_sha: str, hard_deadline_ms: i64) -> Result<Option<RefineryPromotionIssue>, str> needs { clock, exec, rand } {
-    let branch_ref = f"refs/heads/{iw.base_branch}"
-    let cur_sha = iw.base_sha
+fn rf_promote_verified(policy: RefineryTargetPolicy, hard_deadline_ms: i64) -> Result<Option<RefineryPromotionIssue>, str> needs { clock, exec, rand } {
+    rf_revalidate_verification(policy, hard_deadline_ms)?
+    let cwd = if policy.owner != "" { policy.owner } else { policy.repo_dir }
+    let checked_out = policy.owner != ""
+    let branch_ref = policy.branch
+    let cur_sha = policy.base_sha
+    let merged_sha = policy.commit
     let git_dir = rf_promotion_git(cwd, ["rev-parse", "--absolute-git-dir"], hard_deadline_ms)?.trim()
-    let common = rf_promotion_git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], hard_deadline_ms)?.trim()
+    let common = policy.common
     let packed_lock = f"{common}/packed-refs.lock"
     let mut locks: [str] = [f"{common}/{branch_ref}.lock"]
     if checked_out {
         locks.push(f"{git_dir}/HEAD.lock")
         locks.push(f"{git_dir}/index.lock")
-        if git_dir != common {
-            locks.push(f"{git_dir}/{branch_ref}.lock")
-        }
+        if git_dir != common { locks.push(f"{git_dir}/{branch_ref}.lock") }
     }
     let marker = f"{common}/mage-promotion-uncertain"
     if rf_promotion_lock(cwd, [marker], hard_deadline_ms)? != "" {
@@ -1451,143 +1601,114 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
     locks.push(packed_lock)
     let existing = rf_promotion_lock_retry(cwd, locks, packed_lock, hard_deadline_ms)?
     if existing != "" { return Err(f"promotion_blocked_lock_exists: {existing}") }
-    let mut added = ""
-    let mut modified = ""
-    let mut new_dirs = ""
-    let mut mode_snapshot = ""
-    let mut use_private_umask = false
-    let mut args = ["update-ref", branch_ref, merged_sha, cur_sha]
-    if checked_out {
-        if rf_worktree_dirty(cwd, hard_deadline_ms)? {
-            return Err(f"base_dirty: {iw.base_branch} has uncommitted changes in {cwd}")
-        }
-        rf_check_base_path_collisions(cwd, cur_sha, merged_sha, hard_deadline_ms)?
-        added = rf_promotion_diff(cwd, cur_sha, merged_sha, "A", hard_deadline_ms)?
-        modified = rf_promotion_diff(cwd, cur_sha, merged_sha, "MTDR", hard_deadline_ms)?
-        if added != "" {
-            new_dirs = rf_promotion_added_paths(cwd, "snapshot", added, hard_deadline_ms)?
-        }
-        if modified != "" {
-            let (snap, has_res) = rf_snapshot_modified_modes(cwd, modified, hard_deadline_ms)?
-            mode_snapshot = snap
-            use_private_umask = has_res
-        }
-        args = ["merge", "--ff-only", "--no-overwrite-ignore", merged_sha]
+    if policy.layout_conflict != "" {
+        return Err(f"unsupported checkout directory replacement: {cwd}/{policy.layout_conflict}")
     }
-    match rf_command_deadline("mkdir", ["--", marker], cwd, "", hard_deadline_ms) {
+    rf_scope_check(policy.worktree, cur_sha, [], true, hard_deadline_ms)?
+    let (ancestor, _, ancestry_error) = rf_git_deadline(cwd, ["merge-base", "--is-ancestor", cur_sha, merged_sha], 10000, hard_deadline_ms)?
+    if ancestor != 0 { return Err(f"promotion is not a fast-forward: {ancestry_error.trim()}") }
+    let token = f".mage-promotion-{rand_u64()}"
+    let identity = match rf_reserve_promotion(cwd, marker, token, policy, hard_deadline_ms) {
+        Ok(result) => result
+        Err(e) => return Err(f"promotion_uncertain: cannot reserve {marker}: {e}")
+    }
+    match rf_check_promotion_boundary(policy, cwd, locks, packed_lock, hard_deadline_ms) {
         Ok(_) {}
-        Err(e) { return Err(f"promotion_uncertain: cannot reserve {marker}: {e}") }
+        Err(e) {
+            rf_clear_promotion_marker(cwd, marker, token, identity, hard_deadline_ms)?
+            return Err(e)
+        }
     }
-    match rf_promotion_lock_retry(cwd, locks, packed_lock, hard_deadline_ms) {
-        Ok(lock) {
-            if lock != "" {
-                rf_clear_promotion_marker(cwd, marker, hard_deadline_ms)?
-                return Err(f"promotion_blocked_lock_exists: {lock}")
+    let guards = match rf_guard_promotion_dirs(cwd, policy.guarded_dirs, token, hard_deadline_ms) {
+        Ok(out) => out
+        Err(e) {
+            let detail = f"promotion_uncertain: cannot protect existing directories: {e}; marker retained: {marker}"
+            rf_record_promotion_problem(cwd, marker, token, identity, detail)
+            return Err(detail)
+        }
+    }
+    let args = if checked_out { ["merge", "--ff-only", "--no-overwrite-ignore", merged_sha] } else { ["update-ref", branch_ref, merged_sha, cur_sha] }
+    let (timed_out, rc, out, err) = match rf_run_promotion(cwd, args, policy.private_checkout, hard_deadline_ms) {
+        Ok(t) => t
+        Err(e) {
+            let detail = f"promotion_uncertain: {e}; marker retained: {marker}"
+            rf_record_promotion_problem(cwd, marker, token, identity, detail)
+            return Err(detail)
+        }
+    }
+    if timed_out or rc != 0 {
+        let blocked = not timed_out and (err.contains(".lock") or err.contains("File exists") or err.contains("Unable to create"))
+        if blocked {
+            let branch_ok = rf_promotion_verify_deadline(cwd, branch_ref, cur_sha, checked_out, [], hard_deadline_ms)
+            let modes_ok = not checked_out or rf_verify_source_modes(policy, hard_deadline_ms).is_ok()
+            if branch_ok.is_ok() and modes_ok {
+                rf_remove_promotion_guards(cwd, guards, token, hard_deadline_ms)?
+                rf_clear_promotion_marker(cwd, marker, token, identity, hard_deadline_ms)?
+                return Err(f"promotion_blocked_lock_exists: {rf_clip(err.trim(), 200)}")
             }
         }
-        Err(e) { return Err(f"promotion_uncertain: {marker}: {e}") }
-    }
-    let (timed_out, rc, out, err) = match rf_run_promotion(cwd, args, use_private_umask, hard_deadline_ms) {
-        Ok(t) => t
-        Err(e) => return Err(f"promotion_uncertain: {marker}: {e}")
-    }
-    if timed_out {
-        let (state, recovery_error) = rf_recover_promotion(cwd, branch_ref, cur_sha, merged_sha, checked_out, locks, added, modified, new_dirs, hard_deadline_ms)
+        let (state, recovery_error) = rf_recover_promotion(cwd, policy, locks, hard_deadline_ms)
         let timing = if state == "advanced" { "hard_timeout after promotion (base branch already advanced)" } else if state == "unchanged" { "hard_timeout before promotion" } else { "hard_timeout during promotion (base branch state unverified)" }
+        let failure = if timed_out { timing } else { f"base_ff_failed: {err.trim()} {out.trim()}" }
         let advanced = if state == "advanced" { "true" } else if state == "unchanged" { "false" } else { "unknown" }
         let status = f"[ref_advanced={advanced} checkout_verified={recovery_error == ""}]"
         if recovery_error != "" {
             let detail = if state == "advanced" {
-                f"{timing}; promotion_uncertain: {recovery_error}; marker retained: {marker} {status}"
+                f"{failure}; promotion_uncertain: {recovery_error}; marker retained: {marker} {status}"
             } else {
-                f"promotion_uncertain: {recovery_error}; {timing}; marker retained: {marker} {status}"
+                f"promotion_uncertain: {recovery_error}; {failure}; marker retained: {marker} {status}"
             }
-            return Ok(Some(RefineryPromotionIssue(detail: detail, state: state, checkout_verified: false, timed_out: true, marker_clear_failed: false)))
+            rf_record_promotion_problem(cwd, marker, token, identity, detail)
+            return Ok(Some(RefineryPromotionIssue(detail: detail, state: state, checkout_verified: false, timed_out: timed_out, marker_clear_failed: false)))
         }
-        match rf_clear_promotion_marker(cwd, marker, hard_deadline_ms) {
+        match rf_finish_promotion(cwd, marker, token, identity, guards, hard_deadline_ms) {
             Ok(_) {}
             Err(e) {
-                let detail = f"{timing}; {e}; marker not verified cleared {status}"
-                return Ok(Some(RefineryPromotionIssue(detail: detail, state: state, checkout_verified: true, timed_out: true, marker_clear_failed: true)))
+                let detail = f"{failure}; {e}; marker not verified cleared {status}"
+                return Ok(Some(RefineryPromotionIssue(detail: detail, state: state, checkout_verified: true, timed_out: timed_out, marker_clear_failed: true)))
             }
         }
-        let detail = if state == "advanced" { f"{timing}; uncertain marker cleared {status}" } else { f"{timing} {status}" }
-        return Ok(Some(RefineryPromotionIssue(detail: detail, state: state, checkout_verified: true, timed_out: true, marker_clear_failed: false)))
+        let detail = if state == "advanced" { f"{failure}; uncertain marker cleared {status}" } else { f"{failure} {status}" }
+        return Ok(Some(RefineryPromotionIssue(detail: detail, state: state, checkout_verified: true, timed_out: timed_out, marker_clear_failed: false)))
     }
-    if rc != 0 {
-        let blocked = err.contains(".lock") or err.contains("File exists") or err.contains("Unable to create")
-        let mut refusal_locks: [str] = []
-        if not blocked {
-            refusal_locks = locks
-        }
-        match rf_promotion_verify_deadline(cwd, branch_ref, cur_sha, checked_out, refusal_locks, hard_deadline_ms) {
-            Ok(_) { rf_clear_promotion_marker(cwd, marker, hard_deadline_ms)? }
-            Err(e) {
-                if not blocked {
-                    return Err(f"promotion_uncertain: {marker}: base_ff_failed: {rf_clip(err.trim(), 200)}; {e}")
-                }
-            }
-        }
-        if blocked {
-            return Err(f"promotion_blocked_lock_exists: {rf_clip(err.trim(), 200)}")
-        }
-        return Err(f"base_ff_failed: {err.trim()} {out.trim()}")
-    }
-    if checked_out and mode_snapshot != "" {
-        match rf_restore_modified_modes(cwd, mode_snapshot, hard_deadline_ms) {
-            Ok(_) {}
-            Err(e) => return Err(f"promotion_uncertain: {marker}: {e}")
-        }
-    }
-    if checked_out and use_private_umask and (added != "" or new_dirs != "") {
-        match rf_restore_added_modes(cwd, added, new_dirs, hard_deadline_ms) {
-            Ok(_) {}
-            Err(e) => return Err(f"promotion_uncertain: {marker}: {e}")
-        }
-    }
-    match rf_promotion_verify_deadline(cwd, branch_ref, merged_sha, checked_out, locks, hard_deadline_ms) {
+    let verification = rf_verify_published_checkout(cwd, policy, checked_out, locks, hard_deadline_ms)
+    match verification {
         Ok(_) {
-            match rf_clear_promotion_marker(cwd, marker, hard_deadline_ms) {
+            match rf_finish_promotion(cwd, marker, token, identity, guards, hard_deadline_ms) {
                 Ok(_) { return Ok(None) }
                 Err(e) {
-                    let status = "[ref_advanced=true checkout_verified=true]"
                     let expired = rf_check_deadline(hard_deadline_ms).is_err()
-                    let detail = if expired {
-                        f"hard_timeout after promotion (base branch already advanced); {e}; marker not verified cleared {status}"
-                    } else { f"{e} {status}" }
+                    let prefix = if expired { "hard_timeout after promotion (base branch already advanced); " } else { "" }
+                    let detail = f"{prefix}{e} [ref_advanced=true checkout_verified=true]"
                     return Ok(Some(RefineryPromotionIssue(detail: detail, state: "advanced", checkout_verified: true, timed_out: expired, marker_clear_failed: true)))
                 }
             }
         }
         Err(e) {
-            if e.starts_with("hard_timeout") or rf_check_deadline(hard_deadline_ms).is_err() {
-                let detail = f"hard_timeout after promotion (Git reported success; post-promotion verification timed out); promotion_uncertain: marker retained: {marker}"
-                return Ok(Some(RefineryPromotionIssue(detail: detail, state: "advanced", checkout_verified: false, timed_out: true, marker_clear_failed: false)))
-            }
-            return Err(f"promotion_uncertain: {marker}: base_verify_failed: {e}")
+            let expired = e.starts_with("hard_timeout") or rf_check_deadline(hard_deadline_ms).is_err()
+            let prefix = if expired { "hard_timeout after promotion (Git reported success; post-promotion verification timed out); " } else { "" }
+            let detail = f"{prefix}promotion_uncertain: base_verify_failed: {e}; marker retained: {marker} [ref_advanced=true checkout_verified=false]"
+            rf_record_promotion_problem(cwd, marker, token, identity, detail)
+            return Ok(Some(RefineryPromotionIssue(detail: detail, state: "advanced", checkout_verified: false, timed_out: expired, marker_clear_failed: false)))
         }
     }
 }
 
-priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str, hard_deadline_ms: i64) -> Result<Option<RefineryPromotionIssue>, str> needs { clock, exec, rand } {
-    let bb = iw.base_branch
-    let branch_ref = f"refs/heads/{bb}"
-    let cur_sha = rf_promotion_git(iw.repo_dir, ["rev-parse", "--verify", branch_ref], hard_deadline_ms)?.trim()
-    if cur_sha != iw.base_sha {
-        return Err(f"base_moved: {bb} moved from {iw.base_sha} to {cur_sha}")
-    }
-    let head_ref = rf_symbolic_head_ref(iw.repo_dir, hard_deadline_ms)?
-    if head_ref == bb {
-        return rf_promote_base(iw, iw.repo_dir, true, merged_sha, hard_deadline_ms)
-    }
-    let owner = rf_find_worktree_owner(iw.repo_dir, branch_ref, hard_deadline_ms)?
-    if owner != "" {
-        if rf_same_path(owner, iw.repo_dir) {
-            return Err(f"base_checked_out: {bb} is checked out in {owner} while HEAD ref is {head_ref}")
-        }
-        return rf_promote_base(iw, owner, true, merged_sha, hard_deadline_ms)
-    }
-    return rf_promote_base(iw, iw.repo_dir, false, merged_sha, hard_deadline_ms)
+priv fn rf_check_promotion_boundary(policy: RefineryTargetPolicy, cwd: str, locks: [str], packed_lock: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    let lock = rf_promotion_lock_retry(cwd, locks, packed_lock, deadline)?
+    if lock != "" { return Err(f"promotion_blocked_lock_exists: {lock}") }
+    return rf_revalidate_verification(policy, deadline)
+}
+
+priv fn rf_finish_promotion(cwd: str, marker: str, token: str, identity: str, guards: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    rf_remove_promotion_guards(cwd, guards, token, deadline)?
+    return rf_clear_promotion_marker(cwd, marker, token, identity, deadline)
+}
+
+priv fn rf_verify_published_checkout(cwd: str, policy: RefineryTargetPolicy, checked_out: bool, locks: [str], deadline: i64) -> Result<void, str> needs { clock, exec } {
+    rf_promotion_verify_deadline(cwd, policy.branch, policy.commit, checked_out, locks, deadline)?
+    if checked_out { rf_finalize_target_modes(policy, deadline)? }
+    return Ok()
 }
 
 fn promote_integration_commit(
@@ -1616,36 +1737,14 @@ fn promote_integration_commit_with_status(
     evaluated_tree: str,
     hard_deadline_ms: i64
 ) -> Result<Option<RefineryPromotionIssue>, str> needs { clock, exec, rand } {
-    rf_check_deadline(hard_deadline_ms)?
     let want_sha = evaluated_sha.trim()
     let want_tree = evaluated_tree.trim()
     if want_sha == "" or want_tree == "" {
         return Err("promote_invalid_rev: evaluated sha or tree is empty")
     }
-    check_integration_worktree_clean_deadline(iw.worktree_path, hard_deadline_ms)?
-    let (h_rc, h_out, h_err) = rf_git_deadline(iw.worktree_path, ["rev-parse", "HEAD"], 10000, hard_deadline_ms)?
-    if h_rc != 0 {
-        return Err(f"promote_rev_parse_failed: {h_err.trim()}")
-    }
-    let cur_head = h_out.trim()
-    if cur_head != want_sha {
-        return Err(f"promote_head_mismatch: expected={want_sha} actual={cur_head}")
-    }
-    let (t_rc, t_out, t_err) = rf_git_deadline(iw.worktree_path, ["rev-parse", "HEAD^{tree}"], 10000, hard_deadline_ms)?
-    if t_rc != 0 {
-        return Err(f"promote_tree_parse_failed: {t_err.trim()}")
-    }
-    let cur_tree = t_out.trim()
-    if cur_tree != want_tree {
-        return Err(f"promote_tree_mismatch: expected={want_tree} actual={cur_tree}")
-    }
-    match rf_scope_check(iw.worktree_path, iw.base_sha, [], true, hard_deadline_ms) {
-        Ok(_) {}
-        Err(se) {
-            return Err(se)
-        }
-    }
-    return rf_advance_base_branch(iw, want_sha, hard_deadline_ms)
+    rf_check_candidate_revision(iw.worktree_path, want_sha, want_tree, hard_deadline_ms)?
+    let policy = rf_prepare_verification(iw, want_sha, want_tree, hard_deadline_ms)?
+    return rf_promote_verified(policy, hard_deadline_ms)
 }
 
 fn create_integration_worktree(
@@ -2325,7 +2424,7 @@ priv fn rf_integrate_in_worktree(
     }
     let tree_sha = t_out.trim()
 
-    rf_align_verify_modes(iw, merged_sha, hard_deadline_ms)?
+    let policy = rf_prepare_verification(iw, merged_sha, tree_sha, hard_deadline_ms)?
 
     let mut verify_passed = false
     let mut verify_status = "unverified"
@@ -2499,7 +2598,14 @@ priv fn rf_integrate_in_worktree(
         }
     }
 
-    match promote_integration_commit_deadline(iw, merged_sha, tree_sha, hard_deadline_ms) {
+    let promotion = match rf_promote_verified(policy, hard_deadline_ms) {
+        Ok(report) => match report {
+            None => Ok()
+            Some(issue) => Err(issue.detail)
+        }
+        Err(e) => Err(e)
+    }
+    match promotion {
         Ok(_) {
             return Ok(IsolatedMergeResult(
                 ok: true,
@@ -2629,7 +2735,19 @@ fn integrate_branch_isolated_owned_deadline(
         120000
     }
     let inner = rf_integrate_in_worktree(iw, worker_branch, task_id, verify_cmd, eff_timeout, owned_files, allow_unrestricted, hard_deadline_ms)
-    let cleanup = cleanup_integration_worktree_deadline(iw, hard_deadline_ms)
+    let preserve = match inner {
+        Ok(res) => res.error_msg.starts_with("checkout_policy_drift:") or res.error_msg.contains("marker retained:")
+        Err(_) => false
+    }
+    if preserve {
+        let lock_down = "test -d \"$1\" && test ! -L \"$1\" && chmod 0700 -- \"$1\""
+        let _ = rf_command_deadline("sh", ["-c", lock_down, "sh", iw.worktree_path], iw.repo_dir, "", now_ms() + 250)
+    }
+    let cleanup = if preserve {
+        Ok(f"[preserved integration_worktree={iw.worktree_path}]")
+    } else {
+        cleanup_integration_worktree_deadline(iw, hard_deadline_ms)
+    }
     match inner {
         Err(e) {
             let detail = rf_append_cleanup_note(e, cleanup)

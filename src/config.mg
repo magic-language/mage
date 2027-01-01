@@ -215,40 +215,26 @@ priv fn cfg_parse_i64(raw: str) -> Result<i64, str> {
     if idx >= s.len() {
         return Err(f"config: invalid integer '{raw}'")
     }
+    let first = idx
+    let limit = if neg { 8 } else { 7 }
     let mut acc: i64 = 0
     while idx < s.len() {
         let ch = s[idx..idx + 1]
+        if ch == "_" and idx > first and idx + 1 < s.len() and cfg_digit_val(s[idx - 1..idx]) >= 0 and cfg_digit_val(s[idx + 1..idx + 2]) >= 0 {
+            idx += 1
+            continue
+        }
         let d = cfg_digit_val(ch)
-        if d < 0 {
+        if d < 0 or (idx == first and d == 0 and idx + 1 < s.len()) {
             return Err(f"config: invalid integer '{raw}'")
         }
-        acc = acc * 10 + d
-        idx = idx + 1
-    }
-    if neg {
-        return Ok(0 - acc)
-    }
-    return Ok(acc)
-}
-
-priv fn cfg_split_lines(raw: str) -> [str] {
-    let mut out: [str] = []
-    let mut acc = ""
-    let mut i = 0
-    while i < raw.len() {
-        let ch = raw[i..i + 1]
-        if ch == "\n" {
-            out.push(acc)
-            acc = ""
-        } else if ch != "\r" {
-            acc = acc + ch
+        if acc < -922337203685477580 or (acc == -922337203685477580 and d > limit) {
+            return Err(f"config: integer overflow in '{raw}'")
         }
-        i = i + 1
+        acc = acc * 10 - d
+        idx += 1
     }
-    if acc.len() > 0 {
-        out.push(acc)
-    }
-    return out
+    return Ok(if neg { acc } else { 0 - acc })
 }
 
 priv fn cfg_strip_comment(line: str) -> Result<str, str> {
@@ -290,65 +276,72 @@ priv fn cfg_strip_comment(line: str) -> Result<str, str> {
     return Ok(line)
 }
 
-priv fn cfg_unescape(inner: str) -> str {
-    let mut out = ""
-    let mut i = 0
-    while i < inner.len() {
-        let ch = inner[i..i + 1]
-        if ch == "\\" and i + 1 < inner.len() {
-            let nx = inner[i + 1..i + 2]
-            if nx == "\"" {
-                out = out + "\""
-                i = i + 2
-                continue
-            }
-            if nx == "\\" {
-                out = out + "\\"
-                i = i + 2
-                continue
-            }
-            if nx == "n" {
-                out = out + "\n"
-                i = i + 2
-                continue
-            }
-            if nx == "t" {
-                out = out + "\t"
-                i = i + 2
-                continue
+priv fn cfg_parse_string(raw: str) -> Result<str, str> {
+    let v = raw.trim()
+    if v.len() < 2 {
+        return Err("config: expected a quoted string")
+    }
+    let quote = v[..1]
+    let end = v.len() - 1
+    if (quote != "'" and quote != "\"") or v[end..] != quote {
+        return Err("config: expected a quoted string")
+    }
+    for i in 1..end {
+        let b = v.byte_at(i)
+        if (b < 32 and b != 9) or b == 127 {
+            return Err("config: unescaped control character in string")
+        }
+    }
+    if quote == "'" {
+        let inner = v[1..end]
+        if inner.contains("'") { return Err("config: extra content after string") }
+        return Ok(inner)
+    }
+    let mut i = 1
+    while i < end {
+        let b = v.byte_at(i)
+        if b == 34 { return Err("config: extra content after string") }
+        if b == 92 {
+            i += 1
+            if i >= end or not [34, 92, 98, 116, 110, 102, 114, 117].contains(v.byte_at(i)) {
+                return Err("config: invalid basic string escape")
             }
         }
-        out = out + ch
-        i = i + 1
+        i += 1
     }
-    return out
+    let json = v.replace("\t", "\\t")
+    if not json_valid(json) {
+        return Err("config: invalid basic string")
+    }
+    return json_parse_str(json)
 }
 
-priv fn cfg_strip_quotes(raw: str) -> Result<str, str> {
-    let v = raw.trim()
-    if v.len() == 0 {
-        return Err("config: missing value")
+priv fn cfg_has_nul(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte_at(i) == 0 { return true }
     }
-    let first = v[0..1]
-    if first == "\"" {
-        if v.len() < 2 {
-            return Err("config: unclosed double quote")
-        }
-        if v[v.len() - 1..v.len()] != "\"" {
-            return Err("config: unclosed double quote")
-        }
-        return Ok(cfg_unescape(v[1..v.len() - 1]))
+    return false
+}
+
+priv fn cfg_parse_key(raw: str) -> Result<str, str> {
+    if raw.starts_with("'") or raw.starts_with("\"") {
+        return cfg_parse_string(raw)
     }
-    if first == "'" {
-        if v.len() < 2 {
-            return Err("config: unclosed single quote")
-        }
-        if v[v.len() - 1..v.len()] != "'" {
-            return Err("config: unclosed single quote")
-        }
-        return Ok(v[1..v.len() - 1])
+    if not cfg_valid_path_ident(raw) {
+        return Err(f"config: invalid key '{raw}'")
     }
-    return Ok(v)
+    return Ok(raw)
+}
+
+priv fn cfg_validate_unused_value(raw: str) -> Result<void, str> {
+    if raw.starts_with("'") or raw.starts_with("\"") {
+        let _ = cfg_parse_string(raw)?
+        return Ok()
+    }
+    if raw == "true" or raw == "false" or cfg_parse_i64(raw).is_ok() {
+        return Ok()
+    }
+    return Err(f"config: unsupported or malformed value '{raw}'")
 }
 
 priv fn cfg_split_kv(line: str) -> Result<(str, str), str> {
@@ -443,7 +436,7 @@ priv fn cfg_valid_path_ident(s: str) -> bool {
 }
 
 priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, str> {
-    let lines = cfg_split_lines(raw_toml)
+    let lines = raw_toml.lines()
     let mut routes = base.routes
     let mut touched: [str] = []
     let mut explicit: Map<str, str> = {}
@@ -458,7 +451,10 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
     let mut budget = base.budget_micro_usd
     let mut compact = base.compact_trigger_pct
     let mut sec_kind = "top"
+    let mut section = ""
     let mut cur_route = ""
+    let mut sections: Set<str> = Set::new()
+    let mut keys: Set<str> = Set::new()
 
     for raw_line in lines {
         let stripped = cfg_strip_comment(raw_line)?
@@ -474,6 +470,11 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
             if inner.len() == 0 {
                 return Err("config: empty section header")
             }
+            if sections.contains(inner) {
+                return Err(f"config: duplicate section '[{inner}]'")
+            }
+            sections.insert(inner)
+            section = inner
             if inner == "mage" or inner == "defaults" {
                 sec_kind = "settings"
                 cur_route = ""
@@ -529,7 +530,15 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
             continue
         }
         let (raw_key, raw_val) = cfg_split_kv(line)?
-        let key = cfg_strip_quotes(raw_key)?
+        let key = cfg_parse_key(raw_key)?
+        let policy = ["default_verify_cmd", "max_workers", "budget_micro_usd", "compact_trigger_pct"].contains(key)
+        let key_section = if policy and (sec_kind == "top" or sec_kind == "settings") { "" } else { section }
+        let canon = if sec_kind == "roles" and key == "default_route" { "default" } else { key }
+        let identity = json_escape(key_section) + ":" + json_escape(canon)
+        if keys.contains(identity) {
+            return Err(f"config: duplicate key '{key}'")
+        }
+        keys.insert(identity)
         if sec_kind == "route" {
             let mut cur = match routes.get(cur_route) {
                 Some(r) => r
@@ -547,24 +556,24 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
                 )
             }
             if key == "protocol" {
-                cur.protocol = cfg_strip_quotes(raw_val)?
+                cur.protocol = cfg_parse_string(raw_val)?
                 explicit = cfg_mark_explicit(explicit, cur_route, "protocol")
             } else if key == "provider" {
-                cur.provider = cfg_strip_quotes(raw_val)?
+                cur.provider = cfg_parse_string(raw_val)?
                 explicit = cfg_mark_explicit(explicit, cur_route, "provider")
             } else if key == "model" {
-                cur.model = cfg_strip_quotes(raw_val)?
+                cur.model = cfg_parse_string(raw_val)?
             } else if key == "base_url" {
-                cur.base_url = cfg_strip_quotes(raw_val)?
+                cur.base_url = cfg_parse_string(raw_val)?
                 explicit = cfg_mark_explicit(explicit, cur_route, "base_url")
             } else if key == "api_key_env" {
-                cur.api_key_env = cfg_strip_quotes(raw_val)?
+                cur.api_key_env = cfg_parse_string(raw_val)?
                 explicit = cfg_mark_explicit(explicit, cur_route, "api_key_env")
             } else if key == "billing_mode" {
-                cur.billing_mode = cfg_strip_quotes(raw_val)?
+                cur.billing_mode = cfg_parse_string(raw_val)?
                 explicit = cfg_mark_explicit(explicit, cur_route, "billing_mode")
             } else if key == "cli_bin" {
-                cur.cli_bin = cfg_strip_quotes(raw_val)?
+                cur.cli_bin = cfg_parse_string(raw_val)?
             } else if key == "max_tokens" {
                 let n = cfg_parse_i64(raw_val)?
                 if n <= 0 {
@@ -577,12 +586,14 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
                     return Err(f"config: timeout_ms must be positive in route '{cur_route}'")
                 }
                 cur.timeout_ms = n
+            } else {
+                cfg_validate_unused_value(raw_val)?
             }
             routes.set(cur_route, cur)
             continue
         }
         if sec_kind == "roles" {
-            let val = cfg_strip_quotes(raw_val)?
+            let val = cfg_parse_string(raw_val)?
             if key == "default" or key == "default_route" {
                 default_route = val
             } else if key == "planner" {
@@ -600,7 +611,10 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
         }
         if sec_kind == "settings" or sec_kind == "top" {
             if key == "default_verify_cmd" {
-                verify_cmd = cfg_strip_quotes(raw_val)?
+                verify_cmd = cfg_parse_string(raw_val)?
+                if verify_cmd.trim() == "" or cfg_has_nul(verify_cmd) {
+                    return Err("config: default_verify_cmd must be a nonblank command string")
+                }
             } else if key == "max_workers" {
                 let n = cfg_parse_i64(raw_val)?
                 if n <= 0 {
@@ -619,9 +633,12 @@ priv fn cfg_parse_into(base: MageConfig, raw_toml: str) -> Result<MageConfig, st
                     return Err(f"config: compact_trigger_pct must be within {compact_trigger_pct_min()}..{compact_trigger_pct_max()}")
                 }
                 compact = clamp_compact_trigger_pct(n)
+            } else {
+                cfg_validate_unused_value(raw_val)?
             }
             continue
         }
+        cfg_validate_unused_value(raw_val)?
     }
 
     for nm in touched {
@@ -709,45 +726,58 @@ priv fn cfg_env_or(key: str, fallback: str) -> str needs { env } {
     }
 }
 
+priv fn cfg_path_exists(path: str) -> Result<bool, str> needs { fs } {
+    match fs_exists(path) {
+        Ok(exists) {
+            if exists { return Ok(true) }
+        }
+        Err(e) => return Err(f"config {path}: cannot inspect file: {e}")
+    }
+    let mut slash = -1
+    for i in 0..path.len() {
+        if path.byte_at(i) == 47 { slash = i }
+    }
+    let name = path[slash + 1..]
+    let parent = if slash < 0 { "." } else if slash == 0 { "/" } else { path[..slash] }
+    if name == "" or not cfg_path_exists(parent)? { return Ok(false) }
+    let entries = match fs_list_dir(parent) {
+        Ok(names) => names
+        Err(e) => return Err(f"config {path}: cannot inspect parent directory: {e}")
+    }
+    if entries.contains(name) {
+        return Err(f"config {path}: directory entry exists but its target is missing")
+    }
+    return Ok(false)
+}
+
+priv fn cfg_read_layer(base: MageConfig, path: str) -> Result<MageConfig, str> needs { fs } {
+    if fs_is_dir(path) {
+        return Err(f"config {path}: expected a file, found a directory")
+    }
+    let raw = match fs_read_text(path) {
+        Ok(text) => text
+        Err(e) => return Err(f"config {path}: cannot read file: {e}")
+    }
+    match cfg_parse_into(base, raw) {
+        Ok(cfg) => return Ok(cfg)
+        Err(e) => return Err(f"config {path}: {e}")
+    }
+}
+
 fn load_mage_config_with_user(repo_dir: str, user_path: str) -> Result<MageConfig, str> needs { fs, env } {
     let mut cfg = empty_mage_config()
-    let mut loaded_any = false
     if user_path != "" {
-        let ex = match fs_exists(user_path) {
-            Ok(b) => b
-            Err(_) => false
+        if not cfg_path_exists(user_path)? {
+            return Err(f"config {user_path}: explicitly named file does not exist")
         }
-        if ex {
-            let raw = fs_read_text(user_path)?
-            cfg = cfg_parse_into(cfg, raw)?
-            loaded_any = true
-        }
+        cfg = cfg_read_layer(cfg, user_path)?
     }
-    let proj_a = f"{repo_dir}/.mage/config.toml"
-    let proj_b = f"{repo_dir}/mage.toml"
-    let mut proj_path = ""
-    match fs_exists(proj_a) {
-        Ok(b) => {
-            if b {
-                proj_path = proj_a
-            }
-        }
-        Err(_) => {}
-    }
-    if proj_path == "" {
-        match fs_exists(proj_b) {
-            Ok(b) => {
-                if b {
-                    proj_path = proj_b
-                }
-            }
-            Err(_) => {}
-        }
-    }
-    if proj_path != "" {
-        let raw = fs_read_text(proj_path)?
-        cfg = cfg_parse_into(cfg, raw)?
-        loaded_any = true
+    let preferred = f"{repo_dir}/.mage/config.toml"
+    let fallback = f"{repo_dir}/mage.toml"
+    if cfg_path_exists(preferred)? {
+        cfg = cfg_read_layer(cfg, preferred)?
+    } else if cfg_path_exists(fallback)? {
+        cfg = cfg_read_layer(cfg, fallback)?
     }
     let api_url = cfg_env_or("MAGE_API_URL", "")
     let model = cfg_env_or("MAGE_MODEL", "gpt-5")
@@ -778,38 +808,23 @@ fn load_mage_config_with_user(repo_dir: str, user_path: str) -> Result<MageConfi
             budget_micro_usd: cfg.budget_micro_usd,
             compact_trigger_pct: cfg.compact_trigger_pct
         )
-        loaded_any = true
     }
-    let _ = loaded_any
     return Ok(cfg)
 }
 
 fn load_mage_config(repo_dir: str) -> Result<MageConfig, str> needs { fs, env } {
-    let cfg_env_path = cfg_env_or("MAGE_CONFIG", "")
-    let mut user_path = ""
-    if cfg_env_path != "" {
-        let ex = match fs_exists(cfg_env_path) {
-            Ok(b) => b
-            Err(_) => false
-        }
-        if ex {
-            user_path = cfg_env_path
+    let explicit_path = cfg_env_or("MAGE_CONFIG", "")
+    if explicit_path != "" {
+        return load_mage_config_with_user(repo_dir, explicit_path)
+    }
+    let home = cfg_env_or("HOME", "")
+    if home != "" {
+        let path = f"{home}/.config/mage/config.toml"
+        if cfg_path_exists(path)? {
+            return load_mage_config_with_user(repo_dir, path)
         }
     }
-    if user_path == "" {
-        let home = cfg_env_or("HOME", "")
-        if home != "" {
-            let cand = f"{home}/.config/mage/config.toml"
-            let ex = match fs_exists(cand) {
-                Ok(b) => b
-                Err(_) => false
-            }
-            if ex {
-                user_path = cand
-            }
-        }
-    }
-    return load_mage_config_with_user(repo_dir, user_path)
+    return load_mage_config_with_user(repo_dir, "")
 }
 
 priv fn cfg_proto_for_url(api_url: str) -> str {

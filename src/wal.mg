@@ -142,6 +142,17 @@ priv fn parent_dir_of(path: str) -> str {
     return path[..last_slash]
 }
 
+priv fn wal_parse_record(line: str) -> Result<TrajectoryEntry, str> {
+    let entry = parse_trajectory_jsonl(line)?
+    if entry.event == "tool_started" or entry.event == "tool_completed" {
+        let ev = parse_wal_event_json(line)?
+        if entry.event != "tool_" + ev.phase or ev.run_id == "" or ev.tool_call_id == "" or ev.tool == "" or ev.status == "" {
+            return Err("incomplete wal tool event")
+        }
+    }
+    return Ok(entry)
+}
+
 priv fn wal_has_later_content(content: str, from: i64) -> bool {
     let mut i: i64 = from
     while i < content.len() {
@@ -168,7 +179,7 @@ priv fn wal_scan_content(content: str) -> Result<WalRecovery, str> {
             if line == "" {
                 valid_bytes = i + 1
             } else {
-                match parse_trajectory_jsonl(line) {
+                match wal_parse_record(line) {
                     Ok(entry) => {
                         entries.push(entry)
                         valid_bytes = i + 1
@@ -193,7 +204,7 @@ priv fn wal_scan_content(content: str) -> Result<WalRecovery, str> {
         if tail == "" {
             valid_bytes = total
         } else {
-            match parse_trajectory_jsonl(tail) {
+            match wal_parse_record(tail) {
                 Ok(entry) => {
                     entries.push(entry)
                     valid_bytes = total
@@ -212,25 +223,58 @@ priv fn wal_scan_content(content: str) -> Result<WalRecovery, str> {
     ))
 }
 
+priv fn wal_quarantine_tail(wal_path: str, tail: [u8]) -> Result<void, str> needs { fs } {
+    let qpath = wal_path + ".quarantine"
+    let mut archived = if fs_exists(qpath)? { fs_read_bytes(qpath)? } else { [] }
+    for byte in tail { archived.push(byte) }
+    archived.push(u8(10))
+    let _ = fs_create_private(qpath, archived)?
+    return Ok()
+}
+
 priv fn wal_repair_tail(wal_path: str, content: str, valid_bytes: i64) -> Result<i64, str> needs { fs } {
     let tail = content[valid_bytes..]
     if tail.trim() != "" {
-        let qpath = wal_path + ".quarantine"
-        let _ = fs_append_text(qpath, tail + "\n")?
+        wal_quarantine_tail(wal_path, str_to_bytes(tail))?
     }
-    let _ = fs_write_text(wal_path, content[..valid_bytes])?
+    let _ = fs_create_private(wal_path, str_to_bytes(content[..valid_bytes]))?
     return Ok(valid_bytes)
 }
 
-priv fn wal_append_prefix(wal_path: str) -> Result<str, str> needs { fs } {
-    let exists = match fs_exists(wal_path) {
-        Ok(v) => v,
-        Err(_) => false
+priv fn wal_read_content(wal_path: str) -> Result<str, str> needs { fs } {
+    match fs_read_text(wal_path) {
+        Ok(content) => return Ok(content)
+        Err(_) {}
     }
-    if not exists {
+    let bytes = fs_read_bytes(wal_path)?
+    let mut end = bytes.len()
+    while end > 0 and [u8(9), u8(10), u8(13), u8(32)].contains(bytes[end - 1]) {
+        end -= 1
+    }
+    let mut start = end
+    while start > 0 and bytes[start - 1] != u8(10) { start -= 1 }
+    let mut prefix_bytes: [u8] = []
+    let mut tail: [u8] = []
+    for i in 0..bytes.len() {
+        if i < start { prefix_bytes.push(bytes[i]) } else { tail.push(bytes[i]) }
+    }
+    let prefix = bytes_to_str(prefix_bytes)?
+    if bytes_to_str(tail).is_ok() {
+        return Err("wal: cannot read journal as text")
+    }
+    if wal_scan_content(prefix)?.truncated_tail {
+        return Err("wal: corrupt record before unreadable tail")
+    }
+    wal_quarantine_tail(wal_path, tail)?
+    let _ = fs_create_private(wal_path, prefix_bytes)?
+    return Ok(prefix)
+}
+
+priv fn wal_append_prefix(wal_path: str) -> Result<str, str> needs { fs } {
+    if not fs_exists(wal_path)? {
         return Ok("")
     }
-    let content = fs_read_text(wal_path)?
+    let content = wal_read_content(wal_path)?
     if content.len() == 0 {
         return Ok("")
     }
@@ -243,7 +287,7 @@ priv fn wal_append_prefix(wal_path: str) -> Result<str, str> needs { fs } {
         return Ok("")
     }
     if rec.valid_bytes < content.len() {
-        let _ = fs_write_text(wal_path, content[..rec.valid_bytes])?
+        let _ = fs_create_private(wal_path, str_to_bytes(content[..rec.valid_bytes]))?
     }
     if rec.valid_bytes == 0 {
         return Ok("")
@@ -299,19 +343,19 @@ fn wal_append_tool_completed(wal_path: str, run_id: str, tool_call_id: str, tool
 }
 
 fn wal_recover_valid_prefix(wal_path: str) -> Result<i64, str> needs { fs } {
-    let content = fs_read_text(wal_path)?
+    let content = wal_read_content(wal_path)?
     let rec = wal_scan_content(content)?
     if rec.truncated_tail {
         return wal_repair_tail(wal_path, content, rec.valid_bytes)
     }
     if rec.valid_bytes < content.len() {
-        let _ = fs_write_text(wal_path, content[..rec.valid_bytes])?
+        let _ = fs_create_private(wal_path, str_to_bytes(content[..rec.valid_bytes]))?
     }
     return Ok(rec.valid_bytes)
 }
 
 fn wal_read_all(wal_path: str) -> Result<[TrajectoryEntry], str> needs { fs } {
-    let content = fs_read_text(wal_path)?
+    let content = wal_read_content(wal_path)?
     let rec = wal_scan_content(content)?
     if rec.truncated_tail {
         let _ = wal_repair_tail(wal_path, content, rec.valid_bytes)?
@@ -320,7 +364,7 @@ fn wal_read_all(wal_path: str) -> Result<[TrajectoryEntry], str> needs { fs } {
 }
 
 fn wal_read_events(wal_path: str) -> Result<[WalEvent], str> needs { fs } {
-    let content = fs_read_text(wal_path)?
+    let content = wal_read_content(wal_path)?
     let rec = wal_scan_content(content)?
     if rec.truncated_tail {
         let _ = wal_repair_tail(wal_path, content, rec.valid_bytes)?
@@ -328,42 +372,58 @@ fn wal_read_events(wal_path: str) -> Result<[WalEvent], str> needs { fs } {
     let mut out: [WalEvent] = []
     for line in content[..rec.valid_bytes].lines() {
         let trimmed = line.trim()
-        if trimmed != "" and trimmed.contains("\"phase\":") {
-            let ev = parse_wal_event_json(trimmed)?
-            out.push(ev)
+        if trimmed != "" {
+            let kind = json_get_str(trimmed, "event")?
+            if kind == "tool_started" or kind == "tool_completed" {
+                out.push(parse_wal_event_json(trimmed)?)
+            }
         }
     }
     return Ok(out)
 }
 
-priv fn wal_id_list_has(ids: [str], id: str) -> bool {
-    for it in ids {
-        if it == id {
-            return true
+priv fn wal_replay_tool_calls(events: [WalEvent]) -> ([str], [str]) {
+    let mut starts: [WalEvent] = []
+    let mut matched: [bool] = []
+    for ev in events {
+        if ev.phase == "started" {
+            starts.push(ev)
+            matched.push(false)
+        } else if ev.phase == "completed" {
+            let mut i = 0
+            while i < starts.len() {
+                let start = starts[i]
+                if not matched[i] and start.run_id == ev.run_id and start.tool_call_id == ev.tool_call_id and start.tool == ev.tool and start.rev_hash == ev.rev_hash and start.step <= ev.step {
+                    matched[i] = true
+                    break
+                }
+                i += 1
+            }
         }
     }
-    return false
+    let mut pending: [str] = []
+    let mut complete: [str] = []
+    for i in 0..starts.len() {
+        let id = starts[i].tool_call_id
+        if not matched[i] and not pending.contains(id) {
+            pending.push(id)
+        }
+    }
+    for i in 0..starts.len() {
+        let id = starts[i].tool_call_id
+        if matched[i] and not pending.contains(id) and not complete.contains(id) {
+            complete.push(id)
+        }
+    }
+    return (complete, pending)
 }
 
 fn wal_completed_tool_calls(events: [WalEvent]) -> [str] {
-    let mut out: [str] = []
-    for ev in events {
-        if ev.phase == "completed" and not wal_id_list_has(out, ev.tool_call_id) {
-            out.push(ev.tool_call_id)
-        }
-    }
-    return out
+    return wal_replay_tool_calls(events).0
 }
 
 fn wal_pending_tool_calls(events: [WalEvent]) -> [str] {
-    let done = wal_completed_tool_calls(events)
-    let mut out: [str] = []
-    for ev in events {
-        if ev.phase == "started" and not wal_id_list_has(done, ev.tool_call_id) and not wal_id_list_has(out, ev.tool_call_id) {
-            out.push(ev.tool_call_id)
-        }
-    }
-    return out
+    return wal_replay_tool_calls(events).1
 }
 
 priv fn format_str_array_json(items: [str]) -> str {

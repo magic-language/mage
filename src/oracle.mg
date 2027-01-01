@@ -63,7 +63,7 @@ fn oracle_accept_merge(
     ensures new_total <= 0 or new_total < prev_total => not result
     ensures new_holdout_total < prev_holdout_total => not result
     ensures new_holdout_score < prev_holdout_score => not result
-    if regressed_count > 0 {
+    if regressed_count != 0 or prev_score > prev_total or new_score > new_total or prev_holdout_score > prev_holdout_total or new_holdout_score > new_holdout_total {
         return false
     }
     if new_total <= 0 or new_total < prev_total {
@@ -317,7 +317,8 @@ fn compute_effective_regressions(prev: OracleReport, next: OracleReport) -> i64 
 }
 
 fn is_shared_contract_file(rel_path: str) -> bool {
-    let low = rel_path.trim().to_lower()
+    let (normalized, _) = normalize_path_components(rel_path)
+    let low = normalized.to_lower()
     if low == "magic.toml" or low.ends_with("/magic.toml") {
         return true
     }
@@ -402,8 +403,24 @@ fn parse_oracle_report(raw_stdout: str) -> Result<OracleReport, str> {
         return Err(f"oracle: invalid JSON report: {clip}")
     }
     let rep = json_decode<OracleReport>(json_text)?
-    if rep.score < 0 or rep.total <= 0 or rep.holdout_score < 0 or rep.holdout_total < 0 {
-        return Err("oracle: total must be > 0 and scores/holdout_total must be >= 0")
+    if rep.total <= 0 or rep.score < 0 or rep.score > rep.total {
+        return Err("oracle: visible score must be within a positive total")
+    }
+    if rep.holdout_total < 0 or rep.holdout_score < 0 or rep.holdout_score > rep.holdout_total {
+        return Err("oracle: inconsistent report: holdout_score must be within holdout_total")
+    }
+    if rep.regressed_count < 0 or rep.zero_loss < 0 {
+        return Err("oracle: regression and zero loss counts must be nonnegative")
+    }
+    if rep.passing_fixtures.len() > rep.score {
+        return Err("oracle: passing fixtures exceed the visible score")
+    }
+    let mut seen: Set<str> = Set::new()
+    for fixture in rep.passing_fixtures {
+        if fixture.trim() == "" or seen.contains(fixture) {
+            return Err("oracle: passing fixture identifiers must be nonblank and unique")
+        }
+        seen.insert(fixture)
     }
     return Ok(rep)
 }
@@ -502,7 +519,7 @@ fn load_best_checkpoint(path: str) -> Result<BestCheckpoint, str> needs { fs } {
 }
 
 priv fn owned_path_is_unsafe(raw_path: str) -> bool {
-    let t = raw_path.trim()
+    let t = raw_path
     if t == "" {
         return true
     }
@@ -527,9 +544,16 @@ priv fn owned_path_is_unsafe(raw_path: str) -> bool {
     return false
 }
 
-priv fn normalize_owned_path(raw_path: str) -> (str, bool) {
-    let t = raw_path.trim()
-    let is_dir = t.ends_with("/")
+fn normalize_owned_path(raw_path: str) -> (str, bool) {
+    return normalize_path_components(raw_path.trim())
+}
+
+priv fn normalize_path_components(raw_path: str) -> (str, bool) {
+    if owned_path_is_unsafe(raw_path) {
+        return ("", false)
+    }
+    let t = raw_path
+    let is_dir = t.ends_with("/") or t.ends_with("/.")
     let mut parts: [str] = []
     for seg in t.split("/") {
         if seg == "" or seg == "." {
@@ -544,10 +568,7 @@ priv fn normalize_owned_path(raw_path: str) -> (str, bool) {
 }
 
 fn is_path_owned_strict(rel_path: str, owned_files: [str], allow_unrestricted: bool) -> bool {
-    if owned_path_is_unsafe(rel_path) {
-        return false
-    }
-    let norm = normalize_owned_path(rel_path)
+    let norm = normalize_path_components(rel_path)
     let target = norm.0
     if target == "" {
         return false
@@ -556,9 +577,6 @@ fn is_path_owned_strict(rel_path: str, owned_files: [str], allow_unrestricted: b
         return allow_unrestricted
     }
     for owned in owned_files {
-        if owned_path_is_unsafe(owned) {
-            continue
-        }
         let onorm = normalize_owned_path(owned)
         let opath = onorm.0
         let odir = onorm.1
@@ -601,38 +619,16 @@ fn validate_oracle_exec_and_parse(exit_code: i64, raw_stdout: str, raw_stderr: s
         let out_clip = clip_text(raw_stdout, 240)
         return Err(f"oracle: oracle command failed with exit code {exit_code}: stderr=`{err_clip}` stdout=`{out_clip}`")
     }
-    let rep = parse_oracle_report(raw_stdout)?
-    if rep.score > rep.total {
-        let sc = rep.score
-        let tt = rep.total
-        return Err(f"oracle: inconsistent report: score {sc} exceeds total {tt}")
-    }
-    if rep.holdout_score > rep.holdout_total {
-        let hs = rep.holdout_score
-        let ht = rep.holdout_total
-        return Err(f"oracle: inconsistent report: holdout_score {hs} exceeds holdout_total {ht}")
-    }
-    return Ok(rep)
+    return parse_oracle_report(raw_stdout)
 }
 
 fn symlink_target_escapes_repo(link_rel_path: str, target: str) -> bool {
-    if owned_path_is_unsafe(link_rel_path) {
-        return true
-    }
-    let link_norm = normalize_owned_path(link_rel_path)
+    let link_norm = normalize_path_components(link_rel_path)
     let link_path = link_norm.0
     if link_path == "" {
         return true
     }
-    let mut t = target
-    while t.len() > 0 {
-        let b = t.byte_at(t.len() - 1)
-        if b == 10 or b == 13 {
-            t = t[..t.len() - 1]
-            continue
-        }
-        break
-    }
+    let t = target
     if t == "" {
         return true
     }
@@ -672,81 +668,102 @@ fn symlink_target_escapes_repo(link_rel_path: str, target: str) -> bool {
     return false
 }
 
-fn parse_git_name_status_paths(raw: str) -> [str] {
-    let mut out: [str] = []
-    for line in raw.lines() {
-        let mut t = line
-        if t.ends_with("\r") {
-            t = t[..t.len() - 1]
+priv fn git_name_status_records(raw: str) -> Result<[[str]], str> {
+    let mut records: [[str]] = []
+    let mut rows: [str] = []
+    let mut start = 0
+    for pos in 0..raw.len() {
+        if raw.byte_at(pos) == 0 {
+            rows.push(raw[start..pos])
+            start = pos + 1
         }
-        if t.trim() == "" {
+    }
+    let nul = start > 0
+    if nul and start != raw.len() {
+        return Err("incomplete Git name-status output")
+    }
+    if not nul { rows = raw.lines() }
+    let mut i = 0
+    while i < rows.len() {
+        let row = rows[i]
+        i += 1
+        if row == "" {
+            if nul and i < rows.len() { return Err("empty Git name-status record") }
             continue
         }
-        let tab = t.find("\t")
-        if tab < 0 {
-            continue
+        let mut fields = if nul { [row] } else { row.split("\t") }
+        let status = fields[0]
+        let rename = status.starts_with("R") or status.starts_with("C")
+        if rename {
+            if status.len() < 2 or status.len() > 4 {
+                return Err(f"invalid Git name-status: {status}")
+            }
+            let mut similarity = 0
+            for j in 1..status.len() {
+                let digit = status.byte_at(j) - 48
+                if digit < 0 or digit > 9 { return Err(f"invalid Git name-status: {status}") }
+                similarity = similarity * 10 + digit
+            }
+            if similarity > 100 { return Err(f"invalid Git name-status: {status}") }
+        } else if not ["A", "D", "M", "T", "U", "X", "B"].contains(status) {
+            return Err(f"invalid Git name-status: {status}")
         }
-        let rest = t[tab + 1..]
-        for part in rest.split("\t") {
-            if part != "" {
-                out.push(part)
+        let count = if rename { 2 } else { 1 }
+        if nul {
+            for _ in 0..count {
+                if i >= rows.len() { return Err("incomplete Git name-status record") }
+                fields.push(rows[i])
+                i += 1
             }
         }
+        if fields.len() != count + 1 {
+            return Err("incomplete Git name-status record")
+        }
+        for j in 1..fields.len() {
+            if fields[j] == "" { return Err("empty Git name-status path") }
+        }
+        records.push(fields)
+    }
+    return Ok(records)
+}
+
+fn parse_git_name_status_paths(raw: str) -> [str] {
+    let records = git_name_status_records(raw).unwrap_or([])
+    let mut out: [str] = []
+    for entry in records {
+        for i in 1..entry.len() { out.push(entry[i]) }
     }
     return out
 }
 
 fn parse_git_name_status_renames(raw: str) -> [[str]] {
+    let records = git_name_status_records(raw).unwrap_or([])
     let mut out: [[str]] = []
-    for line in raw.lines() {
-        let mut t = line
-        if t.ends_with("\r") {
-            t = t[..t.len() - 1]
-        }
-        if t.trim() == "" {
-            continue
-        }
-        let tab = t.find("\t")
-        if tab < 0 {
-            continue
-        }
-        let status = t[..tab].trim()
-        if not status.starts_with("R") and not status.starts_with("C") {
-            continue
-        }
-        let rest = t[tab + 1..]
-        let mut pair: [str] = []
-        for part in rest.split("\t") {
-            if part != "" {
-                pair.push(part)
-            }
-        }
-        if pair.len() >= 2 {
-            let mut entry: [str] = []
-            entry.push(pair[0])
-            entry.push(pair[1])
-            out.push(entry)
-        }
+    for entry in records {
+        if entry.len() == 3 { out.push([entry[1], entry[2]]) }
     }
     return out
 }
 
 fn verify_diff_name_status_ownership(raw: str, owned_files: [str], allow_unrestricted: bool) -> Result<void, str> {
-    let paths = parse_git_name_status_paths(raw)
-    for p in paths {
-        if not is_path_owned_strict(p, owned_files, allow_unrestricted) {
-            let allowed = str_join(owned_files, ", ")
-            return Err(f"rename_ownership_violation: changed path `{p}` is outside owned_files [{allowed}]")
+    let records = git_name_status_records(raw)?
+    for entry in records {
+        for i in 1..entry.len() {
+            let p = entry[i]
+            if not is_path_owned_strict(p, owned_files, allow_unrestricted) {
+                let allowed = str_join(owned_files, ", ")
+                return Err(f"rename_ownership_violation: changed path `{p}` is outside owned_files [{allowed}]")
+            }
         }
     }
     return Ok()
 }
 
 fn verify_rename_contract_scope(raw: str) -> Result<void, str> {
-    let renames = parse_git_name_status_renames(raw)
-    for pair in renames {
-        let src = pair[0]
-        let dst = pair[1]
+    for entry in git_name_status_records(raw)? {
+        if entry.len() != 3 { continue }
+        let src = entry[1]
+        let dst = entry[2]
         if is_shared_contract_file(src) or is_shared_contract_file(dst) {
             return Err(f"rename_ownership_violation: shared contract file cannot be relocated ({src} -> {dst})")
         }

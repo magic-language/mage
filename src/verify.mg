@@ -79,81 +79,6 @@ priv fn verify_path_exists(repo_dir: str, name: str) -> bool needs { fs } {
     }
 }
 
-priv fn json_find_key(content: str, key: str, start_at: i64) -> i64 {
-    let needle = f"\"{key}\""
-    if start_at < 0 {
-        return -1
-    }
-    if start_at >= content.len() {
-        return -1
-    }
-    let region = content[start_at..]
-    let idx = region.find(needle)
-    if idx < 0 {
-        return -1
-    }
-    return start_at + idx
-}
-
-priv fn json_scan_string(content: str, from_idx: i64) -> str {
-    let sb = StrBuf.new(64)
-    let total = content.len()
-    let mut i = from_idx
-    while i < total {
-        let b = content.byte_at(i)
-        if b == 92 {
-            if i + 1 < total {
-                sb.push(content[i + 1..i + 2])
-            }
-            i += 2
-            continue
-        }
-        if b == 34 {
-            break
-        }
-        sb.push(content[i..i + 1])
-        i += 1
-    }
-    return sb.to_str()
-}
-
-priv fn json_pluck_string_value(content: str, key: str) -> str {
-    let needle = f"\"{key}\""
-    let key_len = needle.len()
-    let mut at = 0
-    while at < content.len() {
-        let idx = json_find_key(content, key, at)
-        if idx < 0 {
-            break
-        }
-        let after_key = idx + key_len
-        at = after_key
-        if after_key >= content.len() {
-            break
-        }
-        let rest = content[after_key..]
-        let colon = rest.find(":")
-        if colon < 0 {
-            continue
-        }
-        let after_colon = after_key + colon + 1
-        if after_colon >= content.len() {
-            break
-        }
-        let tail = content[after_colon..]
-        let open_q = tail.find("\"")
-        if open_q < 0 {
-            break
-        }
-        let value = json_scan_string(content, after_colon + open_q + 1)
-        let trimmed = value.trim()
-        if trimmed != "" {
-            return trimmed
-        }
-    }
-    return ""
-}
-
 priv fn verify_path_is_file(repo_dir: str, name: str) -> bool needs { fs } {
     if not verify_path_exists(repo_dir, name) {
         return false
@@ -200,14 +125,15 @@ priv fn js_test_script(repo_dir: str) -> str needs { fs } {
         Ok(c) => c
         Err(_) => return ""
     }
-    if content.trim() == "" {
+    let package = content.trim()
+    if not package.starts_with("{") or not json_valid(package) {
         return ""
     }
-    if not content.contains("\"scripts\"") {
+    let scripts = json_get_raw(package, "scripts").unwrap_or("").trim()
+    if not scripts.starts_with("{") {
         return ""
     }
-    let script = json_pluck_string_value(content, "test")
-    let trimmed = script.trim()
+    let trimmed = json_get_str(scripts, "test").unwrap_or("").trim()
     if trimmed == "" {
         return ""
     }
