@@ -366,6 +366,7 @@ fn parse_team_recipe(raw_json: str) -> Result<TeamRecipe, str> {
         return Err("recipe: max_tokens must be >= 0")
     }
     let mut seen_ids: Set<str> = Set.new()
+    let mut seen_sanitized: Set<str> = Set.new()
     for t in recipe.tasks {
         let tid = t.id.trim()
         if tid == "" {
@@ -373,6 +374,20 @@ fn parse_team_recipe(raw_json: str) -> Result<TeamRecipe, str> {
         }
         if not seen_ids.insert(tid) {
             return Err(f"recipe: duplicate task id: {tid}")
+        }
+        let sb = StrBuf.new(tid.len() + 8)
+        for i in 0..tid.len() {
+            let b = tid.byte_at(i)
+            let ok_c = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
+            if ok_c {
+                sb.push(tid[i..i + 1])
+            } else {
+                sb.push("_")
+            }
+        }
+        let san = if sb.len() == 0 { "task" } else { sb.to_str() }
+        if not seen_sanitized.insert(san) {
+            return Err(f"recipe: task id collides after sanitization: {tid} ({san})")
         }
     }
     return Ok(recipe)

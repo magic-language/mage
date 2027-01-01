@@ -1155,7 +1155,74 @@ priv fn rf_clear_promotion_marker(cwd: str, marker: str, deadline: i64) -> Resul
     }
 }
 
-priv fn rf_run_promotion(cwd: str, args: [str], hard_deadline_ms: i64) -> Result<(bool, i64, str, str), str> needs { clock, exec } {
+priv fn rf_snapshot_modified_modes(cwd: str, modified_nul: str, hard_deadline_ms: i64) -> Result<(str, bool), str> needs { clock, exec } {
+    if modified_nul == "" {
+        return Ok(("", false))
+    }
+    let script = r#"
+restrictive=0
+while IFS= read -r -d '' p; do
+    [ -f "$p" ] && [ ! -L "$p" ] || continue
+    m=$(stat -c '%a' -- "$p" 2>/dev/null || true)
+    [ -n "$m" ] || continue
+    dec=$((8#$m))
+    go=$((dec & 63))
+    if [ "$go" -ne 36 ] && [ "$go" -ne 45 ] && [ "$go" -ne 54 ]; then
+        restrictive=1
+    fi
+    if [ $((dec & 63)) -eq 0 ] || [ $((dec & 7)) -eq 0 ]; then
+        restrictive=1
+    fi
+    printf '%s\t%s\0' "$m" "$p"
+done
+if [ "$restrictive" -eq 1 ]; then
+    printf 'RESTRICTIVE\0'
+fi
+"#
+    let env_map: Map<str, str> = {}
+    let cap = if hard_deadline_ms > 0 { max(100, min(10000, hard_deadline_ms - now_ms())) } else { 10000 }
+    let (rc, out, err) = exec_run_ex("bash", ["-c", script], cwd, env_map, modified_nul, cap)?
+    if rc != 0 {
+        return Err(f"rf_snapshot_modified_modes failed: {err.trim()}")
+    }
+    let has_res = out.ends_with("RESTRICTIVE\0")
+    let snap = if has_res { out[..out.len() - 12] } else { out }
+    return Ok((snap, has_res))
+}
+
+priv fn rf_restore_modified_modes(cwd: str, mode_snapshot: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
+    if mode_snapshot == "" {
+        return Ok()
+    }
+    let script = r#"
+while IFS= read -r -d '' entry; do
+    m=${entry%%	*}
+    p=${entry#*	}
+    [ -n "$m" ] && [ -n "$p" ] && [ -f "$p" ] && [ ! -L "$p" ] || continue
+    cur=$(stat -c '%a' -- "$p" 2>/dev/null || true)
+    [ -n "$cur" ] || continue
+    orig=$((8#$m))
+    now=$((8#$cur))
+    if [ $((orig & 63)) -lt $((now & 63)) ] || [ $((orig & 7)) -lt $((now & 7)) ]; then
+        ux=$((now & 64))
+        target=$(( (orig & ~64) | ux ))
+        if [ $((orig & 64)) -ne 0 ]; then
+            target=$((orig | ux))
+        fi
+        chmod "$(printf '%04o' "$target")" -- "$p" || exit 1
+    fi
+done
+"#
+    let env_map: Map<str, str> = {}
+    let cap = if hard_deadline_ms > 0 { max(100, min(10000, hard_deadline_ms - now_ms())) } else { 10000 }
+    let (rc, _, err) = exec_run_ex("bash", ["-c", script], cwd, env_map, mode_snapshot, cap)?
+    if rc != 0 {
+        return Err(f"rf_restore_modified_modes failed: {err.trim()}")
+    }
+    return Ok()
+}
+
+priv fn rf_run_promotion(cwd: str, args: [str], use_private_umask: bool, hard_deadline_ms: i64) -> Result<(bool, i64, str, str), str> needs { clock, exec } {
     let mut budget = 30000
     if hard_deadline_ms > 0 {
         budget = min(budget, hard_deadline_ms - now_ms())
@@ -1169,7 +1236,16 @@ priv fn rf_run_promotion(cwd: str, args: [str], hard_deadline_ms: i64) -> Result
         wrapped.push(arg)
     }
     let env_map: Map<str, str> = {}
-    match exec_run_ex("timeout", wrapped, cwd, env_map, "", budget) {
+    let mut sh_args = ["-c", "umask 0077; exec \"$@\"", "sh", "timeout"]
+    for w in wrapped {
+        sh_args.push(w)
+    }
+    let run_res = if use_private_umask {
+        exec_run_ex("sh", sh_args, cwd, env_map, "", budget)
+    } else {
+        exec_run_ex("timeout", wrapped, cwd, env_map, "", budget)
+    }
+    match run_res {
         Ok(t) {
             let (rc, out, err) = t
             return Ok((rc == 124 or rc == 137, rc, out, err))
@@ -1228,6 +1304,8 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
     let mut added = ""
     let mut modified = ""
     let mut new_dirs = ""
+    let mut mode_snapshot = ""
+    let mut use_private_umask = false
     let mut args = ["update-ref", branch_ref, merged_sha, cur_sha]
     if checked_out {
         if rf_worktree_dirty(cwd, hard_deadline_ms)? {
@@ -1238,6 +1316,11 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
         modified = rf_promotion_diff(cwd, cur_sha, merged_sha, "MTDR", hard_deadline_ms)?
         if added != "" {
             new_dirs = rf_promotion_added_paths(cwd, "snapshot", added, hard_deadline_ms)?
+        }
+        if modified != "" {
+            let (snap, has_res) = rf_snapshot_modified_modes(cwd, modified, hard_deadline_ms)?
+            mode_snapshot = snap
+            use_private_umask = has_res
         }
         args = ["merge", "--ff-only", "--no-overwrite-ignore", merged_sha]
     }
@@ -1254,7 +1337,7 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
         }
         Err(e) { return Err(f"promotion_uncertain: {marker}: {e}") }
     }
-    let (timed_out, rc, out, err) = match rf_run_promotion(cwd, args, hard_deadline_ms) {
+    let (timed_out, rc, out, err) = match rf_run_promotion(cwd, args, use_private_umask, hard_deadline_ms) {
         Ok(t) => t
         Err(e) => return Err(f"promotion_uncertain: {marker}: {e}")
     }
@@ -1299,6 +1382,12 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
             return Err(f"promotion_blocked_lock_exists: {rf_clip(err.trim(), 200)}")
         }
         return Err(f"base_ff_failed: {err.trim()} {out.trim()}")
+    }
+    if checked_out and mode_snapshot != "" {
+        match rf_restore_modified_modes(cwd, mode_snapshot, hard_deadline_ms) {
+            Ok(_) {}
+            Err(e) => return Err(f"promotion_uncertain: {marker}: {e}")
+        }
     }
     match rf_promotion_verify_deadline(cwd, branch_ref, merged_sha, checked_out, locks, hard_deadline_ms) {
         Ok(_) {

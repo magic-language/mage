@@ -4577,6 +4577,7 @@ priv fn run_agent_worker_wd_deadline(
     let mut wd_call_guard = repeat_call_guard_new()
 
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
+    let mut pending_batch_rejection = false
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
@@ -5116,6 +5117,11 @@ priv fn run_agent_worker_wd_deadline(
                 turns_since_mutation += 1
                 continue
             }
+            if pending_batch_rejection {
+                failed_attempts.push(f"turn_{turns_done}_blocked_after_rejection")
+                status = "blocked_after_rejection"
+                break
+            }
             if is_team_mode {
                 match verify_worktree_changes_strict(workdir, base_sha, owned_files, allow_noop, allow_unrestricted) {
                     Ok(pair) {
@@ -5226,10 +5232,13 @@ priv fn run_agent_worker_wd_deadline(
         let mut batch_has_error = false
         let mut be_i: i64 = 0
         while be_i < resp.tool_calls.len() {
-            if resp.tool_calls[be_i].name != "submit" and not outcomes[be_i].ok {
+            if resp.tool_calls[be_i].name != "submit" and (not outcomes[be_i].ok or (outcomes[be_i].ran_check and not outcomes[be_i].check_ok)) {
                 batch_has_error = true
             }
             be_i += 1
+        }
+        if batch_has_error {
+            pending_batch_rejection = true
         }
 
         let mut ti: i64 = 0
@@ -5241,7 +5250,7 @@ priv fn run_agent_worker_wd_deadline(
                 oc.ok = false
                 oc.is_submit = false
                 oc.exit_code = 1
-                oc.output = "submit_rejected: earlier tool call failed in this batch; inspect the error, fix it, and submit in a subsequent turn"
+                oc.output = "submit_rejected: earlier tool call or inline check failed in this batch; inspect the error, fix it, and submit in a subsequent turn"
             }
 
             if oc.ok and oc.is_submit and is_team_mode {
@@ -6577,8 +6586,22 @@ priv fn resolve_route_api_key_override(route: ModelRoute, fallback_key: str) -> 
     return fallback_key
 }
 
-priv fn resolve_effective_route_billing(route: ModelRoute, api_key: str) -> ModelRoute {
-    if route.billing_mode == "local_free" and api_key.trim() != "" {
+priv fn resolve_effective_route_billing(route: ModelRoute, api_key: str) -> ModelRoute needs { env } {
+    let mut has_key = api_key.trim() != ""
+    if not has_key {
+        let env_name = route.api_key_env.trim()
+        if env_name != "" {
+            match env_get(env_name) {
+                Some(v) {
+                    if v.trim() != "" {
+                        has_key = true
+                    }
+                }
+                None {}
+            }
+        }
+    }
+    if route.billing_mode == "local_free" and has_key {
         return ModelRoute(
             name: route.name,
             protocol: route.protocol,
@@ -7648,8 +7671,19 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     } else {
         16384
     }
-    let mut verify_cmd = if cli_verify_cmd != "" { cli_verify_cmd } else { recipe.verify_cmd }
-    if verify_cmd.trim() == "" and not recipe.allow_unverified {
+    let cli_v = cli_verify_cmd.trim()
+    let mut verify_cmd = if cli_v != "" { cli_v } else { recipe.verify_cmd.trim() }
+    if verify_cmd == "" and not recipe.allow_unverified {
+        match load_mage_config_with_user(recipe.repo_dir, "") {
+            Ok(proj_cfg) {
+                if proj_cfg.default_verify_cmd.trim() != "" {
+                    verify_cmd = proj_cfg.default_verify_cmd.trim()
+                }
+            }
+            Err(_) {}
+        }
+    }
+    if verify_cmd == "" and not recipe.allow_unverified {
         let discovered = discover_verify_plan(recipe.repo_dir, "")
         if discovered.command.trim() != "" {
             verify_cmd = discovered.command.trim()
@@ -9479,6 +9513,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
     }
     let mut next_soft_check_ms = soft_timeout_ms
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
+    let mut pending_batch_rejection = false
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
@@ -10113,6 +10148,11 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                 turns_since_mutation += 1
                 continue
             }
+            if pending_batch_rejection {
+                failed_attempts.push(f"turn_{turns_done}_blocked_after_rejection")
+                status = "blocked_after_rejection"
+                break
+            }
             submission = clean_text
             status = "completed"
             break
@@ -10354,10 +10394,13 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         let mut batch_has_error = false
         let mut be_i: i64 = 0
         while be_i < resp.tool_calls.len() {
-            if resp.tool_calls[be_i].name != "submit" and not outcomes[be_i].ok {
+            if resp.tool_calls[be_i].name != "submit" and (not outcomes[be_i].ok or (outcomes[be_i].ran_check and not outcomes[be_i].check_ok)) {
                 batch_has_error = true
             }
             be_i += 1
+        }
+        if batch_has_error {
+            pending_batch_rejection = true
         }
         let mut ti: i64 = 0
         while ti < resp.tool_calls.len() {
@@ -10367,7 +10410,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                 oc.ok = false
                 oc.is_submit = false
                 oc.exit_code = 1
-                oc.output = "submit_rejected: earlier tool call failed in this batch; inspect the error, fix it, and submit in a subsequent turn"
+                oc.output = "submit_rejected: earlier tool call or inline check failed in this batch; inspect the error, fix it, and submit in a subsequent turn"
             }
             let rej_reason = classify_tool_rejection_reason(tc.name, oc.ok, oc.output)
             let (oc_h, oc_t) = capture_worktree_rev_before_deadline(workdir, has_git_repo, hard_deadline_ms)
@@ -11057,15 +11100,16 @@ priv fn run_planner_phase_route(
     wd: Mutex<WatchdogState>,
     deadline_ms: i64
 ) -> Result<(str, i64, bool), str> needs { net, exec, fs, clock, env, async } {
-    let proto = normalize_protocol(planner_route.protocol, planner_route.base_url)
-    let bmode = parse_billing_mode(planner_route.billing_mode)
-    let eff_max = clamp(if planner_route.max_tokens <= 0 { 2048 } else { min(planner_route.max_tokens, 4096) }, 1, 1000000)
+    let eff_plan_route = resolve_effective_route_billing(planner_route, api_key_override)
+    let proto = normalize_protocol(eff_plan_route.protocol, eff_plan_route.base_url)
+    let bmode = parse_billing_mode(eff_plan_route.billing_mode)
+    let eff_max = clamp(if eff_plan_route.max_tokens <= 0 { 2048 } else { min(eff_plan_route.max_tokens, 4096) }, 1, 1000000)
     let sys_p = "You are a concise software architect. Produce a concrete, ordered implementation plan with target files and verification checks."
     let usr_p = f"Goal: {prompt}{format_execution_plan_preamble(plan)}"
     let ctx_chars = clamp(sys_p.len() + usr_p.len(), 0, 100000000)
-    let (want_hold, _) = estimate_worst_case_route_micro_usd(planner_route, ctx_chars, eff_max)
-    if watchdog_is_route_excluded(wd, proto, planner_route.provider, planner_route.model, now_ms()) {
-        return Err(f"planner_route_excluded: {proto}|{planner_route.provider}|{planner_route.model}")
+    let (want_hold, _) = estimate_worst_case_route_micro_usd(eff_plan_route, ctx_chars, eff_max)
+    if watchdog_is_route_excluded(wd, proto, eff_plan_route.provider, eff_plan_route.model, now_ms()) {
+        return Err(f"planner_route_excluded: {proto}|{eff_plan_route.provider}|{eff_plan_route.model}")
     }
     if deadline_expired(deadline_ms) { return Err("hard_timeout") }
     let (lease, _, _) = coord_acquire_provider_turn_for_mode(coord, bmode, want_hold, deadline_timeout(30000, deadline_ms))?
@@ -11075,27 +11119,27 @@ priv fn run_planner_phase_route(
         messages: [CanonicalMessage(role: "user", content: usr_p, tool_call_id: "", tool_calls: [], continuation: [])],
         tools: [],
         max_tokens: eff_max,
-        timeout_ms: if planner_route.timeout_ms > 0 { planner_route.timeout_ms } else { 60000 },
+        timeout_ms: if eff_plan_route.timeout_ms > 0 { eff_plan_route.timeout_ms } else { 60000 },
         stream: false,
         provider_ignore: ignored,
         workdir: repo_dir
     )
-    match complete_route_with_reasoning_before_deadline(planner_route, api_key_override, req, "", deadline_ms) {
+    match complete_route_with_reasoning_before_deadline(eff_plan_route, api_key_override, req, "", deadline_ms) {
         Err(pe) {
             if pe.confirmed_pre_gen {
                 let _ = coord_refund_provider_turn(coord, move lease)
             } else {
                 let _ = coord_settle_provider_turn_ex(coord, move lease, 0, true)
             }
-            let _ = watchdog_record_route_err(wd, proto, planner_route.provider, planner_route.model, pe.message, now_ms())
+            let _ = watchdog_record_route_err(wd, proto, eff_plan_route.provider, eff_plan_route.model, pe.message, now_ms())
             return Err(f"planner error ({sid}): {pe.kind}: {pe.message}")
         }
         Ok(r) {
             let u = r.usage
             let base_charge = compute_turn_charge(
                 bmode,
-                planner_route.provider,
-                planner_route.model,
+                eff_plan_route.provider,
+                eff_plan_route.model,
                 clamp(u.input_tokens, 0, 100000000),
                 clamp(u.output_tokens, 0, 100000000),
                 clamp(u.cache_read_tokens, 0, 100000000),
@@ -11107,7 +11151,7 @@ priv fn run_planner_phase_route(
                 base_charge
             }
             let _ = coord_settle_provider_turn_ex(coord, move lease, charge.cost_micro_usd, false)
-            let _ = watchdog_record_route_ok(wd, proto, planner_route.provider, planner_route.model, 0, r.decode_tps, clamp(u.output_tokens, 0, 100000000), now_ms())
+            let _ = watchdog_record_route_ok(wd, proto, eff_plan_route.provider, eff_plan_route.model, 0, r.decode_tps, clamp(u.output_tokens, 0, 100000000), now_ms())
             return Ok((r.assistant_text.trim(), charge.cost_micro_usd, charge.pricing_known))
         }
     }
@@ -11190,7 +11234,65 @@ priv fn execute_session_prompt_deadline(
                         eff_prompt = f"{prompt}\n\n[planner_output]\n{plan_text}"
                     }
                 }
-                Err(_) {
+                Err(pe) {
+                    if pe.contains("budget") or pe == "hard_timeout" {
+                        let out_e = if pe.contains("budget") { SessionOutcome.BudgetExhausted } else { SessionOutcome.Failed }
+                        let _ = trace_emit_summary_outcome(trace_handle, eff_workers, "failed")
+                        let _ = trace_flush(trace_handle)
+                        let rr_empty = RunResult(
+                            status: pe,
+                            hard_deadline_ms: deadline_ms,
+                            turns: 0,
+                            cost_cents: 0,
+                            cost_micro_usd: 0,
+                            overrun_micro_usd: 0,
+                            forfeited_micro_usd: 0,
+                            remaining_cents: max(budget_micro, 0) / 10000,
+                            reserved_cents: 0,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                            cache_hit_pct: 0,
+                            avg_ttft_ms: 0,
+                            avg_decode_tps: 0,
+                            provider_name: planner_route.provider,
+                            wal_path: "",
+                            checkpoint_path: "",
+                            submission: "",
+                            last_artifact_preview: "",
+                            first_mutation_turn: 0,
+                            accepted_mutations: 0,
+                            best_turn: 0,
+                            best_test_pass_count: -1,
+                            best_checkpoint_sha: "",
+                            pricing_known: true,
+                            unknown_cost_turns: 0,
+                            delegated_tasks_total: 0,
+                            delegated_tasks_merged: 0,
+                            delegated_turns: 0,
+                            delegated_cost_micro_usd: 0,
+                            direct_mutations: 0,
+                            post_delegate_head: "",
+                            post_delegate_tree: "",
+                            runtime_files: [],
+                            preserved_notes: []
+                        )
+                        let sum_empty = SessionSummary(
+                            session_id: sid,
+                            mode: mode,
+                            outcome: out_e,
+                            turns_used: 0,
+                            tasks_total: 1,
+                            tasks_merged: 0,
+                            cost_micro_usd: 0,
+                            pricing_known: true,
+                            unknown_cost_turns: 0,
+                            verify_status: "skipped",
+                            summary: pe
+                        )
+                        return Ok((sum_empty, rr_empty, history_in))
+                    }
                     eff_prompt = prompt + format_execution_plan_preamble(plan)
                 }
             }
@@ -11633,7 +11735,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.29 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.30 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11752,7 +11854,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.29 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.30 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
