@@ -2396,7 +2396,8 @@ fn execute_tool_batch_with_jobs_ext2(
             }
             let cur_muts = max(accepted_mutations + batch_mutations, 0)
             let safe_tsm = max(turns_since_mutation, 0)
-            let pg_action = progress_guard_calibrated_action(is_team_mode, allow_noop, cur_muts, safe_tsm)
+            let pg_soft_only = env_get("MAGE_PROGRESS_GUARD_MODE").unwrap_or("nudge").trim().to_lower() != "block"
+            let pg_action = progress_guard_action(is_team_mode, allow_noop, cur_muts, safe_tsm, pg_soft_only)
             let block_run = pg_action == "hard_block"
             let block_msg = progress_guard_message_for_state(is_team_mode, cur_muts)
             let mut oc = dispatch_mutating_tool(workdir, spill_dir, step_id, i, calls[i], owned_files, allow_unrestricted, coord, mut known_revs, mut job_reg, block_run, block_msg, plug_reg, hard_deadline_ms)
