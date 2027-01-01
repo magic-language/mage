@@ -1249,6 +1249,33 @@ done
     return Ok()
 }
 
+fn rf_align_verify_modes(iw: IntegrationWorktree, target_sha: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
+    let wp = iw.worktree_path
+    let bb = iw.base_branch
+    let branch_ref = f"refs/heads/{bb}"
+    let head_ref = rf_symbolic_head_ref(iw.repo_dir, hard_deadline_ms)?
+    let mut snap_dir = ""
+    if head_ref == bb {
+        snap_dir = iw.repo_dir
+    } else {
+        let owner = rf_find_worktree_owner(iw.repo_dir, branch_ref, hard_deadline_ms)?
+        if owner != "" {
+            snap_dir = owner
+        }
+    }
+    if snap_dir == "" {
+        return Ok()
+    }
+    let mod_for_verify = rf_promotion_diff(wp, iw.base_sha, target_sha, "MTDR", hard_deadline_ms)?
+    if mod_for_verify != "" {
+        let (mode_snap_v, _) = rf_snapshot_modified_modes(snap_dir, mod_for_verify, hard_deadline_ms)?
+        if mode_snap_v != "" {
+            rf_restore_modified_modes(wp, mode_snap_v, hard_deadline_ms)?
+        }
+    }
+    return Ok()
+}
+
 priv fn rf_restore_added_modes(cwd: str, added_nul: str, new_dirs_nul: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
     if added_nul == "" and new_dirs_nul == "" {
         return Ok()
@@ -2245,13 +2272,7 @@ priv fn rf_integrate_in_worktree(
     }
     let tree_sha = t_out.trim()
 
-    let mod_for_verify = rf_promotion_diff(wp, iw.base_sha, merged_sha, "MTDR", hard_deadline_ms)?
-    if mod_for_verify != "" {
-        let (mode_snap_v, _) = rf_snapshot_modified_modes(iw.repo_dir, mod_for_verify, hard_deadline_ms)?
-        if mode_snap_v != "" {
-            rf_restore_modified_modes(wp, mode_snap_v, hard_deadline_ms)?
-        }
-    }
+    rf_align_verify_modes(iw, merged_sha, hard_deadline_ms)?
 
     let mut verify_passed = false
     let mut verify_status = "unverified"

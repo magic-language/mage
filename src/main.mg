@@ -2530,7 +2530,7 @@ fn can_remove_worker_worktree(wt_path: str, owned: bool, resumed: bool) -> bool 
 }
 
 priv fn is_worker_mage_runtime_untracked(path: str) -> bool {
-    return path == ".mage/trace.jsonl" or path == ".mage/repair_trace.jsonl" or path == ".mage/best.index" or path == ".mage/error_summary.json" or path == ".mage/worktree_owner.json" or path == ".mage/trajectory.jsonl" or path == ".mage/checkpoint.json" or path == ".mage/best_checkpoint.json" or path == ".mage/unresolved_checks.txt"
+    return path == ".mage/trace.jsonl" or path == ".mage/repair_trace.jsonl" or path == ".mage/best.index" or path == ".mage/error_summary.json" or path == ".mage/worktree_owner.json" or path == ".mage/trajectory.jsonl" or path == ".mage/checkpoint.json" or path == ".mage/best_checkpoint.json" or path == ".mage/unresolved_checks.txt" or path == ".mage/pending_rejection.txt"
 }
 
 priv fn worker_filename_digits(s: str) -> bool {
@@ -4581,7 +4581,11 @@ priv fn run_agent_worker_wd_deadline(
     if unresolved_check_files.len() > 0 and not str_list_contains(runtime_files, ".mage/unresolved_checks.txt") {
         runtime_files.push(".mage/unresolved_checks.txt")
     }
-    let mut pending_batch_rejection = unresolved_check_files.len() > 0
+    let loaded_pending_rej = load_pending_batch_rejection(state_dir)
+    if loaded_pending_rej and not str_list_contains(runtime_files, ".mage/pending_rejection.txt") {
+        runtime_files.push(".mage/pending_rejection.txt")
+    }
+    let mut pending_batch_rejection = unresolved_check_files.len() > 0 or loaded_pending_rej
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
@@ -5255,6 +5259,7 @@ priv fn run_agent_worker_wd_deadline(
         }
         if batch_has_error {
             pending_batch_rejection = true
+            save_pending_batch_rejection(state_dir, true, mut runtime_files)
         }
 
         let mut ti: i64 = 0
@@ -5267,6 +5272,7 @@ priv fn run_agent_worker_wd_deadline(
                 oc.is_submit = false
                 oc.exit_code = 1
                 pending_batch_rejection = true
+                save_pending_batch_rejection(state_dir, true, mut runtime_files)
                 oc.output = "submit_rejected: earlier tool call or inline check failed; fix the error before submitting"
             }
 
@@ -5277,6 +5283,8 @@ priv fn run_agent_worker_wd_deadline(
                         oc.ok = false
                         oc.is_submit = false
                         oc.exit_code = 1
+                        pending_batch_rejection = true
+                        save_pending_batch_rejection(state_dir, true, mut runtime_files)
                         oc.output = f"submit_rejected: {verr}"
                     }
                 }
@@ -5413,6 +5421,8 @@ priv fn run_agent_worker_wd_deadline(
                 if oc.is_submit {
                     did_submit = true
                     submission = oc.submission
+                    pending_batch_rejection = false
+                    save_pending_batch_rejection(state_dir, false, mut runtime_files)
                 }
                 if not did_submit and max_turns > 0 and ti == resp.tool_calls.len() - 1 {
                     let rem_nudge = wrap_up_nudge_remaining(turns_done, max(max_turns, 1), accepted_mutations, wrap_up_nudged)
@@ -6456,6 +6466,7 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
     if h_rc != 0 or t_rc != 0 { return Ok(("rev_parse", f"{h_err.trim()} {t_err.trim()}", 0, "", false, None)) }
     let sha = h_out.trim()
     let tree = t_out.trim()
+    rf_align_verify_modes(iw, sha, deadline_ms)?
     if verify_cmd.trim() != "" {
         let verified = exec_verifier_deadline(wp, verify_cmd, 60000, deadline_ms)
         match verified {
@@ -6586,6 +6597,27 @@ priv fn empty_oracle_report() -> OracleReport {
         regressed_count: 0,
         clusters: []
     )
+}
+
+priv fn load_pending_batch_rejection(state_dir: str) -> bool needs { fs } {
+    let path = f"{state_dir}/pending_rejection.txt"
+    match fs_read_text(path) {
+        Ok(raw) => return raw.trim() != ""
+        Err(_) => return false
+    }
+}
+
+priv fn save_pending_batch_rejection(state_dir: str, pending: bool, mut runtime_files: [str]) needs { fs } {
+    let path = f"{state_dir}/pending_rejection.txt"
+    if not pending {
+        let _ = fs_remove(path)
+        return
+    }
+    let _ = fs_mkdir_all(state_dir)
+    let _ = fs_write_text(path, "1\n")
+    if not str_list_contains(runtime_files, ".mage/pending_rejection.txt") {
+        runtime_files.push(".mage/pending_rejection.txt")
+    }
 }
 
 priv fn load_unresolved_check_files(state_dir: str) -> Map<str, bool> needs { fs } {
@@ -9607,7 +9639,11 @@ priv fn run_agent_worker_route_with_jobs_deadline(
     if unresolved_check_files.len() > 0 and not str_list_contains(runtime_files, ".mage/unresolved_checks.txt") {
         runtime_files.push(".mage/unresolved_checks.txt")
     }
-    let mut pending_batch_rejection = unresolved_check_files.len() > 0
+    let loaded_pending_rej = load_pending_batch_rejection(state_dir)
+    if loaded_pending_rej and not str_list_contains(runtime_files, ".mage/pending_rejection.txt") {
+        runtime_files.push(".mage/pending_rejection.txt")
+    }
+    let mut pending_batch_rejection = unresolved_check_files.len() > 0 or loaded_pending_rej
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
@@ -10507,6 +10543,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         }
         if batch_has_error {
             pending_batch_rejection = true
+            save_pending_batch_rejection(state_dir, true, mut runtime_files)
         }
         let mut ti: i64 = 0
         while ti < resp.tool_calls.len() {
@@ -10517,6 +10554,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                 oc.is_submit = false
                 oc.exit_code = 1
                 pending_batch_rejection = true
+                save_pending_batch_rejection(state_dir, true, mut runtime_files)
                 oc.output = "submit_rejected: earlier tool call or inline check failed; fix the error before submitting"
             }
             let rej_reason = classify_tool_rejection_reason(tc.name, oc.ok, oc.output)
@@ -10629,6 +10667,8 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                 if oc.is_submit {
                     did_submit = true
                     submission = oc.submission
+                    pending_batch_rejection = false
+                    save_pending_batch_rejection(state_dir, false, mut runtime_files)
                 }
                 history.push(CanonicalMessage(role: "tool", content: oc.output, tool_call_id: tc.id, tool_calls: [], continuation: []))
             } else {
@@ -11842,7 +11882,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.33 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.34 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11961,7 +12001,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.33 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.34 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
