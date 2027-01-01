@@ -4121,7 +4121,7 @@ priv fn run_peer_review_check_route_deadline(
         messages: [CanonicalMessage(role: "user", content: user_prompt, tool_call_id: "", tool_calls: [], continuation: [])],
         tools: [],
         max_tokens: eff_max_tokens,
-        timeout_ms: if route.timeout_ms > 0 { route.timeout_ms } else { 90000 },
+        timeout_ms: if route.timeout_ms > 0 { route.timeout_ms } else { 180000 },
         stream: false,
         provider_ignore: ignored,
         workdir: wt_path
@@ -4840,7 +4840,7 @@ priv fn run_agent_worker_wd_deadline(
             let hold_micro = if use_micro_usd { hold_units } else { hold_units * 10000 }
             let ignored_providers = watchdog_get_openrouter_ignored_providers(wd, now_ms())
             let wire_max_tokens = if use_openai and (max_output_tokens <= 0 or model.to_lower().contains("deepseek")) { 0 } else { eff_max_tokens }
-            let call_res = call_provider_with_ignore(api_url, api_key, model, messages, wire_max_tokens, deadline_timeout(90000, hard_deadline_ms), ignored_providers)
+            let call_res = call_provider_with_ignore(api_url, api_key, model, messages, wire_max_tokens, deadline_timeout(180000, hard_deadline_ms), ignored_providers)
 
             match call_res {
                 Ok(r) {
@@ -7186,7 +7186,7 @@ priv fn team_worker_loop(
                 billing_mode: worker_route.billing_mode,
                 cli_bin: worker_route.cli_bin,
                 max_tokens: if max_output_tokens > 0 { max_output_tokens } else { worker_route.max_tokens },
-                timeout_ms: if worker_route.timeout_ms > 0 { worker_route.timeout_ms } else { 90000 }
+                timeout_ms: if worker_route.timeout_ms > 0 { worker_route.timeout_ms } else { 180000 }
             )
         } else {
             ModelRoute(
@@ -7199,7 +7199,7 @@ priv fn team_worker_loop(
                 billing_mode: inferred_r.billing_mode,
                 cli_bin: "",
                 max_tokens: max_output_tokens,
-                timeout_ms: 90000
+                timeout_ms: 180000
             )
         }
         let eff_worker_key = resolve_route_api_key_override(eff_worker_route, api_key)
@@ -9772,7 +9772,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
     let proto = normalize_protocol(eff_route.protocol, eff_route.base_url)
     let bmode = parse_billing_mode(eff_route.billing_mode)
     let eff_max_tokens = clamp(if route.max_tokens <= 0 { 16384 } else { route.max_tokens }, 1, 1000000)
-    let eff_timeout = if route.timeout_ms > 0 { route.timeout_ms } else { 90000 }
+    let eff_timeout = if route.timeout_ms > 0 { route.timeout_ms } else { 180000 }
     let ctx_limit = route_context_limit(route)
     let mut compact_cfg = default_compact_config(ctx_limit)
 
@@ -12212,7 +12212,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.6.4 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.6.5 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -12331,7 +12331,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.6.4 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.6.5 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

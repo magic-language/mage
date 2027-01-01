@@ -2020,7 +2020,7 @@ priv fn legacy_adapter_protocol(api_url: str) -> str {
 
 priv fn call_legacy_adapter(protocol: str, api_url: str, api_key: str, model: str, messages: [str], system_prompt: str, max_tokens: i64, timeout_ms: i64, with_tools: bool) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
     let t0 = now_ms()
-    let timeout = if timeout_ms > 0 { timeout_ms } else { 90000 }
+    let timeout = if timeout_ms > 0 { timeout_ms } else { 180000 }
     let (turn, request_bytes) = call_adapter_from_legacy(protocol, api_url, api_key, model, messages, system_prompt, max_tokens, timeout, with_tools, t0)?
     let end = now_ms()
     let raw = build_openai_assistant_raw(turn.assistant_text, turn.tool_calls)
