@@ -5246,8 +5246,6 @@ priv fn run_agent_worker_wd_deadline(
                         unresolved_check_files.set(cp, true)
                     }
                 }
-            } else if be_name == "run" and outcomes[be_i].ok and command_counts_as_verification(outcomes[be_i].output, outcomes[be_i].exit_code) {
-                unresolved_check_files = {}
             }
             be_i += 1
         }
@@ -10465,8 +10463,6 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                         unresolved_check_files.set(cp, true)
                     }
                 }
-            } else if be_name == "run" and outcomes[be_i].ok and command_counts_as_verification(outcomes[be_i].output, outcomes[be_i].exit_code) {
-                unresolved_check_files = {}
             }
             be_i += 1
         }
@@ -11807,7 +11803,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.31 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.32 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11926,7 +11922,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.31 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.32 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

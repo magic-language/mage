@@ -328,16 +328,22 @@ fn rf_add_worktree(repo: str, path: str, branch: str, base_sha: str, deadline: i
         add_deadline -= min(500, remaining / 4)
     }
     let wt_script = r#"
+u=$(umask)
 umask 0077
 git worktree add -b "$1" "$2" "$3" || exit $?
 chmod 0700 -- "$2" || exit $?
-git -C "$2" ls-files -z | while IFS= read -r -d '' f; do
-    [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$2/$f" ] && [ ! -L "$2/$f" ] || continue
-    m=$(stat -c '%a' -- "$f" 2>/dev/null || true)
-    [ -n "$m" ] || continue
-    if [ "$m" != "600" ] && [ "$m" != "700" ]; then
-        chmod "$m" -- "$2/$f" 2>/dev/null || true
-    fi
+umask "$u"
+dir_m=$(printf '%04o' $((0777 & ~8#$u)))
+file_m=$(printf '%04o' $((0666 & ~8#$u)))
+exec_m=$(printf '%04o' $((0777 & ~8#$u)))
+find "$2" -mindepth 1 -type d -exec chmod "$dir_m" -- {} + || exit $?
+find "$2" -type f -perm -0100 -exec chmod "$exec_m" -- {} + || exit $?
+find "$2" -type f ! -perm -0100 -exec chmod "$file_m" -- {} + || exit $?
+find . -path ./.git -prune -o -type f ! -perm "$file_m" ! -perm "$exec_m" -printf '%m\t%P\0' | while IFS= read -r -d '' entry; do
+    m=${entry%%	*}
+    f=${entry#*	}
+    [ -n "$m" ] && [ -n "$f" ] && [ -f "$2/$f" ] && [ ! -L "$2/$f" ] || continue
+    chmod "$m" -- "$2/$f" || exit $?
 done
 "#
     let detail = match rf_exec_deadline("bash", ["-c", wt_script, "bash", branch, path, base_sha], repo, 30000, add_deadline, false) {
@@ -1243,6 +1249,49 @@ done
     return Ok()
 }
 
+priv fn rf_restore_added_modes(cwd: str, added_nul: str, new_dirs_nul: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec } {
+    if added_nul == "" and new_dirs_nul == "" {
+        return Ok()
+    }
+    let dir_script = r#"
+u=$(umask)
+dir_m=$(printf '%04o' $((0777 & ~8#$u)))
+while IFS= read -r -d '' d; do
+    [ -n "$d" ] && [ -d "$d" ] && [ ! -L "$d" ] || continue
+    chmod "$dir_m" -- "$d" || exit 1
+done
+"#
+    let file_script = r#"
+u=$(umask)
+file_m=$(printf '%04o' $((0666 & ~8#$u)))
+exec_m=$(printf '%04o' $((0777 & ~8#$u)))
+while IFS= read -r -d '' p; do
+    [ -n "$p" ] && [ -f "$p" ] && [ ! -L "$p" ] || continue
+    if [ -x "$p" ]; then
+        chmod "$exec_m" -- "$p" || exit 1
+    else
+        chmod "$file_m" -- "$p" || exit 1
+    fi
+done
+"#
+    let env_map: Map<str, str> = {}
+    if new_dirs_nul != "" {
+        let cap1 = if hard_deadline_ms > 0 { max(100, min(10000, hard_deadline_ms - now_ms())) } else { 10000 }
+        let (rc1, _, err1) = exec_run_ex("bash", ["-c", dir_script], cwd, env_map, new_dirs_nul, cap1)?
+        if rc1 != 0 {
+            return Err(f"rf_restore_added_modes(dirs) failed: {err1.trim()}")
+        }
+    }
+    if added_nul != "" {
+        let cap2 = if hard_deadline_ms > 0 { max(100, min(10000, hard_deadline_ms - now_ms())) } else { 10000 }
+        let (rc2, _, err2) = exec_run_ex("bash", ["-c", file_script], cwd, env_map, added_nul, cap2)?
+        if rc2 != 0 {
+            return Err(f"rf_restore_added_modes(files) failed: {err2.trim()}")
+        }
+    }
+    return Ok()
+}
+
 priv fn rf_run_promotion(cwd: str, args: [str], use_private_umask: bool, hard_deadline_ms: i64) -> Result<(bool, i64, str, str), str> needs { clock, exec } {
     let mut budget = 30000
     if hard_deadline_ms > 0 {
@@ -1406,6 +1455,12 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
     }
     if checked_out and mode_snapshot != "" {
         match rf_restore_modified_modes(cwd, mode_snapshot, hard_deadline_ms) {
+            Ok(_) {}
+            Err(e) => return Err(f"promotion_uncertain: {marker}: {e}")
+        }
+    }
+    if checked_out and use_private_umask and (added != "" or new_dirs != "") {
+        match rf_restore_added_modes(cwd, added, new_dirs, hard_deadline_ms) {
             Ok(_) {}
             Err(e) => return Err(f"promotion_uncertain: {marker}: {e}")
         }
