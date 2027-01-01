@@ -1,4 +1,6 @@
 import config
+import budget
+import provider
 import std/http as http
 enum BillingMode {
     ApiMetered
@@ -442,6 +444,15 @@ fn lookup_model_price_live(provider_kind: str, model: str) -> Option<ModelPrice>
         }
     }
     return lookup_model_price(provider_kind, model)
+}
+
+fn parse_budget_usd_to_micro(raw: str) -> Result<i64, str> {
+    let token = raw.trim()
+    let units = parse_reported_cost_micro_usd("{\"cost\":" + json_escape(token) + "}")
+    if not budget_cap_is_valid(units) {
+        return Err(f"invalid budget in USD: {raw}")
+    }
+    return Ok(units)
 }
 
 fn resolve_usage_cost_micro_usd(usage_cost_micro_usd: i64, computed_cost_micro_usd: i64) -> i64 {

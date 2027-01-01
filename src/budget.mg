@@ -5,7 +5,7 @@ struct Budget {
     overrun_cents: i64
     max_turns: i64
     turns_used: i64
-    invariant cap_cents >= 0 and cap_cents <= 4000000000000000000 and spent_cents >= 0 and reserved_cents >= 0 and overrun_cents >= 0 and overrun_cents <= 4000000000000000000 and spent_cents + reserved_cents <= cap_cents and max_turns > 0 and turns_used >= 0 and turns_used <= max_turns
+    invariant cap_cents >= 0 and cap_cents <= 4000000000000000000 and spent_cents >= 0 and reserved_cents >= 0 and overrun_cents >= 0 and overrun_cents <= 9223372036854775807 - cap_cents and spent_cents <= cap_cents and reserved_cents <= cap_cents and max_turns > 0 and turns_used >= 0 and turns_used <= max_turns
 }
 
 fn budget_err_msg(code: i64) -> str {
@@ -30,8 +30,12 @@ fn budget_err_msg(code: i64) -> str {
     return "budget_error"
 }
 
+fn budget_cap_is_valid(cap_units: i64) -> bool {
+    return cap_units >= 0 and cap_units <= 4000000000000000000
+}
+
 fn budget_new(cap_cents: i64, max_turns: i64) -> Result<Budget, i64> {
-    if cap_cents < 0 or cap_cents > 4000000000000000000 or max_turns <= 0 {
+    if not budget_cap_is_valid(cap_cents) or max_turns <= 0 {
         return Err(4)
     }
     return Ok(Budget(
@@ -46,8 +50,8 @@ fn budget_new(cap_cents: i64, max_turns: i64) -> Result<Budget, i64> {
 
 fn budget_remaining_cents(b: Budget) -> i64 {
     ensures result >= 0
-    ensures result == b.cap_cents - b.spent_cents - b.reserved_cents
-    return b.cap_cents - b.spent_cents - b.reserved_cents
+    ensures result == max(0, b.cap_cents - b.spent_cents - b.reserved_cents)
+    return max(0, b.cap_cents - b.spent_cents - b.reserved_cents)
 }
 
 fn budget_total_spent_cents(b: Budget) -> i64 {
@@ -74,7 +78,7 @@ fn reserve_turn(mut b: Budget, hold_cents: i64) -> Result<i64, i64> {
     }
     b.reserved_cents = b.reserved_cents + hold_cents
     b.turns_used = b.turns_used + 1
-    return Ok(b.cap_cents - b.spent_cents - b.reserved_cents)
+    return Ok(budget_remaining_cents(b))
 }
 
 fn reserve_turn_free(mut b: Budget) -> Result<i64, i64> {
@@ -84,7 +88,7 @@ fn reserve_turn_free(mut b: Budget) -> Result<i64, i64> {
         return Err(1)
     }
     b.turns_used = b.turns_used + 1
-    return Ok(b.cap_cents - b.spent_cents - b.reserved_cents)
+    return Ok(budget_remaining_cents(b))
 }
 
 fn settle_turn(mut b: Budget, hold_cents: i64, actual_cents: i64) -> Result<i64, i64> {
@@ -92,34 +96,32 @@ fn settle_turn(mut b: Budget, hold_cents: i64, actual_cents: i64) -> Result<i64,
     requires actual_cents >= 0
     requires hold_cents <= b.reserved_cents
     ensures result.is_err() => b.spent_cents == old(b.spent_cents) and b.reserved_cents == old(b.reserved_cents) and b.overrun_cents == old(b.overrun_cents)
-    ensures result.is_ok() => actual_cents <= hold_cents and b.spent_cents == old(b.spent_cents) + actual_cents and b.reserved_cents == old(b.reserved_cents) - hold_cents and b.overrun_cents == old(b.overrun_cents)
+    ensures result.is_ok() => actual_cents <= hold_cents and b.reserved_cents == old(b.reserved_cents) - hold_cents
     if actual_cents > hold_cents {
         return Err(3)
     }
-    b.reserved_cents = b.reserved_cents - hold_cents
-    b.spent_cents = b.spent_cents + actual_cents
-    return Ok(b.cap_cents - b.spent_cents - b.reserved_cents)
+    let (remaining, _) = settle_turn_actual(mut b, hold_cents, actual_cents)?
+    return Ok(remaining)
+}
+
+fn add_cost_units(total: i64, charge: i64) -> i64 {
+    let safe_total = max(total, 0)
+    return safe_total + min(max(charge, 0), 9223372036854775807 - safe_total)
 }
 
 fn settle_turn_actual(mut b: Budget, hold_cents: i64, actual_cents: i64) -> Result<(i64, i64), i64> {
     requires hold_cents >= 0
     requires actual_cents >= 0
     requires hold_cents <= b.reserved_cents
-    ensures result.is_ok() => b.reserved_cents == old(b.reserved_cents) - hold_cents and b.spent_cents + b.overrun_cents == old(b.spent_cents) + old(b.overrun_cents) + actual_cents
-    let headroom = b.cap_cents - b.spent_cents - (b.reserved_cents - hold_cents)
-    if actual_cents <= headroom {
-        b.reserved_cents = b.reserved_cents - hold_cents
-        b.spent_cents = b.spent_cents + actual_cents
-        return Ok((b.cap_cents - b.spent_cents - b.reserved_cents, 0))
-    }
-    let over = actual_cents - headroom
-    if over > 4000000000000000000 - b.overrun_cents {
-        return Err(3)
-    }
+    ensures result.is_ok()
+    ensures b.turns_used == old(b.turns_used) and b.reserved_cents == old(b.reserved_cents) - hold_cents
+    ensures b.spent_cents + b.overrun_cents == old(b.spent_cents) + old(b.overrun_cents) + min(actual_cents, 9223372036854775807 - old(b.spent_cents) - old(b.overrun_cents))
+    let within_cap = min(actual_cents, b.cap_cents - b.spent_cents)
+    let overrun = min(actual_cents - within_cap, 9223372036854775807 - b.cap_cents - b.overrun_cents)
     b.reserved_cents = b.reserved_cents - hold_cents
-    b.spent_cents = b.spent_cents + headroom
-    b.overrun_cents = b.overrun_cents + over
-    return Ok((b.cap_cents - b.spent_cents - b.reserved_cents, over))
+    b.spent_cents = b.spent_cents + within_cap
+    b.overrun_cents = b.overrun_cents + overrun
+    return Ok((budget_remaining_cents(b), overrun))
 }
 
 fn refund_turn(mut b: Budget, hold_cents: i64) {
@@ -146,11 +148,10 @@ fn forfeit_turn_retry(mut b: Budget, hold_cents: i64) -> Result<i64, i64> {
     requires hold_cents >= 0
     requires hold_cents <= b.reserved_cents
     requires b.turns_used > 0
-    ensures result.is_ok() => b.spent_cents == old(b.spent_cents) + hold_cents and b.reserved_cents == old(b.reserved_cents) - hold_cents and b.turns_used == old(b.turns_used) - 1 and b.overrun_cents == old(b.overrun_cents)
-    b.reserved_cents = b.reserved_cents - hold_cents
-    b.spent_cents = b.spent_cents + hold_cents
+    ensures result.is_ok() => b.reserved_cents == old(b.reserved_cents) - hold_cents and b.turns_used == old(b.turns_used) - 1
     b.turns_used = b.turns_used - 1
-    return Ok(b.cap_cents - b.spent_cents - b.reserved_cents)
+    let (remaining, _) = settle_turn_actual(mut b, hold_cents, hold_cents)?
+    return Ok(remaining)
 }
 
 fn compute_turn_hold(b: Budget, required_hold: i64) -> Result<i64, i64> {

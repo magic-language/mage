@@ -1,3 +1,5 @@
+import budget
+
 struct LlmTurnEvent {
     event: str
     run_id: str
@@ -143,6 +145,9 @@ struct PeerReviewEvent {
     issues_count: i64
     latency_ms: i64
     cost_micro_usd: i64
+    settled_micro_usd: i64
+    overrun_micro_usd: i64
+    forfeited_micro_usd: i64
     model: str
     provider: str
 }
@@ -236,9 +241,11 @@ struct TraceState {
 struct TraceWriter {
     path: str
     pending_lines: [str]
+    summary: Option<RunSummaryEvent>
     flush_threshold: i64
     write_errors: i64
     last_flush_failed: bool
+    retry_offset: i64
     flush_count: i64
     last_flush_ms: i64
 }
@@ -263,18 +270,29 @@ priv fn trace_parent_dir(path: str) -> str {
     return path[..last_slash]
 }
 
-priv fn trace_append_batch(path: str, batch: str) -> bool needs { fs } {
-    if path == "" or batch == "" {
-        return true
+priv fn trace_resume_append(path: str, offset: i64, batch: str) -> Result<void, str> needs { fs } {
+    let file = fs_open_rw(path)?
+    defer fs_close(file)
+    let bytes = str_to_bytes(batch)
+    let size = fs_size(file)?
+    if size < offset or size - offset > bytes.len() {
+        return Err("trace file changed during append recovery")
     }
-    match fs_append_text(path, batch) {
-        Ok(_) {
-            return true
-        }
-        Err(_) {
-            return false
+    let prefix = fs_pread(file, offset, size - offset)?
+    if prefix.len() != size - offset {
+        return Err("could not read interrupted trace append")
+    }
+    for i in range(0, prefix.len()) {
+        if prefix[i] != bytes[i] {
+            return Err("trace file changed during append recovery")
         }
     }
+    if prefix.len() < bytes.len() {
+        let written = fs_pwrite(file, offset, bytes)?
+        if written != bytes.len() { return Err("short trace append") }
+    }
+    if fs_sync(file) != 0 { return Err("could not sync trace append") }
+    return Ok()
 }
 
 priv fn trace_flush_limit(threshold: i64) -> i64 {
@@ -292,13 +310,23 @@ priv fn trace_flush_pending(mut w: TraceWriter, now: i64) -> i64 needs { fs } {
     }
     let batch = str_join(w.pending_lines, "")
     w.flush_count = w.flush_count + 1
-    if not trace_append_batch(w.path, batch) {
+    let size = fs_stat_size(w.path).unwrap_or(-1)
+    let needs_recovery = w.retry_offset >= 0 and size > w.retry_offset
+    let mut wrote = false
+    if needs_recovery {
+        wrote = trace_resume_append(w.path, w.retry_offset, batch).is_ok()
+    } else {
+        w.retry_offset = max(size, 0)
+        wrote = fs_append_text(w.path, batch).is_ok()
+    }
+    if not wrote {
         w.last_flush_failed = true
         w.write_errors = w.write_errors + 1
         return -1
     }
     w.pending_lines = []
     w.last_flush_failed = false
+    w.retry_offset = -1
     return count
 }
 
@@ -396,9 +424,11 @@ fn trace_new_with_run_id(path: str, run_id: str, start_ms: i64) -> Result<TraceH
     let wmu = Mutex.new(TraceWriter(
         path: path,
         pending_lines: [],
+        summary: None,
         flush_threshold: 16,
         write_errors: 0,
         last_flush_failed: false,
+        retry_offset: -1,
         flush_count: 0,
         last_flush_ms: now_ms()
     ))
@@ -458,9 +488,9 @@ fn trace_emit_llm_turn_ex(
         rid = st.run_id
         st.total_llm_ms = st.total_llm_ms + max(total_ms, 0)
         st.total_queue_wait_ms = st.total_queue_wait_ms + max(queue_wait_ms, 0)
-        st.total_cost_micro_usd = st.total_cost_micro_usd + max(settled_micro_usd, 0)
-        st.total_overrun_micro_usd = st.total_overrun_micro_usd + max(overrun_micro_usd, 0)
-        st.total_forfeited_micro_usd = st.total_forfeited_micro_usd + max(forfeited_micro_usd, 0)
+        st.total_cost_micro_usd = add_cost_units(st.total_cost_micro_usd, settled_micro_usd)
+        st.total_overrun_micro_usd = add_cost_units(st.total_overrun_micro_usd, overrun_micro_usd)
+        st.total_forfeited_micro_usd = add_cost_units(st.total_forfeited_micro_usd, forfeited_micro_usd)
         if outcome == "ok" {
             st.sum_cache_hit_pct = st.sum_cache_hit_pct + cache_hit_pct
             st.sum_decode_tps = st.sum_decode_tps + decode_tps
@@ -814,6 +844,26 @@ fn trace_emit_peer_review(
     model: str,
     provider: str
 ) needs { fs, clock } {
+    trace_emit_peer_review_settled(handle, task_id, worker_id, cycle, verdict, reason, issues_count, start_ms, end_ms, latency_ms, cost_micro_usd, model, provider, 0, 0)
+}
+
+fn trace_emit_peer_review_settled(
+    handle: TraceHandle,
+    task_id: str,
+    worker_id: str,
+    cycle: i64,
+    verdict: str,
+    reason: str,
+    issues_count: i64,
+    start_ms: i64,
+    end_ms: i64,
+    latency_ms: i64,
+    cost_micro_usd: i64,
+    model: str,
+    provider: str,
+    overrun_micro_usd: i64,
+    forfeited_micro_usd: i64
+) needs { fs, clock } {
     let ts = now_ms()
     let mut rid = ""
     let mut seq: i64 = 0
@@ -821,7 +871,9 @@ fn trace_emit_peer_review(
         st.next_span_seq = st.next_span_seq + 1
         seq = st.next_span_seq
         rid = st.run_id
-        st.total_cost_micro_usd = st.total_cost_micro_usd + max(cost_micro_usd, 0)
+        st.total_cost_micro_usd = add_cost_units(st.total_cost_micro_usd, cost_micro_usd)
+        st.total_overrun_micro_usd = add_cost_units(st.total_overrun_micro_usd, overrun_micro_usd)
+        st.total_forfeited_micro_usd = add_cost_units(st.total_forfeited_micro_usd, forfeited_micro_usd)
     }
     let dur = max(end_ms - start_ms, 0)
     let eff_lat = if latency_ms > 0 { latency_ms } else { dur }
@@ -842,6 +894,9 @@ fn trace_emit_peer_review(
         issues_count: issues_count,
         latency_ms: eff_lat,
         cost_micro_usd: cost_micro_usd,
+        settled_micro_usd: cost_micro_usd,
+        overrun_micro_usd: overrun_micro_usd,
+        forfeited_micro_usd: forfeited_micro_usd,
         model: model,
         provider: provider
     )
@@ -1069,9 +1124,16 @@ fn trace_emit_summary_outcome(handle: TraceHandle, workers: i64, outcome: str) -
             refinery_poisoned: st.refinery_poisoned
         )
     }
-    let line = json_encode(summary) + "\n"
-    trace_write_line(handle, line)
-    let _ = trace_flush(handle)
+    lock handle.write_mu as mut w {
+        match w.summary {
+            Some(first) { summary = first }
+            None {
+                w.summary = Some(summary)
+                if w.path != "" { w.pending_lines.push(json_encode(summary) + "\n") }
+            }
+        }
+        let _ = trace_flush_pending(mut w, ts)
+    }
     return summary
 }
 
@@ -1182,7 +1244,7 @@ fn analyze_trace_jsonl(content: str) -> str {
             let outcome = trace_analyze_str(line, "outcome", "ok").trim()
             let err = trace_analyze_str(line, "error", "")
             let cost = trace_analyze_i64(line, "cost_micro_usd", 0)
-            let settled = trace_analyze_i64(line, "settled_micro_usd", 0)
+            let settled = trace_analyze_i64(line, "settled_micro_usd", -1)
             turns = turns + 1
             if trace_analyze_bool(line, "streamed", false) {
                 streamed_n = streamed_n + 1
@@ -1197,7 +1259,7 @@ fn analyze_trace_jsonl(content: str) -> str {
             prompt_tok = prompt_tok + ptok
             cached_tok = cached_tok + ctok
             output_tok = output_tok + otok
-            cost_micro = cost_micro + max(if cost > 0 { cost } else { settled }, 0)
+            cost_micro = add_cost_units(cost_micro, if settled >= 0 { settled } else { cost })
             if total_ms >= 30000 {
                 slow_cnt = slow_cnt + 1
                 slow_ms = slow_ms + total_ms
@@ -1218,6 +1280,9 @@ fn analyze_trace_jsonl(content: str) -> str {
                 st.max_ms = total_ms
             }
             prov.set(pkey, st)
+        } else if kind == "peer_review" {
+            let cost = trace_analyze_i64(line, "cost_micro_usd", 0)
+            cost_micro = add_cost_units(cost_micro, trace_analyze_i64(line, "settled_micro_usd", cost))
         } else if kind == "tool_call" {
             let dur = max(trace_analyze_i64(line, "duration_ms", 0), 0)
             tool_ms = tool_ms + dur

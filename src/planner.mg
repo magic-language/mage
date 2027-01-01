@@ -1,3 +1,5 @@
+import oracle
+
 enum SessionMode {
     Direct
     PlanFirst
@@ -76,18 +78,19 @@ priv fn planner_list_has(xs: [str], target: str) -> bool {
 }
 
 priv fn planner_normalize_rel_path(raw: str) -> str {
-    let mut p = raw.trim()
-    while p.starts_with("./") {
-        p = p[2..]
-    }
-    while p.len() > 1 and p.ends_with("/") {
-        let cut = p.len() - 1
-        p = p[..cut]
-    }
-    if p == "" {
+    let path = raw.trim()
+    let directory = path.ends_with("/")
+    let probe = if directory { path + "owned-path-probe" } else { path }
+    if not is_path_owned_strict(probe, [path], false) {
         return ""
     }
-    return p
+    let mut parts: [str] = []
+    for component in path.split("/") {
+        if component != "" and component != "." {
+            parts.push(component)
+        }
+    }
+    return str_join(parts, "/") + (if directory { "/" } else { "" })
 }
 
 priv fn planner_dedupe_paths(files: [str]) -> [str] {
@@ -102,27 +105,11 @@ priv fn planner_dedupe_paths(files: [str]) -> [str] {
 }
 
 priv fn planner_paths_overlap(a: str, b: str) -> bool {
-    let na = planner_normalize_rel_path(a)
-    let nb = planner_normalize_rel_path(b)
-    if na == "" or nb == "" {
-        return false
-    }
-    if na == nb {
-        return true
-    }
-    if na == "." or nb == "." {
-        return true
-    }
-    if na.len() < nb.len() {
-        if nb.starts_with(na) and nb.byte_at(na.len()) == 47 {
-            return true
-        }
-    } else {
-        if na.starts_with(nb) and na.byte_at(nb.len()) == 47 {
-            return true
-        }
-    }
-    return false
+    let left = planner_normalize_rel_path(a)
+    let right = planner_normalize_rel_path(b)
+    let left_file = if left.ends_with("/") { left[..left.len() - 1] } else { left }
+    let right_file = if right.ends_with("/") { right[..right.len() - 1] } else { right }
+    return left_file == right_file or is_path_owned_strict(left_file, [right], false) or is_path_owned_strict(right_file, [left], false)
 }
 
 priv fn planner_worker_count(file_count: i64, cap: i64) -> i64 {
@@ -313,28 +300,56 @@ fn build_execution_plan(
     )
 }
 
-fn validate_disjoint_delegates(delegates: [DelegateSpec]) -> Result<void, str> {
+priv fn sanitize_task_id(id: str) -> str {
+    let safe = StrBuf.new(id.len())
+    for i in range(0, id.len()) {
+        let b = id.byte_at(i)
+        let allowed = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
+        safe.push(if allowed { id[i..i + 1] } else { "_" })
+    }
+    return safe.to_str()
+}
+
+fn effective_task_id(raw: str) -> str {
+    return sanitize_task_id(raw.trim())
+}
+
+fn validate_task_assignments(tasks: [DelegateSpec], parallel: bool) -> Result<void, str> {
+    let mut seen_ids: Set<str> = Set.new()
+    let mut seen_worktrees: Set<str> = Set.new()
     let mut seen: [DelegateSpec] = []
-    for d in delegates {
-        if d.task_id.trim() == "" {
-            return Err("delegate has empty task_id")
+    for task in tasks {
+        let id = effective_task_id(task.task_id)
+        if id == "" {
+            return Err("task id cannot be empty")
         }
-        if d.owned_files.len() == 0 {
-            return Err(f"delegate {d.task_id} has empty owned_files")
+        if not seen_ids.insert(id) or not seen_worktrees.insert(sanitize_task_id(task.task_id)) {
+            return Err(f"duplicate effective task id: {task.task_id}")
         }
-        for prev in seen {
-            if prev.task_id == d.task_id {
-                return Err(f"duplicate delegate task_id: {d.task_id}")
+        if parallel and task.owned_files.len() == 0 {
+            return Err(f"task {task.task_id} has empty owned_files")
+        }
+        for path in task.owned_files {
+            if planner_normalize_rel_path(path) == "" {
+                return Err(f"task {task.task_id} has invalid assigned path: {path}")
             }
-            for fa in d.owned_files {
-                for fb in prev.owned_files {
-                    if planner_paths_overlap(fa, fb) {
-                        return Err(f"delegate {d.task_id} overlaps delegate {prev.task_id} on {planner_normalize_rel_path(fa)}")
+        }
+        if parallel {
+            for prev in seen {
+                for path in task.owned_files {
+                    for prior_path in prev.owned_files {
+                        if planner_paths_overlap(path, prior_path) {
+                            return Err(f"task {task.task_id} overlaps task {prev.task_id} on {planner_normalize_rel_path(path)}")
+                        }
                     }
                 }
             }
+            seen.push(task)
         }
-        seen.push(d)
     }
     return Ok()
+}
+
+fn validate_disjoint_delegates(delegates: [DelegateSpec]) -> Result<void, str> {
+    return validate_task_assignments(delegates, true)
 }
