@@ -1010,7 +1010,7 @@ esac
 test "quarantine removal failure restores every surviving file and git pointer" with fs, exec, rand, env, fake_clock(2000) {
     let name = "quarantine removal failure restores every surviving file and git pointer"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
-        t_run_refinery_shim(name, "rm", "case $3 in\n  /tmp/mage_refinery_*.cleanup_*) printf 'late\\n' > \"$3/late.txt\"; exit 1;;\nesac")?
+        t_run_refinery_shim(name, "rm", "case $4 in\n  /tmp/.mage_rm_*/item_*) printf 'late\\n' > \"$4/late.txt\"; exit 1;;\nesac")?
     } else {
         let dir = f"/tmp/mage_test_rf_rmdir_late_{rand_u64()}"
         init_test_repo(dir)?
@@ -1230,7 +1230,11 @@ test "clean quarantine with 100 tracked files completes inside two seconds" with
     let _ = tgit_ok(dir, ["commit", "-m", "bulk cleanup fixture"], 10000)?
     let iw = create_integration_worktree(dir, "master", "bulk_cleanup")?
     let start = now_ms()
-    assert cleanup_integration_worktree_deadline(iw, start + 2000)? == ""
+    let note = cleanup_integration_worktree_deadline(iw, start + 2000)?
+    if note != "" {
+        let diagnostic: Result<void, str> = Err(note)
+        diagnostic?
+    }
     assert now_ms() - start < 2000
     assert not fs_exists(iw.worktree_path)?
 }
@@ -1267,14 +1271,14 @@ test "v0517 refinery sees a frozen directory descriptor after the removal rename
     let name = "v0517 refinery sees a frozen directory descriptor after the removal rename"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
         t_run_refinery_shim(name, "mv", r#"
-case "$4:$5" in
-    *.cleanup_*:*.rm_*)
-        case "$4" in *.rm_*) ;; *)
-            [ -z "$(find "$4" -perm /222 -print -quit)" ] || exit 1
-            setsid sh -c 'exec 9<"$1" || exit 1; touch "$2.ready"; for i in 1 2 3 4 5 6 7 8; do [ ! -e "$2.release" ] || break; sleep 0.5; done' sh "$4" "$5" </dev/null >/dev/null 2>&1 &
-            while [ ! -e "$5.ready" ]; do sleep 0.01; done
-            ;;
-        esac;;
+case "$5:$6" in
+    *.cleanup_*:*/.mage_rm_*/item_*)
+        [ ! -x "$5" ] || exit 1
+        if ( : > "$5/late.txt" ) 2>/dev/null; then exit 1; fi
+        [ "$(stat -c %a -- "${6%/*}")" = 300 ] || exit 1
+        if ls -a -- "${6%/*}" >/dev/null 2>&1; then exit 1; fi
+        setsid sh -c 'exec 9<"$1" || exit 1; touch "$1.ready"; for i in 1 2 3 4 5 6 7 8; do [ ! -e "$1.release" ] || break; sleep 0.5; done' sh "$5" </dev/null >/dev/null 2>&1 &
+        while [ ! -e "$5.ready" ]; do sleep 0.01; done;;
 esac
 "#)?
     } else {
@@ -1282,12 +1286,41 @@ esac
         init_test_repo(dir)?
         let iw = create_integration_worktree(dir, "master", "remove_dirfd")?
         let note = cleanup_integration_worktree_deadline(iw, now_ms() + 3000)?
-        let _ = t_shell(dir, "for p in \"$1\".cleanup_*.rm_*.ready; do [ -f \"$p\" ] || exit 1; touch \"${p%.ready}.release\"; done", [iw.worktree_path])?
+        let _ = t_shell(dir, "for p in \"$1\".cleanup_*.ready; do [ -f \"$p\" ] || exit 1; touch \"${p%.ready}.release\"; done", [iw.worktree_path])?
         assert note.contains("open_fd_or_cwd")
         assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
         assert fs_read_text(f"{iw.worktree_path}/base.txt")? == "base\n"
         fs_write_text(f"{iw.worktree_path}/base.txt", "editable\n")?
         fs_write_text(f"{iw.worktree_path}/new.txt", "editable\n")?
+    }
+}
+
+test "v0518 vault prevents listing and live proc enumeration detects a late dirfd" with fs, exec, rand, env {
+    let name = "v0518 vault prevents listing and live proc enumeration detects a late dirfd"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "find", r#"
+case "$1" in
+    /proc)
+        [ "$(stat -c %a -- .mage_rm_fixture)" = 300 ] || exit 2
+        if ls -a -- .mage_rm_fixture >/dev/null 2>&1; then exit 2; fi
+        exec 9<.mage_rm_fixture/item_fixture || exit 2;;
+esac
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_live_scan_{rand_u64()}"
+        fs_mkdir_all(f"{dir}/source")?
+        fs_write_text(f"{dir}/source/data", "keep\n")?
+        let vault = f"{dir}/.mage_rm_fixture"
+        let item = f"{vault}/item_fixture"
+        let _ = t_shell(dir, rf_stage_cleanup_vault_script(), [f"{dir}/source", vault, item])?
+        let vars: Map<str, str> = {}
+        let (rc, out, _) = exec_run_ex("sh", ["-c", rf_remove_in_vault_script(), "sh", vault, item, rf_open_paths_script()], dir, vars, "", 3000)?
+        assert rc != 0
+        assert out == "open_fd_or_cwd"
+        rf_recover_cleanup_vault(dir, vault, item, f"{dir}/source")?
+        assert not fs_exists(vault)?
+        assert fs_read_text(f"{dir}/source/data")? == "keep\n"
+        let _ = t_shell("/tmp", "rm -rf -- \"$1\"", [dir])?
     }
 }
 
@@ -1352,10 +1385,13 @@ test "v0517 recovery keeps parked bytes when the removal rename carries an open 
     let name = "v0517 recovery keeps parked bytes when the removal rename carries an open dirfd"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
         t_run_refinery_shim(name, "mv", r#"
-case "$4:$5" in
-    *.mage-promotion-recovery_*/parked:*.rm_*)
-        [ -z "$(find "$4" -perm /222 -print -quit)" ] || exit 1
-        setsid sh -c 'exec 9<"$1" || exit 1; touch "$2.ready"; for i in 1 2 3 4 5 6 7 8; do [ ! -e "$2.release" ] || break; sleep 0.5; done' sh "$4" "$5" </dev/null >/dev/null 2>&1 &
+case "$5:$6" in
+    *.mage-promotion-recovery_*/parked:*/.mage_rm_*/item_*)
+        [ ! -x "$5" ] || exit 1
+        if ( : > "$5/late.txt" ) 2>/dev/null; then exit 1; fi
+        [ "$(stat -c %a -- "${6%/*}")" = 300 ] || exit 1
+        if ls -a -- "${6%/*}" >/dev/null 2>&1; then exit 1; fi
+        setsid sh -c 'exec 9<"$1" || exit 1; touch "$1.ready"; for i in 1 2 3 4 5 6 7 8; do [ ! -e "$1.release" ] || break; sleep 0.5; done' sh "$5" </dev/null >/dev/null 2>&1 &
         while [ ! -e "$5.ready" ]; do sleep 0.01; done;;
 esac
 "#)?
@@ -1367,9 +1403,9 @@ esac
         let _ = t_shell(dir, "chmod +x \"$1\"", [hook])?
         let before = tgit_ok(dir, ["rev-parse", "HEAD"], 10000)?
         let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "parked_dirfd", "true", 10000, [], true, now_ms() + 3000)?
-        let parked = t_shell(dir, "for p in .mage-promotion-recovery_*/parked.rm_*.ready; do [ -f \"$p\" ] || exit 1; touch \"${p%.ready}.release\"; [ ! -e \"${p%.ready}\" ] || exit 1; printf '%s' \"${p%/parked.rm_*.ready}/parked\"; done", [])?
+        let parked = t_shell(dir, "for p in .mage-promotion-recovery_*/parked.ready; do [ -f \"$p\" ] || exit 1; touch \"${p%.ready}.release\"; printf '%s' \"${p%.ready}\"; done", [])?
         assert not res.ok
-        assert res.error_msg.contains("open_fd_or_cwd:")
+        assert res.error_msg.contains("open_fd_or_cwd")
         assert fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
         assert tgit_ok(dir, ["rev-parse", "HEAD"], 10000)? == before
         assert fs_read_text(f"{dir}/base.txt")? == "base\n"

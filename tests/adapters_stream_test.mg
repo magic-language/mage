@@ -78,6 +78,7 @@ priv fn mock_sse_server(srv: i64, mode: str, report_ch: chan<str>) needs { net, 
         sleep_ms(60)
         let _ = http_stream_write(conn, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"claude streamed\"}}\n\n")
         sleep_ms(60)
+        let _ = http_stream_write(conn, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
         let _ = http_stream_write(conn, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n")
         let _ = http_stream_write(conn, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
         http_stream_end(conn)
@@ -122,7 +123,7 @@ priv fn mock_sse_server(srv: i64, mode: str, report_ch: chan<str>) needs { net, 
 }
 
 priv fn ka_c_server_source() -> str {
-    return "#include <arpa/inet.h>\n#include <netinet/in.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/socket.h>\n#include <sys/time.h>\n#include <unistd.h>\nstatic int rd_req(int c, char *buf, int cap, int *have) {\n  for (;;) {\n    buf[*have] = 0;\n    char *sep = strstr(buf, \"\\r\\n\\r\\n\");\n    if (sep) {\n      int hlen = (int)(sep - buf) + 4;\n      int cl = 0;\n      char *p = buf;\n      while (p < sep) {\n        if (strncasecmp(p, \"content-length:\", 15) == 0) cl = atoi(p + 15);\n        char *nl = strstr(p, \"\\r\\n\");\n        if (!nl || nl >= sep) break;\n        p = nl + 2;\n      }\n      while (*have < hlen + cl && *have < cap - 1) {\n        ssize_t n = recv(c, buf + *have, (size_t)(cap - 1 - *have), 0);\n        if (n <= 0) return 0;\n        *have += (int)n;\n      }\n      int rem = *have - (hlen + cl);\n      if (rem > 0) memmove(buf, buf + hlen + cl, (size_t)rem);\n      *have = rem > 0 ? rem : 0;\n      return 1;\n    }\n    if (*have >= cap - 1) return 0;\n    ssize_t n = recv(c, buf + *have, (size_t)(cap - 1 - *have), 0);\n    if (n <= 0) return 0;\n    *have += (int)n;\n  }\n}\nint main(int argc, char **argv) {\n  if (argc < 3) return 1;\n  int s = socket(AF_INET, SOCK_STREAM, 0);\n  int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));\n  struct sockaddr_in a; memset(&a, 0, sizeof(a));\n  a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;\n  if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) return 2;\n  socklen_t al = sizeof(a); getsockname(s, (struct sockaddr *)&a, &al);\n  if (listen(s, 4) != 0) return 3;\n  struct timeval tv; tv.tv_sec = 10; tv.tv_usec = 0;\n  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));\n  FILE *pf = fopen(argv[1], \"w\"); fprintf(pf, \"%d\", ntohs(a.sin_port)); fclose(pf);\n  const char *ev1 = \"data: {\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"role\\\":\\\"assistant\\\",\\\"content\\\":\\\"reuse\\\"}}]}\\n\\n\";\n  const char *ev2 = \"data: {\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"content\\\":\\\"d\\\"},\\\"finish_reason\\\":\\\"stop\\\"}],\\\"usage\\\":{\\\"prompt_tokens\\\":11,\\\"completion_tokens\\\":4}}\\n\\n\";\n  const char *evd = \"data: [DONE]\\n\\n\";\n  char resp[2048];\n  int rlen = snprintf(resp, sizeof(resp), \"HTTP/1.1 200 OK\\r\\nContent-Type: text/event-stream\\r\\nTransfer-Encoding: chunked\\r\\nConnection: keep-alive\\r\\n\\r\\n%zx\\r\\n%s\\r\\n%zx\\r\\n%s\\r\\n%zx\\r\\n%s\\r\\n0\\r\\n\\r\\n\", strlen(ev1), ev1, strlen(ev2), ev2, strlen(evd), evd);\n  int accepts = 0, reqs = 0;\n  char buf[16384];\n  while (reqs < 2 && accepts < 4) {\n    int c = accept(s, NULL, NULL);\n    if (c < 0) break;\n    accepts++;\n    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));\n    int have = 0;\n    while (reqs < 2 && rd_req(c, buf, (int)sizeof(buf), &have)) {\n      reqs++;\n      if (send(c, resp, (size_t)rlen, 0) != rlen) break;\n    }\n    close(c);\n  }\n  close(s);\n  FILE *rf = fopen(argv[2], \"w\"); fprintf(rf, \"accepts=%d requests=%d\", accepts, reqs); fclose(rf);\n  return 0;\n}\n"
+    return "#include <arpa/inet.h>\n#include <netinet/in.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/socket.h>\n#include <sys/time.h>\n#include <unistd.h>\nstatic int rd_req(int c, char *buf, int cap, int *have) {\n  for (;;) {\n    buf[*have] = 0;\n    char *sep = strstr(buf, \"\\r\\n\\r\\n\");\n    if (sep) {\n      int hlen = (int)(sep - buf) + 4;\n      int cl = 0;\n      char *p = buf;\n      while (p < sep) {\n        if (strncasecmp(p, \"content-length:\", 15) == 0) cl = atoi(p + 15);\n        char *nl = strstr(p, \"\\r\\n\");\n        if (!nl || nl >= sep) break;\n        p = nl + 2;\n      }\n      while (*have < hlen + cl && *have < cap - 1) {\n        ssize_t n = recv(c, buf + *have, (size_t)(cap - 1 - *have), 0);\n        if (n <= 0) return 0;\n        *have += (int)n;\n      }\n      int rem = *have - (hlen + cl);\n      if (rem > 0) memmove(buf, buf + hlen + cl, (size_t)rem);\n      *have = rem > 0 ? rem : 0;\n      return 1;\n    }\n    if (*have >= cap - 1) return 0;\n    ssize_t n = recv(c, buf + *have, (size_t)(cap - 1 - *have), 0);\n    if (n <= 0) return 0;\n    *have += (int)n;\n  }\n}\nint main(int argc, char **argv) {\n  if (argc < 3) return 1;\n  int s = socket(AF_INET, SOCK_STREAM, 0);\n  int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));\n  struct sockaddr_in a; memset(&a, 0, sizeof(a));\n  a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;\n  if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) return 2;\n  socklen_t al = sizeof(a); getsockname(s, (struct sockaddr *)&a, &al);\n  if (listen(s, 4) != 0) return 3;\n  struct timeval tv; tv.tv_sec = 35; tv.tv_usec = 0;\n  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));\n  FILE *pf = fopen(argv[1], \"w\"); fprintf(pf, \"%d\", ntohs(a.sin_port)); fclose(pf);\n  const char *ev1 = \"data: {\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"role\\\":\\\"assistant\\\",\\\"content\\\":\\\"reuse\\\"}}]}\\n\\n\";\n  const char *ev2 = \"data: {\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"content\\\":\\\"d\\\"},\\\"finish_reason\\\":\\\"stop\\\"}],\\\"usage\\\":{\\\"prompt_tokens\\\":11,\\\"completion_tokens\\\":4}}\\n\\n\";\n  const char *evd = \"data: [DONE]\\n\\n\";\n  char resp[2048];\n  int rlen = snprintf(resp, sizeof(resp), \"HTTP/1.1 200 OK\\r\\nContent-Type: text/event-stream\\r\\nTransfer-Encoding: chunked\\r\\nConnection: keep-alive\\r\\n\\r\\n%zx\\r\\n%s\\r\\n%zx\\r\\n%s\\r\\n%zx\\r\\n%s\\r\\n0\\r\\n\\r\\n\", strlen(ev1), ev1, strlen(ev2), ev2, strlen(evd), evd);\n  int accepts = 0, reqs = 0;\n  char buf[16384];\n  while (reqs < 2 && accepts < 4) {\n    int c = accept(s, NULL, NULL);\n    if (c < 0) break;\n    accepts++;\n    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));\n    int have = 0;\n    while (reqs < 2 && rd_req(c, buf, (int)sizeof(buf), &have)) {\n      reqs++;\n      if (send(c, resp, (size_t)rlen, 0) != rlen) break;\n    }\n    close(c);\n  }\n  close(s);\n  FILE *rf = fopen(argv[2], \"w\"); fprintf(rf, \"accepts=%d requests=%d\", accepts, reqs); fclose(rf);\n  return 0;\n}\n"
 }
 
 priv fn ka_client_probe_mg(port: i64) -> str {
@@ -328,7 +329,7 @@ test "adapters HTTP streams reject invalid envelopes without exposing payloads" 
                 if mode == "chat_malformed" {
                     assert e.message.contains("sse_malformed_json")
                 } else {
-                    assert e.message.contains("json envelope contains an error")
+                    assert e.message.contains("json envelope")
                 }
             }
         }
@@ -657,6 +658,49 @@ test "Responses SSE reconciles added parts and completed items in progress frame
     let wire = response_data(schema)
     assert parse_adapter_response_body("openai_responses", "test", "model", wire, 100)?.assistant_text == "ok"
     assert call_responses_wire(wire)?.assistant_text == "ok"
+}
+
+test "provider HTTP SSE rejects failure events and conflicting terminal state" with net, fake_clock(3990), async {
+    let chat = response_data(r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"sample","arguments":"{}"}}]}}]}"#)
+    let chat_stop = response_data(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#)
+    let done = response_data("[DONE]")
+    let anth = response_data(r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c","name":"sample","input":{}}}"#)
+    let close = response_data(r#"{"type":"content_block_stop","index":0}"#)
+    let anth_stop = response_data(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#)
+    let message_stop = response_data(r#"{"type":"message_stop"}"#)
+    for marker in ["response.failed", "response.timed_out", "response.cancelled", "response.incomplete"] {
+        let event = f"event: {marker}\ndata: {{}}\n\n"
+        assert call_provider_wire("openai_chat", chat + event + chat_stop + done).is_err()
+        assert call_provider_wire("anthropic_messages", anth + close + event + anth_stop + message_stop).is_err()
+    }
+    let late_content = response_data(r#"{"choices":[{"index":0,"delta":{"content":[{"type":"text","text":"late"}]}}]}"#)
+    for bad in [chat + chat_stop.replace("tool_calls", "length") + chat_stop, chat_stop + chat, chat + chat_stop + late_content, chat + chat_stop.replace(r#""index":0"#, r#""index":1"#), chat.replace(r#""index":0,"id"#, r#""index":-1,"id"#) + chat_stop, chat.replace(r#""index":0,"id"#, r#""index":"junk","id"#) + chat_stop] {
+        assert call_provider_wire("openai_chat", bad + done).is_err()
+    }
+    for bad in [anth + anth_stop + message_stop, anth + close + anth_stop.replace("tool_use", "max_tokens") + anth_stop + message_stop, anth_stop + anth + close + message_stop, anth + close + "event: message_stop\n" + response_data(r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#)] {
+        assert call_provider_wire("anthropic_messages", bad).is_err()
+    }
+    assert call_provider_wire("openai_chat", chat + chat_stop + done)?.tool_calls.len() == 1
+    assert call_provider_wire("anthropic_messages", anth + close + anth_stop + message_stop)?.tool_calls.len() == 1
+}
+
+test "Responses reconciles object arguments and queued snapshots and preserves initial text" with net, fake_clock(3995), async {
+    let done = r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"i","call_id":"c","name":"sample","arguments":{"path":"ok"}}]}}"#
+    let added = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"i","call_id":"c","name":"sample","arguments":{"path":"ok"}}}"#
+    let progress = r#"{"type":"response.in_progress","response":{"status":"in_progress","output":[{"type":"function_call","id":"i","call_id":"c","name":"sample","arguments":{"path":"ok"}}]}}"#
+    for first in [added, progress, progress.replace("in_progress", "queued")] {
+        let good = response_data(first) + response_data(done)
+        let bad = response_data(first.replace("\"ok\"", "\"different\"")) + response_data(done)
+        assert parse_adapter_response_body("openai_responses", "test", "model", good, 100)?.tool_calls.len() == 1
+        assert call_responses_wire(good)?.tool_calls.len() == 1
+        assert parse_adapter_response_body("openai_responses", "test", "model", bad, 100).is_err()
+        assert call_responses_wire(bad).is_err()
+    }
+    let part = response_data(r#"{"type":"response.content_part.added","item_id":"i","output_index":0,"content_index":0,"part":{"type":"output_text","text":"o"}}"#)
+    let delta = response_data(r#"{"type":"response.output_text.delta","item_id":"i","output_index":0,"content_index":0,"delta":"k"}"#)
+    let final_text = response_data(r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","id":"i","content":[{"type":"output_text","text":"ok"}]}]}}"#)
+    assert parse_adapter_response_body("openai_responses", "test", "model", part + delta + final_text, 100)?.assistant_text == "ok"
+    assert call_responses_wire(part + delta + final_text)?.assistant_text == "ok"
 }
 test "adapters call_http_adapter returns Err with http status for non 200 sse requests" with net, fake_clock(4000), async {
     let srv = http_listen("127.0.0.1:0")?

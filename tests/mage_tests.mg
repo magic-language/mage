@@ -331,6 +331,25 @@ test "P1 G5 only 429/503/529 are confirmed_pre_gen while ambiguous 5xx stay unco
     assert g599.kind == "retryable_server" and not g599.confirmed_pre_gen
 }
 
+test "Legacy provider parsers reject failure markers before exposing tool calls" {
+    let chat = r#"{"error":null,"choices":[{"message":{"tool_calls":[{"id":"c","function":{"name":"sample","arguments":{}}}]},"finish_reason":"tool_calls"}]}"#
+    let anth = r#"{"error":null,"content":[{"type":"tool_use","id":"c","name":"sample","input":{}}],"stop_reason":"tool_use"}"#
+    assert parse_openai_response(chat)?.tool_calls.len() == 1
+    assert parse_anthropic_response(anth)?.tool_calls.len() == 1
+    for kind in ["response.failed", "response.timed_out", "response.in_progress", "response.queued"] {
+        let marker = f"\"type\":\"{kind}\""
+        assert parse_openai_response(chat.replace("\"error\":null", marker)).is_err()
+        assert parse_anthropic_response(anth.replace("\"error\":null", marker)).is_err()
+    }
+    for marker in [r#""error":false"#, r#""response":{"ok":false}"#, r#""response":{"error":{}}"#] {
+        assert parse_openai_response(chat.replace("\"error\":null", marker)).is_err()
+        assert parse_anthropic_response(anth.replace("\"error\":null", marker)).is_err()
+    }
+    let mut cs = openai_stream_acc_new()
+    let mut as = anthropic_stream_acc_new()
+    assert openai_stream_acc_feed_event(mut cs, "response.timed_out", "{}").is_err()
+    assert anthropic_stream_acc_feed(mut as, "response.failed", "{}").is_err()
+}
 test "OpenAI SSE streaming parser enforces terminal marker, rejects malformed/error/truncated chunks" {
     let mut acc = openai_stream_acc_new()
     let c1 = r#"{"provider":"DeepSeek","choices":[{"index":0,"delta":{"role":"assistant","content":"Checking "}}]}"#
@@ -388,6 +407,8 @@ test "Anthropic SSE streaming parser reassembles blocks and rejects truncated/er
     assert anthropic_stream_acc_feed(mut acc, "content_block_delta", e3)?
     assert anthropic_stream_acc_feed(mut acc, "content_block_start", e4)?
     assert anthropic_stream_acc_feed(mut acc, "content_block_delta", e5)?
+    assert not anthropic_stream_acc_feed(mut acc, "content_block_stop", r#"{"index":0}"#)?
+    assert not anthropic_stream_acc_feed(mut acc, "content_block_stop", r#"{"index":1}"#)?
     assert not anthropic_stream_acc_feed(mut acc, "message_delta", e6)?
     assert not anthropic_stream_acc_feed(mut acc, "message_stop", e7)?
 

@@ -56,6 +56,7 @@ struct OpenAiStreamAcc {
     stop_reason: str
     saw_done: bool
     saw_finish_reason: bool
+    choice_index: i64
     provider_name: str
     input_tokens: i64
     output_tokens: i64
@@ -542,6 +543,7 @@ fn openai_stream_acc_new() -> OpenAiStreamAcc {
         stop_reason: "",
         saw_done: false,
         saw_finish_reason: false,
+        choice_index: -1,
         provider_name: "",
         input_tokens: 0,
         output_tokens: 0,
@@ -660,6 +662,74 @@ fn parse_reported_cost_micro_usd(usage_json: str) -> i64 {
     return total
 }
 
+fn provider_failure_event(event_name: str) -> bool {
+    let kind = event_name.trim().to_lower()
+    for failure in ["failed", "failure", "error", "incomplete", "cancelled", "canceled", "aborted", "timed_out", "timeout", "expired", "denied", "refused", "rejected"] {
+        if kind == failure or kind.ends_with("." + failure) { return true }
+    }
+    return false
+}
+
+fn provider_progress_event(kind: str) -> bool {
+    return (kind.starts_with("response.") or kind.starts_with("turn.") or kind.starts_with("item.") or kind.starts_with("tool.") or kind.starts_with("step.") or kind.starts_with("output.")) and (kind.ends_with(".in_progress") or kind.ends_with(".queued"))
+}
+
+fn terminal_provider_status(status: str) -> bool {
+    return status == "completed" or status == "complete" or status == "succeeded" or status == "success" or status == "ok" or status == "done" or status == "finished"
+}
+
+fn provider_failure_field(key: str, token: str) -> bool {
+    return (key == "error" and token != "null") or (key == "is_error" and token == "true") or ((key == "ok" or key == "success") and token == "false")
+}
+
+fn provider_tool_data(obj: str, key: str, context: str) -> bool {
+    let kind = json_get_str(obj, "type").unwrap_or("")
+    if key == "partial_json" { return kind == "input_json_delta" }
+    if key != "input" and key != "arguments" { return false }
+    if json_get_str(obj, "name").unwrap_or("").trim() == "" { return false }
+    return (key == "input" and kind == "tool_use") or (key == "arguments" and (kind == "function_call" or context == "chat_function"))
+}
+
+fn provider_child_context(context: str, key: str) -> str {
+    if key == "" { return context }
+    if key == "choices" { return "chat_choice" }
+    if context == "chat_choice" and (key == "message" or key == "delta") { return "chat_message" }
+    if context == "chat_message" and key == "tool_calls" { return "chat_call" }
+    if context == "chat_call" and key == "function" { return "chat_function" }
+    return ""
+}
+
+fn provider_index(obj: str, key: str, fallback: i64) -> Result<i64, str> {
+    let raw = json_get_raw(obj, key).unwrap_or("")
+    if raw == "" { return Ok(fallback) }
+    let index = raw.parse_i64().unwrap_or(-1)
+    if index < 0 { return Err(f"provider: invalid {key}") }
+    return Ok(index)
+}
+
+fn validate_chat_choices(choices: [str]) -> Result<void, str> {
+    for choice in choices {
+        if not choice.starts_with("{") { return Err("provider: invalid chat choice") }
+        let _ = provider_index(choice, "index", 0)?
+        let _ = provider_stop_reason(choice, "finish_reason", "", false)?
+        for key in ["message", "delta"] {
+            let msg = json_get_raw(choice, key).unwrap_or("{}")
+            let refusal = json_get_raw(msg, "refusal").unwrap_or("null")
+            if refusal != "null" and json_parse_str(refusal).unwrap_or("refusal") != "" {
+                return Err("provider: chat refusal")
+            }
+            let calls = json_get_raw(msg, "tool_calls").unwrap_or("null")
+            if calls != "null" {
+                for call in json_array_items(calls)? {
+                    if not call.starts_with("{") { return Err("provider: invalid chat tool call") }
+                    let _ = provider_index(call, "index", 0)?
+                }
+            }
+        }
+    }
+    return Ok()
+}
+
 fn provider_stop_reason(obj: str, key: str, fallback: str, anthropic: bool) -> Result<str, str> {
     let raw = json_get_raw(obj, key).unwrap_or("null")
     if raw == "null" { return Ok(fallback) }
@@ -667,31 +737,121 @@ fn provider_stop_reason(obj: str, key: str, fallback: str, anthropic: bool) -> R
     let common = reason == "" or reason == "end_turn" or reason == "tool_use" or reason == "length" or reason == "max_tokens"
     let allowed = if anthropic { reason == "stop_sequence" or reason == "pause_turn" } else { reason == "stop" or reason == "tool_calls" or reason == "function_call" }
     if not common and not allowed { return Err(f"provider: invalid {key}: {reason}") }
-    return Ok(if reason == "max_tokens" { "length" } else { reason })
+    return Ok(reason)
 }
 
+fn envelope_json_ws(body: str, start: i64) -> i64 {
+    let mut pos = start
+    while pos < body.len() {
+        let b = body.byte_at(pos)
+        if b != 32 and b != 9 and b != 10 and b != 13 { break }
+        pos += 1
+    }
+    return pos
+}
+
+fn envelope_json_scalar_end(body: str, start: i64) -> i64 {
+    let mut pos = start
+    if body.byte_at(pos) == 34 {
+        pos += 1
+        while pos < body.len() {
+            let b = body.byte_at(pos)
+            pos += 1
+            if b == 34 { break }
+            if b == 92 { pos += 1 }
+        }
+    } else {
+        while pos < body.len() {
+            let b = body.byte_at(pos)
+            if b == 44 or b == 93 or b == 125 or b == 32 or b == 9 or b == 10 or b == 13 { break }
+            pos += 1
+        }
+    }
+    return pos
+}
+
+fn envelope_json_end(body: str, start: i64) -> i64 {
+    if body.byte_at(start) != 123 and body.byte_at(start) != 91 {
+        return envelope_json_scalar_end(body, start)
+    }
+    let mut nesting = 1
+    let mut pos = start + 1
+    while nesting > 0 and pos < body.len() {
+        let b = body.byte_at(pos)
+        if b == 34 {
+            pos = envelope_json_scalar_end(body, pos)
+        } else {
+            if b == 123 or b == 91 { nesting += 1 }
+            if b == 125 or b == 93 { nesting -= 1 }
+            pos += 1
+        }
+    }
+    return pos
+}
+
+priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bool, context: str) -> Result<i64, str> {
+    let first = body.byte_at(start)
+    if first != 123 and first != 91 { return Ok(envelope_json_scalar_end(body, start)) }
+    if depth >= 16 { return Err("provider: json envelope exceeds nesting limit") }
+    let close = if first == 123 { 125 } else { 93 }
+    let mut pos = envelope_json_ws(body, start + 1)
+    let mut seen: [str] = []
+    while body.byte_at(pos) != close {
+        let mut key = ""
+        if first == 123 {
+            let key_end = envelope_json_scalar_end(body, pos)
+            key = json_parse_str(body[pos..key_end])?
+            if seen.contains(key) { return Err("provider: duplicate json envelope field") }
+            seen.push(key)
+            pos = envelope_json_ws(body, envelope_json_ws(body, key_end) + 1)
+        }
+        let opaque = (key == "arguments" or key == "input" or key == "partial_json") and provider_tool_data(body[start..envelope_json_end(body, start)], key, context)
+        let next_context = if first == 91 { context } else { provider_child_context(context, key) }
+        let end = if opaque { envelope_json_end(body, pos) } else { validate_provider_value(body, pos, depth + 1, streaming, next_context)? }
+        let token = body[pos..end]
+        if provider_failure_field(key, token) { return Err("provider: json envelope contains a failure marker") }
+        if key == "type" {
+            let kind = json_parse_str(token).unwrap_or("").trim().to_lower()
+            if provider_failure_event(kind) or (not streaming and provider_progress_event(kind)) {
+                return Err("provider: json envelope contains an error or non-completion type")
+            }
+        }
+        if key == "status" {
+            let status = json_parse_str(token)?.trim().to_lower()
+            if status != "" and not terminal_provider_status(status) and not (streaming and (status == "in_progress" or status == "queued")) {
+                return Err("provider: json envelope status indicates failure or non-completion")
+            }
+        }
+        pos = envelope_json_ws(body, end)
+        if body.byte_at(pos) == 44 { pos = envelope_json_ws(body, pos + 1) }
+    }
+    return Ok(pos + 1)
+}
+
+fn validate_provider_envelope(body: str, streaming: bool) -> Result<void, str> {
+    let trimmed = body.trim()
+    if not trimmed.starts_with("{") or not json_valid(trimmed) {
+        return Err(if streaming { "sse_malformed_json" } else { "provider: invalid json envelope" })
+    }
+    let _ = validate_provider_value(trimmed, 0, 0, streaming, "")?
+    return Ok()
+}
 fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bool, str> {
+    return openai_stream_acc_feed_event(mut acc, "", data_json)
+}
+
+fn openai_stream_acc_feed_event(mut acc: OpenAiStreamAcc, event_name: str, data_json: str) -> Result<bool, str> {
+    if provider_failure_event(event_name) { return Err("sse_provider_error") }
     let trimmed = data_json.trim()
-    if trimmed == "" {
-        return Ok(false)
+    if trimmed == "" { return Ok(false) }
+    if acc.saw_done {
+        return Err(if trimmed == "[DONE]" { "sse_duplicate_done" } else { "sse_activity_after_completion" })
     }
     if trimmed == "[DONE]" {
         acc.saw_done = true
         return Ok(false)
     }
-    if not json_valid(trimmed) {
-        let clip = if trimmed.len() > 200 { trimmed[..200] } else { trimmed }
-        return Err(f"sse_malformed_json: {clip}")
-    }
-    match json_get_raw(trimmed, "error") {
-        Ok(err_raw) {
-            if err_raw != "null" and err_raw != "" {
-                let clip = if err_raw.len() > 240 { err_raw[..240] } else { err_raw }
-                return Err(f"sse_provider_error: {clip}")
-            }
-        }
-        Err(_) {}
-    }
+    validate_provider_envelope(trimmed, true)?
     match json_get_str(trimmed, "provider") {
         Ok(p) {
             if p != "" {
@@ -735,9 +895,25 @@ fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bo
         Ok(choices_raw) {
             match json_array_items(choices_raw) {
                 Ok(choices) {
+                    validate_chat_choices(choices)?
+                    if choices.len() > 1 { return Err("sse_multiple_chat_choices") }
                     if choices.len() > 0 {
                         let c0 = choices[0]
+                        let index = provider_index(c0, "index", 0)?
+                        if acc.choice_index >= 0 and acc.choice_index != index { return Err("sse_conflicting_choice_index") }
+                        acc.choice_index = index
                         let fr = provider_stop_reason(c0, "finish_reason", "", false)?
+                        if acc.saw_finish_reason {
+                            if fr != "" and fr != acc.stop_reason { return Err("sse_conflicting_finish_reason") }
+                            for key in ["delta", "message"] {
+                                let msg = json_get_raw(c0, key).unwrap_or("{}")
+                                let calls = json_get_raw(msg, "tool_calls").unwrap_or("null")
+                                let content = json_get_raw(msg, "content").unwrap_or("null")
+                                if (calls != "null" and json_array_items(calls)?.len() > 0) or (content != "null" and content != "[]" and json_parse_str(content).unwrap_or("content") != "") {
+                                    return Err("sse_activity_after_finish_reason")
+                                }
+                            }
+                        }
                         if fr != "" {
                             acc.stop_reason = fr
                             acc.saw_finish_reason = true
@@ -806,10 +982,7 @@ fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bo
                                         match json_array_items(tcs_raw) {
                                             Ok(tcs) {
                                                 for tc in tcs {
-                                                    let idx = match json_get_i64(tc, "index") {
-                                                        Ok(v) => if v >= 0 { v } else { 0 }
-                                                        Err(_) => 0
-                                                    }
+                                                    let idx = provider_index(tc, "index", 0)?
                                                     while acc.tc_ids.len() <= idx {
                                                         acc.tc_ids.push("")
                                                         acc.tc_names.push("")
@@ -936,7 +1109,7 @@ fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, 
         }
         i += 1
     }
-    let mut eff_stop = acc.stop_reason
+    let mut eff_stop = if acc.stop_reason == "max_tokens" { "length" } else { acc.stop_reason }
     let mut eff_text = text
     if truncated_tc {
         calls = []
@@ -1015,39 +1188,32 @@ fn anthropic_stream_acc_new() -> AnthropicStreamAcc {
 }
 
 fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_json: str) -> Result<bool, str> {
-    if ev_name == "error" {
-        let clip = if data_json.len() > 240 { data_json[..240] } else { data_json }
-        return Err(f"sse_provider_error: {clip}")
-    }
+    let event = ev_name.trim()
+    if provider_failure_event(event) { return Err("sse_provider_error") }
     let trimmed = data_json.trim()
-    if trimmed == "" {
-        if ev_name == "message_stop" {
-            acc.saw_message_stop = true
+    if trimmed == "" and event != "message_stop" { return Ok(false) }
+    if acc.saw_message_stop { return Err("sse_activity_after_completion") }
+    let body = if trimmed == "" { "{}" } else { trimmed }
+    validate_provider_envelope(body, true)?
+    let raw_kind = json_get_raw(body, "type").unwrap_or("\"\"")
+    let data_kind = json_parse_str(raw_kind)?
+    if event != "" and event != "message" and data_kind != "" and event != data_kind {
+        return Err("sse_conflicting_anthropic_event_type")
+    }
+    let kind = if data_kind == "" { event } else { data_kind }
+    if acc.saw_stop_reason and (kind == "content_block_start" or kind == "content_block_delta" or kind == "message_start") {
+        return Err("sse_activity_after_stop_reason")
+    }
+    let reason_obj = if kind == "message_start" { json_get_raw(body, "message").unwrap_or("{}") } else if kind == "message_delta" { json_get_raw(body, "delta").unwrap_or("{}") } else { "{}" }
+    for obj in [body, reason_obj] {
+        let reason = provider_stop_reason(obj, "stop_reason", "", true)?
+        if reason != "" {
+            if acc.saw_stop_reason and acc.stop_reason != reason { return Err("sse_conflicting_stop_reason") }
+            acc.stop_reason = reason
+            acc.saw_stop_reason = true
         }
-        return Ok(false)
     }
-    if not json_valid(trimmed) {
-        let clip = if trimmed.len() > 200 { trimmed[..200] } else { trimmed }
-        return Err(f"sse_malformed_json: {clip}")
-    }
-    match json_get_raw(trimmed, "error") {
-        Ok(err_raw) {
-            if err_raw != "null" and err_raw != "" {
-                let clip = if err_raw.len() > 240 { err_raw[..240] } else { err_raw }
-                return Err(f"sse_provider_error: {clip}")
-            }
-        }
-        Err(_) {}
-    }
-    let kind = match json_get_str(trimmed, "type") {
-        Ok(k) => k
-        Err(_) => ev_name
-    }
-    if kind == "error" {
-        let clip = if trimmed.len() > 240 { trimmed[..240] } else { trimmed }
-        return Err(f"sse_provider_error: {clip}")
-    }
-    if kind == "message_stop" or ev_name == "message_stop" {
+    if kind == "message_stop" {
         acc.saw_message_stop = true
         return Ok(false)
     }
@@ -1187,16 +1353,6 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
         return Ok(false)
     }
     if kind == "message_delta" {
-        match json_get_raw(trimmed, "delta") {
-            Ok(d) {
-                let sr = provider_stop_reason(d, "stop_reason", "", true)?
-                if sr != "" {
-                    acc.stop_reason = sr
-                    acc.saw_stop_reason = true
-                }
-            }
-            Err(_) {}
-        }
         match json_get_raw(trimmed, "usage") {
             Ok(u) {
                 match json_get_i64(u, "output_tokens") {
@@ -1214,6 +1370,9 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
 fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms: i64, total_ms: i64) -> Result<ProviderResponse, str> {
     if not acc.saw_message_stop and not acc.saw_stop_reason {
         return Err("sse_incomplete: anthropic stream ended without message_stop or stop_reason")
+    }
+    for i in range(0, acc.block_types.len()) {
+        if acc.block_types[i] != "" and not acc.block_closed[i] { return Err("sse_incomplete: unclosed anthropic content block") }
     }
     let nblocks = acc.block_types.len()
     let mut grouped: Map<i64, [str]> = {}
@@ -1366,17 +1525,7 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
 }
 
 fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
-    if not json_valid(body) {
-        return Err("provider: invalid json response")
-    }
-    match json_get_raw(body, "error") {
-        Ok(err_raw) {
-            if err_raw != "null" and err_raw != "" {
-                return Err(f"provider_error: {err_raw}")
-            }
-        }
-        Err(_) {}
-    }
+    validate_provider_envelope(body, false)?
     let stop_reason = provider_stop_reason(body, "stop_reason", "end_turn", true)?
     let raw_content = json_get_raw(body, "content")?
     let blocks = json_array_items(raw_content)?
@@ -1478,17 +1627,7 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
 }
 
 fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
-    if not json_valid(body) {
-        return Err("provider: invalid openai json response")
-    }
-    match json_get_raw(body, "error") {
-        Ok(err_raw) {
-            if err_raw != "null" and err_raw != "" {
-                return Err(f"provider_error: {err_raw}")
-            }
-        }
-        Err(_) {}
-    }
+    validate_provider_envelope(body, false)?
     let prov = match json_get_str(body, "provider") {
         Ok(p) => p
         Err(_) => ""
@@ -1498,6 +1637,7 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
     if choices.len() == 0 {
         return Err("provider: empty choices")
     }
+    validate_chat_choices(choices)?
     let choice0 = choices[0]
     let stop_reason = provider_stop_reason(choice0, "finish_reason", "stop", false)?
     let msg = json_get_raw(choice0, "message")?
@@ -1704,22 +1844,8 @@ priv fn execute_provider_http(
                 match maybe_ev {
                     None => break
                     Some(ev) {
-                        if ev.event == "error" {
-                            let ev_prov = if acc.provider_name != "" { acc.provider_name } else { extract_error_provider_name(ev.data) }
-                            return Err(ProviderError(
-                                kind: stream_error_kind(first_token_ms >= 0),
-                                http_status: stream.status,
-                                retry_after_ms: 0,
-                                confirmed_pre_gen: false,
-                                request_bytes: req_bytes,
-                                start_ms: t0,
-                                end_ms: now_ms(),
-                                provider_name: ev_prov,
-                                message: f"sse_event_error: {ev.data}"
-                            ))
-                        }
                         let d = ev.data.trim()
-                        match openai_stream_acc_feed(mut acc, d) {
+                        match openai_stream_acc_feed_event(mut acc, ev.event, d) {
                             Err(feed_err) {
                                 let ev_prov = if acc.provider_name != "" { acc.provider_name } else { extract_error_provider_name(d) }
                                 return Err(ProviderError(
@@ -1740,22 +1866,10 @@ priv fn execute_provider_http(
                                 }
                             }
                         }
-                        if acc.saw_done {
-                            break
-                        }
                     }
                 }
             }
             let end_ms = now_ms()
-            let mut dr_tries: i64 = 0
-            while dr_tries < 4 {
-                let drem = min(max(deadline_ms - now_ms(), 1), 300)
-                match stream.read_chunk(4096, drem) {
-                    Ok(b) { if b.len() == 0 { break } }
-                    Err(_) => break
-                }
-                dr_tries += 1
-            }
             let total_ms = max(end_ms - t0, 1)
             let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
             let decode_ms = if first_token_ms >= 0 { max(end_ms - first_token_ms, 1) } else { 1 }
@@ -1830,22 +1944,10 @@ priv fn execute_provider_http(
                                 }
                             }
                         }
-                        if acc.saw_message_stop {
-                            break
-                        }
                     }
                 }
             }
             let end_ms = now_ms()
-            let mut dr_tries: i64 = 0
-            while dr_tries < 4 {
-                let drem = min(max(deadline_ms - now_ms(), 1), 300)
-                match stream.read_chunk(4096, drem) {
-                    Ok(b) { if b.len() == 0 { break } }
-                    Err(_) => break
-                }
-                dr_tries += 1
-            }
             let total_ms = max(end_ms - t0, 1)
             let ttft_ms = if first_token_ms >= 0 { max(first_token_ms - t0, 0) } else { total_ms }
             let decode_ms = if first_token_ms >= 0 { max(end_ms - first_token_ms, 1) } else { 1 }

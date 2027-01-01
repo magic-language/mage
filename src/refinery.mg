@@ -825,63 +825,34 @@ priv fn rf_recover_staged_paths(cwd: str, scratch: str, paths: [str], before: [s
 }
 
 priv fn rf_cleanup_parked_files(cwd: str, scratch: str, parked: str, paths: [str], before: [str], was_added: [bool], deadline: i64) -> Result<void, str> needs { clock, exec, rand } {
-    match rf_command_deadline("find", [parked, "-depth", "(", "-type", "f", "-o", "-type", "d", ")", "-exec", "chmod", "a-w", "--", "{}", "+"], cwd, "", deadline) {
-        Ok(_) {}
-        Err(e) {
-            let _ = rf_restore_file_writes(cwd, parked)
-            return Err(e)
-        }
-    }
-    match rf_check_open_paths(scratch, deadline) {
-        Ok(_) {}
-        Err(e) {
-            let _ = rf_restore_file_writes(cwd, parked)
-            return Err(e)
-        }
-    }
-    match rf_verify_parked_files(cwd, parked, paths, before, was_added, deadline) {
-        Ok(_) {}
-        Err(e) {
-            let _ = rf_restore_file_writes(cwd, parked)
-            return Err(e)
-        }
-    }
-    match rf_check_open_paths(scratch, deadline) {
-        Ok(_) {}
-        Err(e) {
-            let _ = rf_restore_file_writes(cwd, parked)
-            return Err(e)
-        }
-    }
-    match rf_verify_parked_files(cwd, parked, paths, before, was_added, deadline) {
-        Ok(_) {}
-        Err(e) {
-            let _ = rf_restore_file_writes(cwd, parked)
-            return Err(e)
-        }
-    }
-    let parked_rm = f"{parked}.rm_{rand_u64()}"
-    let renamed = rf_command_deadline("sh", ["-c", "[ ! -e \"$2\" ] && [ ! -L \"$2\" ] && mv --no-copy -nT -- \"$1\" \"$2\" && [ ! -e \"$1\" ] && [ ! -L \"$1\" ]", "sh", parked, parked_rm], cwd, "", deadline)
-    let removed = match renamed {
-        Ok(_) => rf_remove_parked_files(cwd, parked_rm, deadline)
-        Err(e) => Err(e)
-    }
+    let vault = f"{scratch}/.mage_rm_{rand_u64()}"
+    let item = f"{vault}/item_{rand_u64()}"
+    let removed = rf_check_and_remove_parked(cwd, scratch, parked, vault, item, paths, before, was_added, deadline)
     match removed {
         Ok(_) { return Ok() }
         Err(e) {
-            let vars: Map<str, str> = {}
-            let _ = rf_restore_file_writes(cwd, parked_rm)
-            let _ = exec_run_ex("mv", ["--no-copy", "-nT", "--", parked_rm, parked], cwd, vars, "", 1000)
-            let _ = rf_restore_file_writes(cwd, parked)
-            return Err(e)
+            if e != "quarantine_vault_create_failed" {
+                match rf_recover_cleanup_vault(cwd, vault, item, parked) {
+                    Ok(_) {}
+                    Err(restore) { return Err(f"{e}; {restore}; check {item}") }
+                }
+            }
+            match rf_restore_file_writes(cwd, parked) {
+                Ok(_) { return Err(e) }
+                Err(restore) { return Err(f"{e}; {restore}") }
+            }
         }
     }
 }
 
-priv fn rf_remove_parked_files(cwd: str, parked_rm: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
-    rf_check_open_paths(parked_rm, deadline)?
-    let _ = rf_command_deadline("sh", ["-c", "find \"$1\" -type d -exec chmod u+w -- {} + && rm -rf -- \"$1\" && [ ! -e \"$1\" ] && [ ! -L \"$1\" ]", "sh", parked_rm], cwd, "", deadline)?
-    return Ok()
+priv fn rf_check_and_remove_parked(cwd: str, scratch: str, parked: str, vault: str, item: str, paths: [str], before: [str], was_added: [bool], deadline: i64) -> Result<void, str> needs { clock, exec } {
+    let _ = rf_command_deadline("find", [parked, "-depth", "(", "-type", "f", "-o", "-type", "d", ")", "-exec", "chmod", "a-w", "--", "{}", "+"], cwd, "", deadline)?
+    rf_check_open_paths(scratch, deadline)?
+    rf_verify_parked_files(cwd, parked, paths, before, was_added, deadline)?
+    rf_check_open_paths(scratch, deadline)?
+    rf_verify_parked_files(cwd, parked, paths, before, was_added, deadline)?
+    rf_cleanup_vault_step(cwd, rf_stage_cleanup_vault_script(), [parked, vault, item], deadline)?
+    return rf_cleanup_vault_step(cwd, rf_remove_in_vault_script(), [vault, item, rf_open_paths_script()], deadline)
 }
 
 priv fn rf_verify_parked_files(cwd: str, parked: str, paths: [str], before: [str], was_added: [bool], deadline: i64) -> Result<void, str> needs { clock, exec } {
@@ -954,7 +925,7 @@ priv fn rf_run_promotion(cwd: str, args: [str], hard_deadline_ms: i64) -> Result
             return Ok((true, -1, "", ""))
         }
     }
-    let term_at = max(1, budget - min(600, max(150, budget / 3)))
+    let term_at = max(1, budget - min(1200, max(150, budget / 3)))
     let mut wrapped = ["-k", "0.1s", f"{term_at}e-3s", "git"]
     for arg in args {
         wrapped.push(arg)
@@ -1243,7 +1214,7 @@ priv fn rf_command_deadline(cmd: str, args: [str], cwd: str, input: str, deadlin
 
 fn rf_restore_file_writes(cwd: str, path: str) -> Result<void, str> needs { exec } {
     let vars: Map<str, str> = {}
-    let script = "if [ -e \"$1\" ]; then find \"$1\" -type d -exec chmod u+w -- {} + && find \"$1\" -type f -exec chmod u+w -- {} +; fi"
+    let script = "if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then chmod u+rx -- \"$1\" || exit 1; fi; if [ -e \"$1\" ]; then find \"$1\" -type d -exec chmod u+w -- {} + && find \"$1\" -type f -exec chmod u+w -- {} +; fi"
     match exec_run_ex("sh", ["-c", script, "sh", path], cwd, vars, "", 1000) {
         Ok(result) {
             let (rc, _, err) = result
@@ -1254,15 +1225,107 @@ fn rf_restore_file_writes(cwd: str, path: str) -> Result<void, str> needs { exec
     }
 }
 
-priv fn rf_open_paths_script() -> str {
-    return "[ -d /proc/$$/fd ] && [ -L /proc/$$/cwd ] || exit 2; export LC_ALL=C; root=$(readlink -f -- \"$1\") || exit 2; skip=$2; links() { for p in /proc/[0-9]*; do case $p in /proc/$$|/proc/$PPID|/proc/$skip) continue;; esac; [ -r \"$p/fd\" ] && [ -x \"$p/fd\" ] || continue; for link in \"$p\"/cwd \"$p\"/fd/[0-9]*; do [ -L \"$link\" ] && printf '%s\\0' \"$link\"; done; done; }; reader=readlink; if command -v gnureadlink >/dev/null 2>&1; then reader=gnureadlink; fi; pattern=$(printf '%s' \"$root\" | sed 's/[][\\.^$*]/\\\\&/g') || exit 2; case $pattern in *'\n'*) exit 2;; esac; if ! \"$reader\" -z -- /proc/$$/fd/not-a-descriptor /proc/$$/cwd | grep -z -q .; then exit 2; fi; links | xargs -0 -r \"$reader\" -z -- 2>/dev/null | grep -z -q -e \"^$pattern/\" -e \"^$pattern$\" -e \"^$pattern (deleted)$\"; case $? in 0) printf '%s' \"$root\";; 1) exit 0;; *) exit 2;; esac"
+fn rf_open_paths_script() -> str {
+    return r#"
+set -o pipefail
+export LC_ALL=C
+[ -d /proc/$$/fd ] && [ -L /proc/$$/cwd ] || exit 2
+IFS= read -r -d '' root < <(realpath -ez -- "$1") || exit 2
+skip=$2
+uid=$(id -u) || exit 2
+{
+    find /proc -mindepth 1 -maxdepth 3 -ignore_readdir_race -regextype posix-extended \( \
+        -regex '/proc/[0-9]+' -uid "$uid" -o \
+        -regex '/proc/[0-9]+/fd' -o \
+        -regex '/proc/[0-9]+/(cwd|fd/[0-9]+)' -type l -printf '%p\t%l\0' -o -prune \) 2>/dev/null
+    [ "$?" -le 1 ]
+} | {
+    case $root in
+        *$'\n'*) cat;;
+        *) grep -z -F -e "$root" -e "/proc/$$/cwd" || [ "$?" -eq 1 ];;
+    esac
+} | {
+    holder=; seen=
+    while IFS= read -r -d '' rec; do
+        link=${rec%%$'\t'*}
+        target=${rec#*$'\t'}
+        case $link in
+            "/proc/$$/cwd") seen=yes; continue;;
+            "/proc/$$/"*|"/proc/$PPID/"*|"/proc/$skip/"*) continue;;
+        esac
+        case $target in "$root"|"$root (deleted)"|"$root/"*) holder=$root;; esac
+    done
+    [ "$seen" = yes ] || exit 2
+    printf '%s' "$holder"
+}
+"#
 }
 
 priv fn rf_check_open_paths(path: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
-    let holder = rf_command_deadline("sh", ["-c", rf_open_paths_script(), "sh", path, ""], "/", "", deadline)?
+    let holder = rf_command_deadline("bash", ["-c", rf_open_paths_script(), "bash", path, ""], "/", "", deadline)?
     if holder != "" {
         return Err(f"open_fd_or_cwd: {holder} holds {path}")
     }
+    return Ok()
+}
+
+fn rf_cleanup_vault_path(path: str) -> str needs { rand } {
+    let mut end = path.len()
+    while end > 0 and path.byte_at(end - 1) != 47 { end -= 1 }
+    return f"{path[..end]}.mage_rm_{rand_u64()}"
+}
+
+fn rf_stage_cleanup_vault_script() -> str {
+    return r#"
+q=$1; vault=$2; item=$3
+fail() { printf '%s' "$1"; exit 1; }
+mkdir -m 0300 -- "$vault" || fail quarantine_vault_create_failed
+mode=$(stat -c %a -- "$q") || fail quarantine_remove_mode_failed
+chmod a-x,u+w -- "$q" || fail quarantine_remove_mode_failed
+if ! mv --no-copy --update=none-fail -T -- "$q" "$item"; then
+    chmod "$mode" -- "$q"
+    fail quarantine_remove_rename_failed
+fi
+chmod "$mode" -- "$item" || fail quarantine_remove_mode_failed
+chmod 0300 -- "$vault" || fail quarantine_vault_seal_failed
+"#
+}
+
+fn rf_remove_in_vault_script() -> str {
+    return r#"
+vault=$1; item=$2; scan=$3
+fail() { printf '%s' "$1"; exit 1; }
+holder=$(bash -c "$scan" bash "$vault" "$$") || fail open_fd_check_failed
+[ -z "$holder" ] || fail open_fd_or_cwd
+find "$item" -type d -exec chmod u+w -- {} + || fail quarantine_remove_chmod_failed
+rm -rf --one-file-system -- "$item" || fail quarantine_remove_failed
+[ ! -e "$item" ] && [ ! -L "$item" ] || fail quarantine_remove_incomplete
+rmdir -- "$vault" || fail quarantine_vault_remove_failed
+"#
+}
+
+fn rf_recover_cleanup_vault(cwd: str, vault: str, item: str, dest: str) -> Result<void, str> needs { exec } {
+    let env_map: Map<str, str> = {}
+    let script = r#"
+[ -d "$1" ] && [ ! -L "$1" ] || exit 0
+chmod 0700 -- "$1" || exit 1
+if [ -e "$2" ] || [ -L "$2" ]; then
+    [ -d "$2" ] && [ ! -L "$2" ] && chmod u+rx -- "$2" &&
+        find "$2" -type d -exec chmod u+w -- {} + && find "$2" -type f -exec chmod u+w -- {} + || exit 1
+    mv --no-copy --update=none-fail -T -- "$2" "$3" || exit 1
+fi
+rmdir -- "$1"
+"#
+    let (rc, _, err) = exec_run_ex("sh", ["-c", script, "sh", vault, item, dest], cwd, env_map, "", 1000)?
+    if rc != 0 { return Err(f"restoring cleanup vault failed: {rf_clip(err.trim(), 300)}") }
+    return Ok()
+}
+
+fn rf_cleanup_vault_step(cwd: str, script: str, params: [str], deadline: i64) -> Result<void, str> needs { clock, exec } {
+    let mut args = ["-c", script, "sh"]
+    for param in params { args.push(param) }
+    let (rc, out, err) = rf_exec_deadline("sh", args, cwd, 10000, deadline, false)?
+    if rc != 0 { return Err(if out != "" { out } else { f"cleanup vault failed (rc={rc}): {rf_clip(err.trim(), 300)}" }) }
     return Ok()
 }
 
@@ -1315,17 +1378,13 @@ priv fn rf_cleanup_worktree(repo: str, wp: str, branch: str, q: str, budget: i64
     }
     let verify_batch = "expected=; n=$#; while [ \"$n\" -gt 0 ]; do [ \"$n\" -ge 3 ] || exit 1; mode=$1; oid=$2; p=./$3; shift 3; n=$((n - 3)); case $mode in 100644|100755) [ -f \"$p\" ] && [ ! -L \"$p\" ] || exit 1; set -- \"$@\" \"$p\"; expected=\"$expected\n$oid\";; 120000) [ -L \"$p\" ] || exit 1; actual=$(readlink -n -- \"$p\" | git hash-object --stdin) || exit 1; [ \"$actual\" = \"$oid\" ] || exit 1;; *) exit 1;; esac; done; [ \"$#\" -eq 0 ] && exit 0; actual=$(git hash-object --no-filters -- \"$@\") && [ \"$actual\" = \"${expected#?}\" ]"
     let script = r#"
-wp=$1; q=$2; branch=$3; verify=$4; open_scan=$5; qrm=$6
+wp=$1; q=$2; branch=$3; verify=$4; open_scan=$5; vault=$6; item=$7; stage=$8; remove_in_vault=$9
 present() { [ -e "$1" ] || [ -L "$1" ]; }
 restore() {
   reason=$1
-  src=""
-  if [ "$moved" = yes ]; then
-    if present "$q"; then src="$q"; elif present "$qrm"; then src="$qrm"; fi
-  fi
-  if [ -n "$src" ]; then
-    if find "$src" -type d -exec chmod u+w -- {} + && find "$src" -type f -exec chmod u+w -- {} +; then
-      mv --no-copy -nT -- "$src" "$wp"
+  if [ "$moved" = yes ] && present "$q"; then
+    if chmod u+rx -- "$q" && find "$q" -type d -exec chmod u+w -- {} + && find "$q" -type f -exec chmod u+w -- {} +; then
+      mv --no-copy --update=none-fail -T -- "$q" "$wp"
     else
       reason="$reason; restoring writable files failed"
     fi
@@ -1333,14 +1392,14 @@ restore() {
   printf '%s' "$reason"; exit 1
 }
 check_open() {
-  holder=$(sh -c "$open_scan" sh "$1" "$$") || restore open_fd_check_failed
+  holder=$(bash -c "$open_scan" bash "$1" "$$") || restore open_fd_check_failed
   [ -z "$holder" ] || restore open_fd_or_cwd
 }
 check_status() {
   status=$(cd -- "$q" && git --no-optional-locks -c core.fileMode=true -c core.fsmonitor=false -c core.untrackedCache=false status --porcelain --ignored=matching --untracked-files=all --ignore-submodules=none) || restore worktree_status_failed
   [ -z "$status" ] || restore integration_worktree_dirty
 }
-if present "$q" || present "$qrm"; then restore existing_quarantine; fi
+if present "$q" || present "$vault"; then restore existing_quarantine; fi
 if [ -n "$wp" ] && present "$wp"; then
   [ -d "$wp" ] && [ ! -L "$wp" ] || restore quarantine_path_invalid
   mv --no-copy -nT -- "$wp" "$q" || restore quarantine_rename_failed
@@ -1356,14 +1415,9 @@ if [ -n "$wp" ] && present "$wp"; then
     [ "$?" -eq 1 ] || restore unsafe_tracked_index_flags
   fi
   (cd -- "$q" && { git ls-tree -r -z --format='%(objectmode)%x00%(objectname)%x00%(path)' HEAD || printf 'invalid\0invalid\0invalid\0'; } | xargs -0 -r -n 300 -x sh -c "$verify" sh) || restore modified_tracked_file_detected
-  check_open "$q"
   check_status
-  mv --no-copy -nT -- "$q" "$qrm" || restore quarantine_remove_rename_failed
-  present "$q" && restore quarantine_remove_rename_failed
-  check_open "$qrm"
-  find "$qrm" -type d -exec chmod u+w -- {} + || restore quarantine_remove_chmod_failed
-  rm -rf -- "$qrm" || restore quarantine_remove_failed
-  if present "$qrm"; then restore quarantine_remove_incomplete; fi
+  problem=$(sh -c "$stage" sh "$q" "$vault" "$item") || restore "${problem:-quarantine_remove_rename_failed}"
+  problem=$(sh -c "$remove_in_vault" sh "$vault" "$item" "$open_scan") || restore "${problem:-quarantine_remove_failed}"
 fi
 if [ -n "$wp" ] && present "$wp"; then restore worktree_path_reappeared; fi
 git worktree prune --expire now || restore worktree_prune_failed
@@ -1378,8 +1432,9 @@ fi
 exit 0
 "#
     let env_map: Map<str, str> = {}
-    let qrm = f"{q}.rm_{rand_u64()}"
-    let args = ["-c", script, "sh", wp, q, branch, verify_batch, rf_open_paths_script(), qrm]
+    let vault = rf_cleanup_vault_path(q)
+    let item = f"{vault}/item_{rand_u64()}"
+    let args = ["-c", script, "sh", wp, q, branch, verify_batch, rf_open_paths_script(), vault, item, rf_stage_cleanup_vault_script(), rf_remove_in_vault_script()]
     let outcome = exec_run_ex("sh", args, repo, env_map, "", budget)
     let mut reason = ""
     match outcome {
@@ -1394,12 +1449,13 @@ exit 0
         if rf_path_present(wp) { return Ok((wp, reason)) }
         return Err(f"cleanup_failed: {reason}")
     }
-    if rf_path_present(qrm) {
-        match rf_restore_file_writes(repo, qrm) {
+    if reason != "quarantine_vault_create_failed" and rf_path_present(vault) {
+        let dest = if rf_path_present(wp) { q } else { wp }
+        match rf_recover_cleanup_vault(repo, vault, item, dest) {
             Ok(_) {}
             Err(e) { reason = f"{reason}; {e}" }
         }
-        return Ok((qrm, reason))
+        if rf_path_present(item) { return Ok((item, reason)) }
     }
     if rf_path_present(q) {
         match rf_restore_file_writes(repo, q) {

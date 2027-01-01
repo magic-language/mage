@@ -396,6 +396,7 @@ test "adapters anthropic stream retains content_block_start tool input with zero
     let delta = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}"#
     let stop = r#"{"type":"message_stop"}"#
     assert anthropic_stream_acc_feed(mut acc, "content_block_start", start)?
+    assert not anthropic_stream_acc_feed(mut acc, "content_block_stop", r#"{"index":0}"#)?
     assert not anthropic_stream_acc_feed(mut acc, "message_delta", delta)?
     assert not anthropic_stream_acc_feed(mut acc, "message_stop", stop)?
     let resp = anthropic_stream_acc_finish(acc, 10, 20, 30)?
@@ -457,6 +458,8 @@ test "adapters p0 replay anthropic thinking and redacted_thinking blocks both pa
     assert anthropic_stream_acc_feed(mut acc, "content_block_delta", d0)?
     assert anthropic_stream_acc_feed(mut acc, "content_block_delta", sg)?
     assert not anthropic_stream_acc_feed(mut acc, "content_block_start", s1)?
+    assert not anthropic_stream_acc_feed(mut acc, "content_block_stop", r#"{"index":0}"#)?
+    assert not anthropic_stream_acc_feed(mut acc, "content_block_stop", r#"{"index":1}"#)?
     assert not anthropic_stream_acc_feed(mut acc, "message_delta", d1)?
     assert not anthropic_stream_acc_feed(mut acc, "message_stop", stop)?
     let sresp = anthropic_stream_acc_finish(acc, 5, 10, 20)?
@@ -523,6 +526,8 @@ test "adapters p0 anthropic max_tokens normalizes to length on both paths" {
     assert anthropic_stream_acc_feed(mut acc, "content_block_delta", d0)?
     assert anthropic_stream_acc_feed(mut acc, "content_block_start", t0)?
     assert anthropic_stream_acc_feed(mut acc, "content_block_delta", pj)?
+    assert not anthropic_stream_acc_feed(mut acc, "content_block_stop", r#"{"index":0}"#)?
+    assert not anthropic_stream_acc_feed(mut acc, "content_block_stop", r#"{"index":1}"#)?
     assert not anthropic_stream_acc_feed(mut acc, "message_delta", md)?
     assert not anthropic_stream_acc_feed(mut acc, "message_stop", stop)?
     let sresp = anthropic_stream_acc_finish(acc, 5, 10, 20)?
@@ -570,6 +575,7 @@ test "adapters recover mid-write truncated tool_call JSON as length stop even wh
     let astop = r#"{"type":"message_stop"}"#
     assert anthropic_stream_acc_feed(mut aacc, "content_block_start", at0)?
     assert anthropic_stream_acc_feed(mut aacc, "content_block_delta", apj)?
+    assert not anthropic_stream_acc_feed(mut aacc, "content_block_stop", r#"{"index":0}"#)?
     assert not anthropic_stream_acc_feed(mut aacc, "message_delta", amd)?
     assert not anthropic_stream_acc_feed(mut aacc, "message_stop", astop)?
     let aresp = anthropic_stream_acc_finish(aacc, 20, 100, 120)?
@@ -1120,5 +1126,21 @@ test "CLI reads nested summaries and checks failures outside actual tool data" {
         let accepted = parse_adapter_response_body("cli_bridge", provider, "model", tool, 100)?
         assert accepted.tool_calls.len() == 1
         assert accepted.tool_calls[0].input_json == r#"{"status":"failed","error":1}"#
+    }
+}
+
+test "CLI propagates provider failures and only exempts schema parameters and actual tool data" {
+    let chat = r#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"c","function":{"name":"sample","arguments":{"status":"failed","error":1}}}]}}],"summary":"ok"}"#
+    let anth = r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"refusal","summary":"ok"}"#
+    for provider in ["generic", "agy"] {
+        let accepted = parse_adapter_response_body("cli_bridge", provider, "model", chat, 100)?
+        assert accepted.tool_calls.len() == 1
+        assert accepted.tool_calls[0].input_json == r#"{"status":"failed","error":1}"#
+        for bad in [chat.replace("\"tool_calls\",\"message\"", "\"content_filter\",\"message\""), anth, r#"{"tools":[{"type":"command.completed","exit_code":1}],"text":"ok"}"#, r#"{"tools":[{"type":"function","events":[{"type":"command.completed","exit_code":1}]}],"text":"ok"}"#, r#"{"type":"tool_use","input":{"type":"command.completed","exit_code":1},"text":"ok"}"#] {
+            assert parse_adapter_response_body("cli_bridge", provider, "model", bad, 100).is_err()
+        }
+        for good in [r#"{"output":{"assistant_text":"","summary":"ok"}}"#, r#"{"output":{"output":{"text":"ok"}}}"#, r#"{"tools":[{"type":"function","parameters":{"status":"failed","error":1}}],"text":"ok"}"#] {
+            assert parse_adapter_response_body("cli_bridge", provider, "model", good, 100)?.assistant_text == "ok"
+        }
     }
 }

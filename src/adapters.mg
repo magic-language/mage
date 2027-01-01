@@ -755,6 +755,7 @@ struct ResponsesPart {
     index: i64,
     kind: str,
     text: str,
+    initial_text: str,
     partial: bool
 }
 
@@ -821,7 +822,7 @@ priv fn responses_part_record(part: str, index: i64, partial: bool) -> Result<Re
     if kind == "" or ((kind == "output_text" or kind == "text") and not text.starts_with("s:")) {
         return Err("adapters: invalid responses content part")
     }
-    return Ok(ResponsesPart(index: index, kind: kind, text: text, partial: partial))
+    return Ok(ResponsesPart(index: index, kind: kind, text: text, initial_text: if partial and text.starts_with("s:") { text[2..] } else { "" }, partial: partial))
 }
 
 priv fn responses_item_record(item: str, id: str, index: i64, done: bool, final_output: bool) -> Result<ResponsesItem, str> {
@@ -840,7 +841,9 @@ priv fn responses_item_record(item: str, id: str, index: i64, done: bool, final_
     } else if kind == "output_text" {
         parts.push(responses_part_record(item, 0, not complete)?)
     }
-    return Ok(ResponsesItem(id: id, index: index, kind: kind, call_id: j_str_or(item, "call_id", ""), name: responses_value(item, "name"), arguments: if complete { responses_value(item, "arguments") } else { "" }, initial_arguments: if not complete and kind == "function_call" { j_str_or(item, "arguments", "") } else { "" }, parts: parts, parts_complete: complete and (kind == "message" or kind == "output_text"), done_seen: done and not final_output, finalized: final_output))
+    let args = responses_value(item, "arguments")
+    let prefix = not complete and kind == "function_call" and args.starts_with("s:")
+    return Ok(ResponsesItem(id: id, index: index, kind: kind, call_id: j_str_or(item, "call_id", ""), name: responses_value(item, "name"), arguments: if complete or (kind == "function_call" and not prefix) { args } else { "" }, initial_arguments: if prefix { args[2..] } else { "" }, parts: parts, parts_complete: complete and (kind == "message" or kind == "output_text"), done_seen: done and not final_output, finalized: final_output))
 }
 
 priv fn responses_merge_value(a: str, b: str, require_b: bool) -> Result<str, str> {
@@ -872,7 +875,7 @@ priv fn responses_merge_parts(a: ResponsesItem, b: ResponsesItem) -> Result<[Res
                 return Err("adapters: conflicting responses content parts")
             }
             let text = if a_prefix { other.text } else { part.text }
-            parts[i] = ResponsesPart(index: part.index, kind: kind, text: text, partial: part.partial and other.partial)
+            parts[i] = ResponsesPart(index: part.index, kind: kind, text: text, initial_text: if part.initial_text.len() >= other.initial_text.len() { part.initial_text } else { other.initial_text }, partial: part.partial and other.partial)
             matched += 1
         }
     }
@@ -990,7 +993,9 @@ priv fn responses_check_deltas(state: ResponsesItems) -> Result<void, str> {
         for part in item.parts {
             match grouped.get(f"{slot}:{part.index}") {
                 Some(fragments) {
-                    if not responses_text_part(item, part.index).starts_with("s:" + str_join(fragments, "")) {
+                    let streamed = str_join(fragments, "")
+                    let text = responses_text_part(item, part.index)
+                    if not text.starts_with("s:" + streamed) and not text.starts_with("s:" + part.initial_text + streamed) {
                         return Err("adapters: conflicting responses streamed text")
                     }
                     grouped.remove(f"{slot}:{part.index}")
@@ -1072,7 +1077,7 @@ priv fn responses_reconcile_event(mut state: ResponsesItems, envelope: str, even
     }
     let event_type = j_str_or(envelope, "type", "")
     let kind = if event_type == "" { event_name } else { event_type }
-    if kind == "response.created" or kind == "response.in_progress" {
+    if kind == "response.created" or kind == "response.in_progress" or kind == "response.queued" {
         let output = json_array_items(j_raw_or(resp_obj, "output", "[]"))?
         for index in range(0, output.len()) {
             responses_track_snapshot_item(mut state, output[index], index)?
@@ -1099,7 +1104,7 @@ priv fn responses_reconcile_event(mut state: ResponsesItems, envelope: str, even
             parts.push(responses_part_record(j_raw_or(envelope, "part", ""), responses_index(envelope, "content_index", 0)?, added_part)?)
         } else if kind == "response.output_text.done" {
             let text = json_get_str(envelope, "text")?
-            parts.push(ResponsesPart(index: responses_index(envelope, "content_index", 0)?, kind: "", text: "s:" + text, partial: false))
+            parts.push(ResponsesPart(index: responses_index(envelope, "content_index", 0)?, kind: "", text: "s:" + text, initial_text: "", partial: false))
         }
         let id = j_str_or(envelope, "item_id", "")
         let index = responses_index(envelope, "output_index", -1)?
@@ -1312,16 +1317,15 @@ priv fn parse_responses_output(provider_name: str, model: str, body: str, elapse
 }
 
 priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
-    validate_adapter_envelope(body, "provider")?
-    let choices = match json_array_items(j_raw_or(body, "choices", "[]")) {
-        Ok(v) => v
-        Err(_) => return Err("adapters: chat choices is not an array")
-    }
+    validate_provider_envelope(body, false)?
+    let choices = json_array_items(j_raw_or(body, "choices", "[]"))?
     if choices.len() == 0 {
         return Err("adapters: chat response has empty choices")
     }
+    validate_chat_choices(choices)?
     let c0 = choices[0]
-    let mut stop_reason = provider_stop_reason(c0, "finish_reason", "stop", false)?
+    let reason = provider_stop_reason(c0, "finish_reason", "stop", false)?
+    let mut stop_reason = if reason == "max_tokens" { "length" } else { reason }
     let msg = j_raw_or(c0, "message", "{}")
     let mut text = j_str_or(msg, "content", "")
     let mut calls: [ToolCall] = []
@@ -1401,8 +1405,9 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
 }
 
 priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
-    validate_adapter_envelope(body, "provider")?
-    let stop_reason = provider_stop_reason(body, "stop_reason", "end_turn", true)?
+    validate_provider_envelope(body, false)?
+    let reason = provider_stop_reason(body, "stop_reason", "end_turn", true)?
+    let stop_reason = if reason == "max_tokens" { "length" } else { reason }
     let blocks = match json_array_items(j_raw_or(body, "content", "[]")) {
         Ok(v) => v
         Err(_) => return Err("adapters: anthropic content is not an array")
@@ -1659,7 +1664,7 @@ fn parse_codex_jsonl_result(provider_name: str, model: str, raw: str, elapsed_ms
             return Err("adapters: codex jsonl error or non-completion event")
         }
         let policy = if progress { "codex_progress" } else { "codex" }
-        let _ = validate_adapter_value(line, 0, 0, policy, true, false, mut active_turn_id)?
+        let _ = validate_adapter_value(line, 0, 0, policy, true, false, "", mut active_turn_id)?
         if ev_type == "item.started" or ev_type == "item.updated" or ev_type == "item.completed" {
             if not item.starts_with("{") {
                 return Err("adapters: codex jsonl item event missing item object")
@@ -1867,15 +1872,15 @@ priv fn adapter_opaque_end(body: str, start: i64) -> i64 {
     return pos
 }
 
-priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, wrapper: bool, turn_object: bool, mut active_turn_id: str) -> Result<i64, str> {
+priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, wrapper: bool, turn_object: bool, context: str, mut active_turn_id: str) -> Result<i64, str> {
     let first = body.byte_at(start)
     if first != 123 and first != 91 {
-        return Ok(adapter_json_scalar_end(body, start))
+        return Ok(envelope_json_scalar_end(body, start))
     }
     if depth >= 16 {
         return Err("adapters: json envelope exceeds nesting limit")
     }
-    let mut pos = adapter_json_ws(body, start + 1)
+    let mut pos = envelope_json_ws(body, start + 1)
     let close = if first == 123 { 125 } else { 93 }
     let mut strict_status = wrapper
     let mut nonterminal_status = false
@@ -1893,7 +1898,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         let mut key = ""
         let mut codex_id = false
         if first == 123 {
-            let key_end = adapter_json_scalar_end(body, pos)
+            let key_end = envelope_json_scalar_end(body, pos)
             key = json_parse_str(body[pos..key_end])?
             codex_id = codex and (key == "turn_id" or (turn_object and key == "id"))
             if seen.contains(key) {
@@ -1901,19 +1906,15 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
                 return Err("adapters: duplicate json envelope field")
             }
             seen.push(key)
-            pos = adapter_json_ws(body, adapter_json_ws(body, key_end) + 1)
+            pos = envelope_json_ws(body, envelope_json_ws(body, key_end) + 1)
         }
         let child_wrapper = if first == 91 { wrapper } else if codex { key == "item" or key == "turn" or key == "response" } else if responses_output { wrapper and (key == "content" or (depth == 0 and key == "output")) } else { cli_wrapper(key) }
         let child_turn = key == "turn" or (first == 91 and turn_object)
-        let child_policy = if key == "tools" and ((responses_output and depth == 0) or (responses_event and depth <= 1) or (cli and wrapper)) { "responses_tools" } else { policy }
+        let tools = key == "tools" and body.byte_at(pos) == 91 and ((responses_output and depth == 0) or (responses_event and depth <= 1) or (cli and wrapper))
+        let child_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" { "tool_schema" } else if first == 91 and context != "tool_schema" { context } else { provider_child_context(context, key) }
         let tool_data = key == "arguments" or key == "input" or key == "partial_json"
-        let mut opaque = (policy == "responses_tools" and key == "parameters") or (tool_data and not codex and not cli)
-        if cli and tool_data and (body.byte_at(pos) == 123 or body.byte_at(pos) == 91) {
-            let obj = body[start..adapter_opaque_end(body, start)]
-            let kind = j_str_or(obj, "type", "")
-            opaque = (key == "input" and kind == "tool_use") or (key == "arguments" and kind == "function_call") or (key == "partial_json" and kind == "input_json_delta")
-        }
-        let end = if opaque { adapter_opaque_end(body, pos) } else { validate_adapter_value(body, pos, depth + 1, child_policy, child_wrapper, child_turn, mut active_turn_id)? }
+        let opaque = (context == "tool_schema" and key == "parameters") or (not codex and tool_data and provider_tool_data(body[start..envelope_json_end(body, start)], key, context))
+        let end = if opaque { envelope_json_end(body, pos) } else { validate_adapter_value(body, pos, depth + 1, policy, child_wrapper, child_turn, child_context, mut active_turn_id)? }
         let token = body[pos..end]
         if codex_id {
             let id = codex_id_token(token)?
@@ -1999,7 +2000,7 @@ priv fn validate_adapter_envelope(body: str, policy: str) -> Result<void, str> {
         return Err("adapters: json envelope contains an error")
     }
     let mut active_turn_id = ""
-    let _ = validate_adapter_value(body, adapter_json_ws(body, 0), 0, policy, true, false, mut active_turn_id)?
+    let _ = validate_adapter_value(body, envelope_json_ws(body, 0), 0, policy, true, false, "", mut active_turn_id)?
     return Ok()
 }
 
@@ -2053,6 +2054,9 @@ priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: 
         if is_responses_json(trimmed) {
             return parse_responses_result(provider_name, model, trimmed, elapsed_ms)
         }
+        if cli_provider_payload(trimmed) {
+            return parse_any_json_result(protocol, provider_name, model, trimmed, elapsed_ms)
+        }
         let inner = j_raw_or(trimmed, "output", "")
         if inner != "" {
             if inner.starts_with("{") {
@@ -2081,13 +2085,9 @@ priv fn parse_cli_result_ex(protocol: str, provider_name: str, model: str, raw: 
                 200
             ))
         }
-        match parse_any_json_result(protocol, provider_name, model, trimmed, elapsed_ms) {
-            Ok(r) {
-                if r.assistant_text != "" or r.tool_calls.len() > 0 {
-                    return Ok(r)
-                }
-            }
-            Err(_) {}
+        let parsed = parse_any_json_result(protocol, provider_name, model, trimmed, elapsed_ms)?
+        if parsed.assistant_text != "" or parsed.tool_calls.len() > 0 {
+            return Ok(parsed)
         }
         let text = j_str_or(trimmed, "summary", j_str_or(trimmed, "text", j_str_or(trimmed, "result", j_str_or(trimmed, "response", ""))))
         if text != "" {
@@ -2138,6 +2138,14 @@ priv fn cli_flat_completion_text(body: str) -> str {
     return ""
 }
 
+priv fn cli_provider_payload(body: str) -> bool {
+    return j_raw_or(body, "choices", "") != "" or j_raw_or(body, "candidates", "") != "" or is_anthropic_payload(body)
+}
+
+priv fn is_anthropic_payload(body: str) -> bool {
+    return j_str_or(body, "type", "") == "message" or j_raw_or(body, "stop_reason", "") != "" or j_raw_or(body, "content", "").starts_with("[")
+}
+
 priv fn parse_any_json_result(protocol: str, provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
     match json_get_raw(body, "choices") {
         Ok(_c) {
@@ -2151,30 +2159,23 @@ priv fn parse_any_json_result(protocol: str, provider_name: str, model: str, bod
         }
         Err(_) {}
     }
-    match json_get_raw(body, "content") {
-        Ok(_c) {
-            let blocks = json_array_items(j_raw_or(body, "content", "[]"))
-            match blocks {
-                Ok(_b) {
-                    return parse_anthropic_result(provider_name, model, body, elapsed_ms)
-                }
-                Err(_) {}
-            }
-        }
-        Err(_) {}
+    if is_anthropic_payload(body) {
+        return parse_anthropic_result(provider_name, model, body, elapsed_ms)
     }
-    match json_get_raw(body, "output") {
-        Ok(_c) {
-            return parse_responses_result(provider_name, model, body, elapsed_ms)
-        }
-        Err(_) {}
+    if is_responses_json(body) {
+        return parse_responses_result(provider_name, model, body, elapsed_ms)
     }
+    let inner = j_raw_or(body, "output", "")
+    if inner.starts_with("{") {
+        return parse_any_json_result(protocol, provider_name, model, inner, elapsed_ms)
+    }
+    let assistant_text = j_str_or(body, "assistant_text", "")
     return Ok(make_turn_result(
         protocol,
         provider_name,
         model,
         "stop",
-        j_str_or(body, "assistant_text", cli_flat_completion_text(body)),
+        if assistant_text == "" { cli_flat_completion_text(body) } else { assistant_text },
         [],
         TokenUsage(input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0),
         0,
@@ -2397,28 +2398,6 @@ priv fn validated_provider_stream(finished: Result<ProviderResponse, str>) -> Re
     return Ok(resp)
 }
 
-priv fn validate_provider_sse_event(event_name: str, data: str, allow_done: bool, completed: bool) -> Result<void, str> {
-    if event_name == "error" {
-        return Err("sse_provider_error")
-    }
-    if data == "" {
-        return Ok()
-    }
-    if allow_done and data == "[DONE]" {
-        if completed {
-            return Err("sse_duplicate_done")
-        }
-        return Ok()
-    }
-    if not data.starts_with("{") or not json_valid(data) {
-        return Err("sse_malformed_json")
-    }
-    validate_adapter_envelope(data, "provider")?
-    if completed {
-        return Err("sse_activity_after_completion")
-    }
-    return Ok()
-}
 
 fn call_http_adapter_with_account(
     route: ModelRoute,
@@ -2630,15 +2609,7 @@ fn call_http_adapter_with_account(
                 match maybe_ev {
                     None => break
                     Some(ev) {
-                        let name = ev.event.trim()
-                        let data = ev.data.trim()
-                        let fed: Result<bool, str> = match validate_provider_sse_event(name, data, false, aacc.saw_message_stop) {
-                            Ok(_) {
-                                anthropic_stream_acc_feed(mut aacc, name, data)
-                            }
-                            Err(e) => Err(e)
-                        }
-                        match fed {
+                        match anthropic_stream_acc_feed(mut aacc, ev.event, ev.data) {
                             Err(feed_err) => return Err(ProviderError(
                                 kind: midstream_error_kind(a_first_ms >= 0),
                                 http_status: http_status,
@@ -2723,14 +2694,7 @@ fn call_http_adapter_with_account(
             match maybe_ev {
                 None => break
                 Some(ev) {
-                    let d = ev.data.trim()
-                    let fed: Result<bool, str> = match validate_provider_sse_event(ev.event.trim(), d, true, acc.saw_done) {
-                        Ok(_) {
-                            openai_stream_acc_feed(mut acc, d)
-                        }
-                        Err(e) => Err(e)
-                    }
-                    match fed {
+                    match openai_stream_acc_feed_event(mut acc, ev.event, ev.data) {
                         Err(feed_err) => return Err(ProviderError(
                             kind: midstream_error_kind(first_token_ms >= 0),
                             http_status: http_status,

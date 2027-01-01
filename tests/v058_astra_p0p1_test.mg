@@ -400,8 +400,9 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
         if rollback {
             assert out.contains("\"stop_reason\":\"hard_timeout\"")
             assert out.contains("\"status\":\"hard_timeout\"")
-            assert out.contains("\"final_score_verified\":true")
-            assert out.contains("hard_timeout before promotion [ref_advanced=false checkout_verified=true]")
+            if not out.contains("\"final_score_verified\":true") or not out.contains("hard_timeout before promotion [ref_advanced=false checkout_verified=true]") {
+                return Err(f"repair did not verify its rollback: {out} {err}")
+            }
             assert not fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
         }
         if scenario == "integration" {
@@ -466,11 +467,26 @@ priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec
     } else if cleanup_timeout or cleanup_failure or status_writer or scenario == "dirfd" {
         let cmd = if cleanup_failure { "rm" } else if scenario == "dirfd" { "mv" } else { "git" }
         let shim = f"{scratch}/{cmd}"
+        if cleanup_failure {
+            let move_script = f"export marker={marker}" + r#"
+case "$5:$6" in /tmp/mage_wt_*.cleanup_*:*/.mage_rm_*/item_*)
+    printf '%s\n' "$5" > "$marker";;
+esac
+exec /usr/bin/mv "$@"
+"#
+            let mv_shim = f"{scratch}/mv"
+            fs_write_text(mv_shim, "#!/bin/sh\n" + move_script)?
+            let (rc, _, err) = exec_run("chmod", ["+x", mv_shim], scratch, 2000)?
+            if rc != 0 { return Err(err) }
+        }
         let script = if scenario == "dirfd" {
             f"export marker={marker} release={finished} ready={scratch}/ready" + r#"
-case "$5:$6" in /tmp/mage_wt_*.cleanup_*:*.rm_*)
-    [ -z "$(find "$5" -perm /222 -print -quit)" ] || exit 1
-    printf '%s\n' "$6" > "$marker"
+case "$5:$6" in /tmp/mage_wt_*.cleanup_*:*/.mage_rm_*/item_*)
+    [ ! -x "$5" ] || exit 1
+    if ( : > "$5/late.txt" ) 2>/dev/null; then exit 1; fi
+    [ "$(stat -c %a -- "${6%/*}")" = 300 ] || exit 1
+    if ls -a -- "${6%/*}" >/dev/null 2>&1; then exit 1; fi
+    printf '%s\n' "$5" > "$marker"
     setsid sh -c 'exec 9<"$1" || exit 1; touch "$ready"; for i in 1 2 3 4 5 6 7 8; do [ ! -e "$release" ] || break; sleep 0.5; done' sh "$5" </dev/null >/dev/null 2>&1 &
     while [ ! -e "$ready" ]; do sleep 0.01; done;;
 esac
@@ -499,10 +515,11 @@ exec /usr/bin/git "$@"
 "#
         } else {
             f"export marker={marker} scenario={scenario}" + r#"
-case "$4" in /tmp/mage_wt_*.cleanup_*)
-    printf '%s\n' "$4" > "$marker"
+case "$4" in /tmp/mage_wt_*/.mage_rm_*/item_*)
+    q=$(cat -- "$marker") || exit 1
+    [ "${q%/*}" = "${4%/.mage_rm_*/item_*}" ] || exit 1
     /usr/bin/rm -f -- "$4/.mage/worktree_owner.json"
-    if [ "$scenario" = cleanup_stranded ]; then mkdir -- "${4%.cleanup_*}"; fi
+    if [ "$scenario" = cleanup_stranded ]; then mkdir -- "${q%.cleanup_*}"; fi
     exit 1;;
 esac
 exec /usr/bin/rm "$@"

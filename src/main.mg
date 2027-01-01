@@ -2573,26 +2573,8 @@ priv fn snapshot_worker_mage_files(path: str, deadline_ms: i64) -> Result<[str],
 }
 
 priv fn cleanup_check_open_paths(repo: str, q: str, deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
-    let script = r#"
-set -o pipefail
-[ -d /proc/self/fd ] || exit 2
-IFS= read -r -d '' root < <(realpath -ez -- "$1") || exit 2
-printf '%s\0' "$root"
-printf '%s\0' /proc/[0-9]*/cwd /proc/[0-9]*/fd/[0-9]* |
-    { grep -zvE "^/proc/($$|$PPID)/"; [ "$?" -le 1 ]; } |
-    xargs -0 -r sh -c 'find "$@" -maxdepth 0 -type l -printf "%l\0" 2>/dev/null; [ "$?" -le 1 ]' sh |
-    { grep -zF -- "$root"; [ "$?" -le 1 ]; }
-"#
-    let raw = worker_cleanup_command(repo, "bash", ["-c", script, "bash", q], deadline_ms)?
-    let paths = worker_cleanup_nul_fields(raw)?
-    if paths.len() == 0 { return Err("missing canonical quarantine path") }
-    let root = paths[0]
-    for i in 1..paths.len() {
-        let path = paths[i]
-        if path == root or path == f"{root} (deleted)" or path.starts_with(f"{root}/") {
-            return Err("worktree has an open file descriptor or working directory")
-        }
-    }
+    let holder = worker_cleanup_command(repo, "bash", ["-c", rf_open_paths_script(), "bash", q, ""], deadline_ms)?
+    if holder != "" { return Err("worktree has an open file descriptor or working directory") }
     return Ok()
 }
 
@@ -2612,7 +2594,6 @@ priv fn cleanup_check_quarantine(repo: str, q: str, pre_existing: [str], runtime
             return Err(f"worktree contains additional data: {p}")
         }
     }
-    cleanup_check_open_paths(repo, q, deadline_ms)?
     if worker_cleanup_status(q, deadline_ms)? != status { return Err("worktree status changed during cleanup") }
     return Ok()
 }
@@ -2625,13 +2606,11 @@ priv fn cleanup_preserved_result(label: str, path: str, reason: str) -> (str, st
     return (cleanup_preserved_note(label, path, reason), path)
 }
 
-priv fn cleanup_remove_worktree(repo: str, path: str, q: str, qrm: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> Result<str, str> needs { exec, clock } {
+priv fn cleanup_remove_worktree(repo: str, path: str, q: str, vault: str, item: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
     let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", path, q], deadline_ms)?
     cleanup_check_quarantine(repo, q, pre_existing, runtime_files, deadline_ms)?
-    let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", q, qrm], deadline_ms)?
-    cleanup_check_open_paths(repo, qrm, deadline_ms)?
-    let _ = worker_cleanup_command(repo, "find", [qrm, "-type", "d", "-exec", "chmod", "u+w", "--", "{}", "+"], deadline_ms)?
-    return worker_cleanup_command(repo, "rm", ["-rf", "--one-file-system", "--", qrm], deadline_ms)
+    rf_cleanup_vault_step(repo, rf_stage_cleanup_vault_script(), [q, vault, item], deadline_ms)?
+    return rf_cleanup_vault_step(repo, rf_remove_in_vault_script(), [vault, item, rf_open_paths_script()], deadline_ms)
 }
 priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> (str, str) needs { fs, exec, clock, rand } {
     if not fs_exists(path).unwrap_or(false) { return ("", "") }
@@ -2641,23 +2620,29 @@ priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: st
         Ok(_) {}
     }
     let q = f"{path}.cleanup_{rand_u64()}"
-    let qrm = f"{q}.rm_{rand_u64()}"
-    let outcome = cleanup_remove_worktree(repo, path, q, qrm, pre_existing, runtime_files, deadline_ms)
+    let vault = rf_cleanup_vault_path(q)
+    let item = f"{vault}/item_{rand_u64()}"
+    let outcome = cleanup_remove_worktree(repo, path, q, vault, item, pre_existing, runtime_files, deadline_ms)
     let mut reason = match outcome {
         Ok(_) => ""
         Err(e) => e
     }
-    let live_q = if fs_exists(qrm).unwrap_or(false) { qrm } else if fs_exists(q).unwrap_or(false) { q } else { "" }
-    if live_q != "" {
+    if reason != "" and reason != "quarantine_vault_create_failed" and fs_exists(vault).unwrap_or(false) {
+        match rf_recover_cleanup_vault(repo, vault, item, q) {
+            Ok(_) {}
+            Err(e) { reason = append_report_note(reason, e) }
+        }
+    }
+    if fs_exists(q).unwrap_or(false) {
         if reason == "" { reason = "quarantine removal incomplete" }
-        match rf_restore_file_writes(repo, live_q) {
+        match rf_restore_file_writes(repo, q) {
             Ok(_) {
-                let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", live_q, path], deadline_ms)
+                let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", q, path], deadline_ms)
             }
             Err(e) { reason = append_report_note(reason, e) }
         }
     }
-    let rem_q = if fs_exists(qrm).unwrap_or(false) { qrm } else if fs_exists(q).unwrap_or(false) { q } else { "" }
+    let rem_q = if fs_exists(item).unwrap_or(false) { item } else if fs_exists(q).unwrap_or(false) { q } else { "" }
     if rem_q != "" {
         if fs_is_dir(rem_q) {
             let _ = worker_cleanup_command(repo, "git", ["worktree", "repair", rem_q], deadline_ms)
@@ -6367,7 +6352,6 @@ priv fn team_worker_loop(
 
         let mut wt_ok = false
         let mut wt_owned_by_mage = false
-        let mut fresh_run_path = false
         let mut pre_existing_mage_files: Result<[str], str> = Err("worktree not created")
         let mut runtime_files: [str] = []
         let mut wt_err = ""
@@ -6427,7 +6411,6 @@ priv fn team_worker_loop(
                 }
             }
             let add_t0 = now_ms()
-            fresh_run_path = got_setup and fs_exists(wt_path) == Ok(false)
             let added: Result<(i64, str, str), str> = if got_setup {
                 git_before_deadline(repo_dir, ["worktree", "add", "-b", branch, wt_path, base_sha], 30000, parent_deadline_ms)
             } else {
@@ -6492,7 +6475,7 @@ priv fn team_worker_loop(
 
         if not wt_ok {
             let timed_out = deadline_expired(parent_deadline_ms) or wt_err.contains("hard_timeout")
-            let partial = fs_is_dir(wt_path) and (fresh_run_path or worktree_registered_here(repo_dir, wt_path, parent_deadline_ms))
+            let partial = fs_is_dir(wt_path) and worktree_registered_here(repo_dir, wt_path, parent_deadline_ms)
             if partial and resumed_from == "" {
                 wt_err = append_report_note(wt_err, f"[preserved branch={branch} worktree={wt_path}]")
             }
@@ -8678,7 +8661,7 @@ priv fn run_delegate_pool_worker(
         }
         if not wt_ok {
             let failure = if deadline_expired(parent_deadline_ms) { "hard_timeout" } else { "delegate worktree creation failed" }
-            let partial = if fs_is_dir(wt_path) { f"[preserved branch={branch} worktree={wt_path}]" } else { "" }
+            let partial = if fs_is_dir(wt_path) and worktree_registered_here(repo_dir, wt_path, parent_deadline_ms) { f"[preserved branch={branch} worktree={wt_path}]" } else { "" }
             coord_release_worker_delegated(coord, held_permit)
             send(res_ch, DelegateSubtaskOutcome(
                 task_id: spec_task_id,
@@ -11239,7 +11222,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.17 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.18 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11352,7 +11335,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.17 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.18 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
