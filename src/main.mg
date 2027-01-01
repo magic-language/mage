@@ -4546,7 +4546,7 @@ priv fn run_agent_worker_wd_deadline(
         timeout_ms: raw_worker_route.timeout_ms
     )
     let worker_bmode = parse_billing_mode(worker_route.billing_mode)
-    let eff_max_tokens = clamp(if max_output_tokens <= 0 { 32768 } else { max_output_tokens }, 1, 1000000)
+    let eff_max_tokens = clamp(if max_output_tokens <= 0 { 16384 } else { max_output_tokens }, 1, 1000000)
     let max_retries: i64 = 4
 
     let mut known_revs: Map<str, str> = {}
@@ -6794,11 +6794,14 @@ priv fn finish_worker_tool(workdir: str, call: ToolCall, outcome: ToolExecOutcom
     let key = tool_rejection_key(call)
     let path = if key.starts_with("path:") { key[5..] } else { "" }
     let changed = outcome.ok and not is_noop_mutation_output(outcome.output)
+    let is_verify_ok = call.name == "run" and outcome.ok and not expired and is_verification_run_cmd(parse_json_str_or(call.input_json, "cmd", ""), parse_json_str_list(call.input_json, "args"))
+    let mutated_cleanly = path != "" and changed and not expired and (not outcome.ran_check or outcome.check_ok)
     let mut entries: [str] = ["submit"]
     let mut missing_checks: [str] = []
     for old in prior {
         if old == "submit" or old.starts_with("rescan:") { continue }
         if old == key and changed and not expired { continue }
+        if old.starts_with("run:") and (mutated_cleanly or is_verify_ok) { continue }
         if old == "recovery_required" and changed and not expired and (not outcome.ran_check or outcome.check_ok) {
             if path != "" { continue }
             if before.0 != "" and before.0 != "rev_error" {
@@ -12208,7 +12211,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.6.2 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.6.3 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -12327,7 +12330,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.6.2 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.6.3 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
