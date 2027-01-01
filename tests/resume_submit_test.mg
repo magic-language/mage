@@ -28,7 +28,7 @@ git commit --allow-empty -m base
 "#], dir, env, "", 10000)?
     assert rc == 0
     let recipe = f"{root}/recipe.json"
-    fs_write_text(recipe, f"{{\"repo_dir\":\"{dir}\",\"max_turns_per_worker\":3,\"budget_micro_usd\":500000,\"tasks\":[{{\"id\":\"square\",\"owned_files\":[\"utility.mg\"],\"prompt\":\"Add square to utility.mg\"}}]}}")?
+    fs_write_text(recipe, f"{{\"repo_dir\":\"{dir}\",\"allow_unverified\":true,\"max_turns_per_worker\":3,\"budget_micro_usd\":500000,\"tasks\":[{{\"id\":\"square\",\"owned_files\":[\"utility.mg\"],\"prompt\":\"Add square to utility.mg\"}}]}}")?
     let server = http_listen("127.0.0.1:0")?
     defer http_close(server)
     let port = http_local_port(server)?

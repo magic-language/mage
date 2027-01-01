@@ -4,7 +4,6 @@ test "parse full multi route toml with roles and custom overrides" {
     let raw = r#"
 default_verify_cmd = "magic check src/main.mg"
 max_workers = 3
-budget_micro_usd = 250000
 compact_trigger_pct = 60
 
 [defaults]

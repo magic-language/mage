@@ -59,6 +59,8 @@ struct RunResult {
     direct_mutations: i64
     post_delegate_head: str
     post_delegate_tree: str
+    submitted_head: str
+    submitted_tree: str
     runtime_files: [str]
     preserved_notes: [str]
 }
@@ -1320,11 +1322,7 @@ priv fn dispatch_mutating_tool(
                 }
                 let out_with_hook = if post_note != "" { f"{out}{post_note}" } else { out }
                 if path.ends_with(".mg") {
-                    let chk_wait = coord_acquire_build(coord)
-                    let tc0 = now_ms()
-                    let (did_chk, chk_ok, chk_rc, chk_text) = run_inline_magic_check_ex(workdir, path)
-                    let tc1 = now_ms()
-                    coord_release_build(coord)
+                    let (did_chk, chk_ok, chk_rc, chk_text, chk_wait, tc0, tc1) = run_worker_inline_check(coord, workdir, path, hard_deadline_ms)
                     let chk_dur = max(tc1 - tc0, 0)
                     let final_out = if did_chk { f"{out_with_hook}\n{chk_text}" } else { out_with_hook }
                     return ToolExecOutcome(
@@ -1453,11 +1451,7 @@ priv fn dispatch_mutating_tool(
                 }
                 let out_with_hook = if post_note != "" { f"{out}{post_note}" } else { out }
                 if path.ends_with(".mg") {
-                    let chk_wait = coord_acquire_build(coord)
-                    let tc0 = now_ms()
-                    let (did_chk, chk_ok, chk_rc, chk_text) = run_inline_magic_check_ex(workdir, path)
-                    let tc1 = now_ms()
-                    coord_release_build(coord)
+                    let (did_chk, chk_ok, chk_rc, chk_text, chk_wait, tc0, tc1) = run_worker_inline_check(coord, workdir, path, hard_deadline_ms)
                     let chk_dur = max(tc1 - tc0, 0)
                     let final_out = if did_chk { f"{out_with_hook}\n{chk_text}" } else { out_with_hook }
                     return ToolExecOutcome(
@@ -2135,7 +2129,8 @@ fn execute_tool_batch_with_jobs_ext(
         plug_reg,
         none_roots,
         mut g,
-        0
+        0,
+        false
     )
 }
 
@@ -2201,6 +2196,42 @@ priv fn run_tool_command_before_deadline(workdir: str, spill_dir: str, step_id: 
     return result
 }
 
+priv fn run_worker_inline_check(coord: Mutex<Coordinator>, workdir: str, path: str, deadline: i64) -> (bool, bool, i64, str, i64, i64, i64) needs { fs, exec, env, clock, async } {
+    let acquired = acquire_build_before_deadline(coord, deadline)
+    let started = now_ms()
+    if acquired.is_err() { return (true, false, -1, "check_status=failed: build permit unavailable", 0, started, started) }
+    let (ran, ok, rc, output) = run_inline_magic_check_timeout(workdir, path, deadline_timeout(10000, deadline))
+    coord_release_build(coord)
+    return (ran, ok, rc, output, acquired.unwrap_or(0), started, now_ms())
+}
+
+priv fn trace_rejected_submit(handle: TraceHandle, task_id: str, worker_id: str, turn: i64, name: str, reason: str) needs { fs, clock } {
+    let now = now_ms()
+    trace_emit_tool_call_ex(handle, task_id, worker_id, turn, name, "read", now, now, 0, 0, 1, 0, 0, 0, false, reason)
+}
+
+priv fn trace_inline_check(trace_handle: TraceHandle, task_id: str, worker_id: str, turns_done: i64, oc: ToolExecOutcome) needs { fs, clock } {
+    if oc.ran_check {
+        trace_emit_tool_call(
+            trace_handle,
+            task_id,
+            worker_id,
+            turns_done,
+            "magic_check",
+            "check",
+            oc.check_start_ms,
+            oc.check_end_ms,
+            oc.check_ms,
+            oc.check_queue_wait_ms,
+            oc.check_exit_code,
+            0,
+            0,
+            0,
+            oc.check_ok
+        )
+    }
+}
+
 fn execute_tool_batch_with_jobs_ext2(
     workdir: str,
     spill_dir: str,
@@ -2218,7 +2249,8 @@ fn execute_tool_batch_with_jobs_ext2(
     plug_reg: PluginRegistry,
     read_roots: [str],
     mut guard: RepeatCallGuard,
-    hard_deadline_ms: i64
+    hard_deadline_ms: i64,
+    persist_tools: bool
 ) -> [ToolExecOutcome] needs { fs, exec, env, clock, async } {
     let n = calls.len()
     let mut outcomes: [ToolExecOutcome] = []
@@ -2316,6 +2348,16 @@ fn execute_tool_batch_with_jobs_ext2(
                 r_idx += 1
             }
         } else {
+            let tracked = persist_tools and tool_changes_candidate(calls[i].name)
+            let prior: [str] = if tracked {
+                match start_worker_tool(workdir, calls[i]) {
+                    Ok(entries) => entries
+                    Err(e) {
+                        outcomes[i] = rejection_outcome(outcomes[i], f"worker journal: {e}")
+                        break
+                    }
+                }
+            } else { [] }
             let ht0 = now_ms()
             let (h_blocked, h_reason) = run_pre_tool_hooks(plug_reg, workdir, calls[i].name, calls[i].input_json)
             if h_blocked {
@@ -2325,6 +2367,15 @@ fn execute_tool_batch_with_jobs_ext2(
                 boc.output = h_reason
                 boc.exit_code = 1
                 outcomes[i] = boc
+                if tracked {
+                    match finish_worker_tool(workdir, calls[i], boc, prior, false) {
+                        Ok(_) {}
+                        Err(e) {
+                            outcomes[i] = rejection_outcome(boc, f"worker journal: {e}")
+                            break
+                        }
+                    }
+                }
                 i += 1
                 continue
             }
@@ -2346,6 +2397,15 @@ fn execute_tool_batch_with_jobs_ext2(
                 batch_mutations += 1
             }
             outcomes[i] = oc
+            if tracked {
+                match finish_worker_tool(workdir, calls[i], oc, prior, deadline_expired(hard_deadline_ms)) {
+                    Ok(_) {}
+                    Err(e) {
+                        outcomes[i] = rejection_outcome(oc, f"worker journal: {e}")
+                        break
+                    }
+                }
+            }
             i += 1
         }
     }
@@ -2427,7 +2487,8 @@ fn execute_tool_batch_with_state(
         plug_reg,
         roots,
         mut guard,
-        0
+        0,
+        false
     )
     let _ = job_cleanup_all(mut tmp_jobs)
     return res
@@ -2925,47 +2986,8 @@ fn verify_worktree_changes_strict(
     owned_files: [str],
     allow_noop: bool,
     allow_unrestricted: bool
-) -> Result<([str], i64), str> needs { exec } {
-    let (st_rc, st_out, st_err) = git_exec(wt_path, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"], 10000)?
-    if st_rc != 0 {
-        return Err(f"git status failed (rc={st_rc}): {st_err.trim()}")
-    }
-    let dirty_paths = parse_porcelain_paths(st_out)
-
-    let mut all_changed: [str] = []
-    for dp in dirty_paths {
-        if not str_list_contains(all_changed, dp) {
-            all_changed.push(dp)
-        }
-    }
-
-    if base_sha != "" {
-        let (df_rc, df_out, df_err) = git_exec(wt_path, ["diff", "--name-status", "-M", f"{base_sha}..HEAD"], 10000)?
-        if df_rc != 0 {
-            return Err(f"git diff failed (rc={df_rc}): {df_err.trim()}")
-        }
-        for line in df_out.lines() {
-            let trimmed = line.trim()
-            if trimmed == "" {
-                continue
-            }
-            let parts = trimmed.split("\t")
-            let mut pi: i64 = 1
-            while pi < parts.len() {
-                let p = parts[pi].trim()
-                if p != "" and p != ".mage" and not p.starts_with(".mage/") {
-                    let norm = match normalize_rel_path(p) {
-                        Ok(n) => n
-                        Err(_) => p
-                    }
-                    if not str_list_contains(all_changed, norm) {
-                        all_changed.push(norm)
-                    }
-                }
-                pi += 1
-            }
-        }
-    }
+) -> Result<([str], i64), str> needs { exec, clock } {
+    let (dirty_paths, all_changed) = git_changed_paths(wt_path, base_sha, true, 0)?
 
     if not allow_unrestricted or owned_files.len() > 0 {
         let mut violations: [str] = []
@@ -2992,7 +3014,7 @@ fn verify_worktree_changes(
     base_sha: str,
     owned_files: [str],
     allow_noop: bool
-) -> Result<([str], i64), str> needs { exec } {
+) -> Result<([str], i64), str> needs { exec, clock } {
     return verify_worktree_changes_strict(wt_path, base_sha, owned_files, allow_noop, owned_files.len() == 0)
 }
 
@@ -3978,7 +4000,7 @@ fn run_peer_review_check_route(
     wd: Mutex<WatchdogState>,
     trace_handle: TraceHandle
 ) -> PeerReviewOutcome needs { fs, net, exec, env, clock, async } {
-    return run_peer_review_check_route_deadline(task_id, worker_id, cycle, route, api_key_override, wt_path, base_sha, task_summary, owned_files, budget_wait_ms, coord, wd, trace_handle, 0)
+    return run_peer_review_check_route_deadline(task_id, worker_id, cycle, route, api_key_override, wt_path, base_sha, "", task_summary, owned_files, budget_wait_ms, coord, wd, trace_handle, 0)
 }
 
 priv fn run_peer_review_check_route_deadline(
@@ -3989,6 +4011,7 @@ priv fn run_peer_review_check_route_deadline(
     api_key_override: str,
     wt_path: str,
     base_sha: str,
+    candidate_sha: str,
     task_summary: str,
     owned_files: [str],
     budget_wait_ms: i64,
@@ -3997,7 +4020,11 @@ priv fn run_peer_review_check_route_deadline(
     trace_handle: TraceHandle,
     deadline_ms: i64
 ) -> PeerReviewOutcome needs { fs, net, exec, env, clock, async } {
-    let diff_args = if base_sha.trim() != "" { ["diff", base_sha] } else { ["diff"] }
+    let diff_args = if candidate_sha != "" {
+        ["diff", "--binary", base_sha, candidate_sha]
+    } else if base_sha.trim() != "" {
+        ["diff", base_sha]
+    } else { ["diff"] }
     let (df_rc, df_tracked, df_err) = match git_before_deadline(wt_path, diff_args, 15000, deadline_ms) {
         Ok(t) => t
         Err(e) => return peer_review_error_outcome(f"peer_review git diff error: {e}", 0, true, 0, 0)
@@ -4007,39 +4034,41 @@ priv fn run_peer_review_check_route_deadline(
     }
     let df_sb = StrBuf.new(df_tracked.len() + 256)
     df_sb.push(df_tracked)
-    match git_before_deadline(wt_path, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"], 5000, deadline_ms) {
-        Ok(st) {
-            if st.0 != 0 {
-                return peer_review_error_outcome(f"peer_review git status failed (rc={st.0}): {st.2.trim()}", 0, true, 0, 0)
-            }
-            for line in st.1.lines() {
-                if line.len() >= 4 and line.starts_with("?? ") {
-                    let rel = unquote_git_path(line[3..])
-                    if rel == "" or is_worker_porcelain_runtime_path(rel) {
-                        continue
-                    }
-                    match safe_resolve_path(wt_path, rel) {
-                        Ok(full) {
-                            if not fs_is_dir(full) {
-                                match fs_read_text(full) {
-                                    Ok(content) {
-                                        df_sb.push(f"\ndiff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n")
-                                        for cl in content.lines() {
-                                            df_sb.push("+")
-                                            df_sb.push(cl)
-                                            df_sb.push("\n")
+    if candidate_sha == "" {
+        match git_before_deadline(wt_path, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"], 5000, deadline_ms) {
+            Ok(st) {
+                if st.0 != 0 {
+                    return peer_review_error_outcome(f"peer_review git status failed (rc={st.0}): {st.2.trim()}", 0, true, 0, 0)
+                }
+                for line in st.1.lines() {
+                    if line.len() >= 4 and line.starts_with("?? ") {
+                        let rel = unquote_git_path(line[3..])
+                        if rel == "" or is_worker_porcelain_runtime_path(rel) {
+                            continue
+                        }
+                        match safe_resolve_path(wt_path, rel) {
+                            Ok(full) {
+                                if not fs_is_dir(full) {
+                                    match fs_read_text(full) {
+                                        Ok(content) {
+                                            df_sb.push(f"\ndiff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n")
+                                            for cl in content.lines() {
+                                                df_sb.push("+")
+                                                df_sb.push(cl)
+                                                df_sb.push("\n")
+                                            }
                                         }
+                                        Err(_) {}
                                     }
-                                    Err(_) {}
                                 }
                             }
+                            Err(_) {}
                         }
-                        Err(_) {}
                     }
                 }
             }
+            Err(e) => return peer_review_error_outcome(f"peer_review git status error: {e}", 0, true, 0, 0)
         }
-        Err(e) => return peer_review_error_outcome(f"peer_review git status error: {e}", 0, true, 0, 0)
     }
     let df_out = df_sb.to_str()
     if deadline_expired(deadline_ms) {
@@ -4096,15 +4125,19 @@ priv fn run_peer_review_check_route_deadline(
     )
     match complete_route_with_reasoning_before_deadline(route, api_key_override, req, "low", deadline_ms) {
         Err(pe) {
+            let mut overrun = 0
+            let mut forfeited = 0
             if pe.confirmed_pre_gen {
                 let _ = coord_refund_provider_turn(coord, move lease)
             } else {
-                let _ = coord_settle_provider_turn_ex(coord, move lease, 0, true)
+                let (_, ov, charge) = coord_settle_provider_turn_ex(coord, move lease, 0, true).unwrap_or((0, 0, 0))
+                overrun = ov
+                forfeited = charge
             }
             let _ = watchdog_record_route_err(wd, proto, route.provider, route.model, pe.message, now_ms())
             let t1 = now_ms()
-            trace_emit_peer_review(trace_handle, task_id, worker_id, cycle, "error", pe.message, 1, t0, t1, max(t1 - t0, 1), 0, route.model, pe.provider_name)
-            return peer_review_error_outcome(f"peer_review route error: {pe.kind}: {pe.message}", 0, true, 0, 0)
+            trace_emit_peer_review_settled(trace_handle, task_id, worker_id, cycle, "error", pe.message, 1, t0, t1, max(t1 - t0, 1), forfeited, route.model, pe.provider_name, overrun, forfeited)
+            return peer_review_error_outcome(f"peer_review route error: {pe.kind}: {pe.message}", forfeited, pe.confirmed_pre_gen, if pe.confirmed_pre_gen { 0 } else { 1 }, if pe.confirmed_pre_gen { 0 } else { 1 })
         }
         Ok(r) {
             let u = r.usage
@@ -4121,18 +4154,17 @@ priv fn run_peer_review_check_route_deadline(
             let review_micro = charge.cost_micro_usd
             let review_known = charge.pricing_known
             let review_unk: i64 = if review_known { 0 } else { 1 }
-            let _ = coord_settle_provider_turn_ex(coord, move lease, review_micro, false)
+            let (_, overrun, forfeited) = coord_settle_provider_turn_ex(coord, move lease, review_micro, false).unwrap_or((0, 0, 0))
             let _ = watchdog_record_route_ok(wd, proto, route.provider, route.model, 0, r.decode_tps, safe_out, now_ms())
             let t1 = now_ms()
             let lat = max(t1 - t0, 1)
             if deadline_expired(deadline_ms) {
-                trace_emit_peer_review(trace_handle, task_id, worker_id, cycle, "error", "hard_timeout", 1, t0, t1, lat, review_micro, route.model, r.provider_name)
+                trace_emit_peer_review_settled(trace_handle, task_id, worker_id, cycle, "error", "hard_timeout", 1, t0, t1, lat, review_micro, route.model, r.provider_name, overrun, forfeited)
                 return peer_review_error_outcome("hard_timeout", review_micro, review_known, 1, review_unk)
             }
-            let low_stop = r.stop_reason.trim().to_lower()
-            if low_stop == "length" or low_stop == "max_tokens" or low_stop == "incomplete" {
+            if not peer_review_turn_is_complete(r.stop_reason, r.tool_calls) {
                 let err_msg = f"peer_review_truncated: stop_reason={r.stop_reason}"
-                trace_emit_peer_review(
+                trace_emit_peer_review_settled(
                     trace_handle,
                     task_id,
                     worker_id,
@@ -4145,13 +4177,15 @@ priv fn run_peer_review_check_route_deadline(
                     lat,
                     review_micro,
                     route.model,
-                    r.provider_name
+                    r.provider_name,
+                        overrun,
+                        forfeited
                 )
                 return peer_review_error_outcome(err_msg, review_micro, review_known, 1, review_unk)
             }
             match parse_peer_review_verdict_ex(r.assistant_text, is_partial) {
                 Ok(v) {
-                    trace_emit_peer_review(
+                    trace_emit_peer_review_settled(
                         trace_handle,
                         task_id,
                         worker_id,
@@ -4164,7 +4198,9 @@ priv fn run_peer_review_check_route_deadline(
                         lat,
                         review_micro,
                         route.model,
-                        r.provider_name
+                        r.provider_name,
+                        overrun,
+                        forfeited
                     )
                     return PeerReviewOutcome(
                         ok: true,
@@ -4178,7 +4214,7 @@ priv fn run_peer_review_check_route_deadline(
                 }
                 Err(perr) {
                     let err_msg = f"peer_review_invalid_json: {perr}"
-                    trace_emit_peer_review(
+                    trace_emit_peer_review_settled(
                         trace_handle,
                         task_id,
                         worker_id,
@@ -4191,7 +4227,9 @@ priv fn run_peer_review_check_route_deadline(
                         lat,
                         review_micro,
                         route.model,
-                        r.provider_name
+                        r.provider_name,
+                        overrun,
+                        forfeited
                     )
                     return peer_review_error_outcome(err_msg, review_micro, review_known, 1, review_unk)
                 }
@@ -4539,6 +4577,7 @@ priv fn run_agent_worker_wd_deadline(
     let mut last_provider = ""
     let mut status = "max_turns"
     let mut submission = ""
+    let mut submitted_revision = ("", "")
     let mut last_artifact_preview = ""
     let mut turns_done: i64 = 0
     let mut ok_turns: i64 = 0
@@ -4577,15 +4616,7 @@ priv fn run_agent_worker_wd_deadline(
     let mut wd_call_guard = repeat_call_guard_new()
 
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
-    let mut unresolved_check_files = load_unresolved_check_files(state_dir)
-    if unresolved_check_files.len() > 0 and not str_list_contains(runtime_files, ".mage/unresolved_checks.txt") {
-        runtime_files.push(".mage/unresolved_checks.txt")
-    }
-    let loaded_pending_rej = load_pending_batch_rejection(state_dir)
-    if loaded_pending_rej and not str_list_contains(runtime_files, ".mage/pending_rejection.txt") {
-        runtime_files.push(".mage/pending_rejection.txt")
-    }
-    let mut pending_batch_rejection = unresolved_check_files.len() > 0 or loaded_pending_rej
+    let mut pending_batch_rejection = load_tool_rejections(state_dir)?.len() > 0
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
@@ -5065,6 +5096,19 @@ priv fn run_agent_worker_wd_deadline(
             }
         }
 
+        let resp = match validate_provider_turn_for_dispatch(resp) {
+            Ok(r) => r
+            Err(e) {
+                for call in resp.tool_calls {
+                    if tool_is_submit(call.name) {
+                        trace_rejected_submit(trace_handle, task_id, worker_id, turns_done, call.name, e)
+                    }
+                }
+                status = f"provider_error: {e}"
+                break
+            }
+        }
+
         if deadline_expired(hard_deadline_ms) {
             let _ = trace_flush(trace_handle)
             status = "hard_timeout"
@@ -5072,7 +5116,7 @@ priv fn run_agent_worker_wd_deadline(
         }
 
         let low_stop = resp.stop_reason.trim().to_lower()
-        if low_stop == "length" or low_stop == "max_tokens" {
+        if low_stop == "length" or low_stop == "max_tokens" or provider_stop_is_incomplete(low_stop) {
             consecutive_length_stops += 1
             failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
             if consecutive_length_stops >= 3 or (max_turns > 0 and turns_done >= max_turns) {
@@ -5159,7 +5203,10 @@ priv fn run_agent_worker_wd_deadline(
         while call_idx < resp.tool_calls.len() and not deadline_expired(hard_deadline_ms) {
             let call = resp.tool_calls[call_idx]
             if call.name.starts_with("mcp__") {
-                outcomes.push(dispatch_mcp_with_hooks(mcp_servers, plug_reg, workdir, call, hard_deadline_ms))
+                let prior = start_worker_tool(workdir, call)?
+                let out = dispatch_mcp_with_hooks(mcp_servers, plug_reg, workdir, call, hard_deadline_ms)
+                finish_worker_tool(workdir, call, out, prior, deadline_expired(hard_deadline_ms))?
+                outcomes.push(out)
                 call_idx += 1
                 continue
             }
@@ -5171,10 +5218,11 @@ priv fn run_agent_worker_wd_deadline(
             let span_out = execute_tool_batch_with_jobs_ext2(
                 workdir, spill_dir, turns_done, span, owned_files, allow_unrestricted, coord,
                 mut known_revs, mut job_reg, is_team_mode, allow_noop, accepted_mutations + batch_mutations,
-                turns_since_mutation, plug_reg, wd_read_roots, mut wd_call_guard, hard_deadline_ms
+                turns_since_mutation, plug_reg, wd_read_roots, mut wd_call_guard, hard_deadline_ms, true
             )
             let mut span_idx: i64 = 0
             for out in span_out {
+                if out.output.starts_with("worker journal:") { return Err(out.output) }
                 let name = span[span_idx].name
                 if name == "run" {
                     record_runtime_spill_file(workdir, mut runtime_files, out.output)
@@ -5196,47 +5244,19 @@ priv fn run_agent_worker_wd_deadline(
         let mut doom_escalated = false
         let mut turn_mutated = false
         let mut turn_test_passes: i64 = cur_rev_test_passes
-        let mut batch_mutates_after: [bool] = []
-        let mut sm_i: i64 = 0
-        while sm_i < resp.tool_calls.len() {
-            batch_mutates_after.push(false)
-            sm_i += 1
+        let mut batch_has_error: bool = false
+        for outcome in outcomes {
+            if not outcome.ok or (outcome.ran_check and not outcome.check_ok) { batch_has_error = true }
         }
-        let mut mut_seen_after = false
-        let mut sm_j = resp.tool_calls.len() - 1
-        while sm_j >= 0 {
-            batch_mutates_after[sm_j] = mut_seen_after
-            let sm_tc = resp.tool_calls[sm_j]
-            let sm_name = sm_tc.name
-            if (sm_name == "edit" or sm_name == "edit_file" or sm_name == "write" or sm_name == "write_file") and outcomes[sm_j].ok and not is_noop_mutation_output(outcomes[sm_j].output) {
-                mut_seen_after = true
+        pending_batch_rejection = load_tool_rejections(state_dir)?.len() > 0
+        if pending_batch_rejection {
+            for path in [".mage/pending_rejection.txt", ".mage/unresolved_checks.txt"] {
+                if not str_list_contains(runtime_files, path) { runtime_files.push(path) }
             }
-            sm_j -= 1
         }
-
-        let mut batch_has_error = false
-        let mut be_i: i64 = 0
-        while be_i < resp.tool_calls.len() {
-            let be_name = resp.tool_calls[be_i].name
-            if be_name != "submit" and (not outcomes[be_i].ok or (outcomes[be_i].ran_check and not outcomes[be_i].check_ok)) {
-                batch_has_error = true
-            }
-            if outcomes[be_i].ran_check {
-                let cp = json_get_str(resp.tool_calls[be_i].input_json, "path").unwrap_or("").trim()
-                if cp != "" {
-                    if outcomes[be_i].check_ok {
-                        unresolved_check_files.remove(cp)
-                    } else {
-                        unresolved_check_files.set(cp, true)
-                    }
-                    save_unresolved_check_files(state_dir, unresolved_check_files, mut runtime_files)
-                }
-            }
-            be_i += 1
-        }
-        if batch_has_error {
-            pending_batch_rejection = true
-            save_pending_batch_rejection(state_dir, true, mut runtime_files)
+        let mut final_candidate_call = -1
+        for j in 0..resp.tool_calls.len() {
+            if tool_changes_candidate(resp.tool_calls[j].name) { final_candidate_call = j }
         }
 
         let mut ti: i64 = 0
@@ -5244,13 +5264,18 @@ priv fn run_agent_worker_wd_deadline(
             let tc = resp.tool_calls[ti]
             let mut oc = outcomes[ti]
 
-            if oc.ok and oc.is_submit and (batch_has_error or has_unresolved_inline_checks(workdir, state_dir, mut unresolved_check_files, mut runtime_files, hard_deadline_ms)) {
-                oc.ok = false
-                oc.is_submit = false
-                oc.exit_code = 1
-                pending_batch_rejection = true
-                save_pending_batch_rejection(state_dir, true, mut runtime_files)
-                oc.output = "submit_rejected: earlier tool call or inline check failed; fix the error before submitting"
+            let submit_revision = if oc.ok and oc.is_submit {
+                capture_worktree_rev_before_deadline(workdir, has_git_repo, hard_deadline_ms)
+            } else { ("", "") }
+            if oc.ok and oc.is_submit {
+                if batch_has_error or ti < final_candidate_call {
+                    oc = rejection_outcome(oc, "submit_rejected: submit must follow successful candidate changes")
+                } else {
+                    match check_submitted_source(workdir, base_sha, state_dir, hard_deadline_ms) {
+                        Ok(_) {}
+                        Err(e) => oc = rejection_outcome(oc, f"submit_rejected: {e}")
+                    }
+                }
             }
 
             if oc.ok and oc.is_submit and is_team_mode {
@@ -5260,15 +5285,16 @@ priv fn run_agent_worker_wd_deadline(
                         oc.ok = false
                         oc.is_submit = false
                         oc.exit_code = 1
-                        pending_batch_rejection = true
-                        save_pending_batch_rejection(state_dir, true, mut runtime_files)
                         oc.output = f"submit_rejected: {verr}"
                     }
                 }
             }
 
-            let rej_reason = classify_tool_rejection_reason(tc.name, oc.ok, oc.output)
             let (oc_h, oc_t) = capture_worktree_rev_before_deadline(workdir, has_git_repo, hard_deadline_ms)
+            if oc.ok and oc.is_submit and (oc_h == "rev_error" or (oc_h, oc_t) != submit_revision) {
+                oc = rejection_outcome(oc, "submit_rejected: checkout changed during submission checks")
+            }
+            let rej_reason = classify_tool_rejection_reason(tc.name, oc.ok, oc.output)
             let oc_rev = RevisionEvidence(
                 task_id: task_id,
                 tree_sha: oc_t,
@@ -5297,25 +5323,7 @@ priv fn run_agent_worker_wd_deadline(
                 oc.ok,
                 rej_reason
             )
-            if oc.ran_check {
-                trace_emit_tool_call(
-                    trace_handle,
-                    task_id,
-                    worker_id,
-                    turns_done,
-                    "magic_check",
-                    "check",
-                    oc.check_start_ms,
-                    oc.check_end_ms,
-                    oc.check_ms,
-                    oc.check_queue_wait_ms,
-                    oc.check_exit_code,
-                    0,
-                    0,
-                    0,
-                    oc.check_ok
-                )
-            }
+            trace_inline_check(trace_handle, task_id, worker_id, turns_done, oc)
 
             if cur_rev_evidence.verify_passed and not evidence_matches_rev(cur_rev_evidence, oc_h, oc_t) {
                 cur_rev_evidence = RevisionEvidence(
@@ -5398,8 +5406,7 @@ priv fn run_agent_worker_wd_deadline(
                 if oc.is_submit {
                     did_submit = true
                     submission = oc.submission
-                    pending_batch_rejection = false
-                    save_pending_batch_rejection(state_dir, false, mut runtime_files)
+                    submitted_revision = (oc_h, oc_t)
                 }
                 if not did_submit and max_turns > 0 and ti == resp.tool_calls.len() - 1 {
                     let rem_nudge = wrap_up_nudge_remaining(turns_done, max(max_turns, 1), accepted_mutations, wrap_up_nudged)
@@ -5582,6 +5589,13 @@ priv fn run_agent_worker_wd_deadline(
     let reserved_cents_report = if use_micro_usd { snap.reserved_units / 10000 } else { snap.reserved_units }
 
     let (cur_gate_h, cur_gate_t) = capture_worktree_rev_before_deadline(workdir, has_git_repo, hard_deadline_ms)
+    if status == "submitted" {
+        if cur_gate_h == "" or cur_gate_h == "rev_error" or (cur_gate_h, cur_gate_t) != submitted_revision {
+            status = "submission_revision_changed"
+        } else {
+            save_tool_rejections(state_dir, [])?
+        }
+    }
     let gate_verified = evidence_matches_rev(cur_rev_evidence, cur_gate_h, cur_gate_t)
     let gate_ok = best_check_ok or gate_verified or best_test_pass_count >= 0
     let next_action = if (status == "submitted" or status == "completed") and gate_ok { "done" } else { "inspect_checkpoint_and_resume" }
@@ -5644,6 +5658,8 @@ priv fn run_agent_worker_wd_deadline(
         direct_mutations: accepted_mutations,
         post_delegate_head: "",
         post_delegate_tree: "",
+        submitted_head: submitted_revision.0,
+        submitted_tree: submitted_revision.1,
         runtime_files: runtime_files,
         preserved_notes: []
     ))
@@ -5755,23 +5771,7 @@ fn run_agent_loop(
 }
 
 priv fn sanitize_id(raw: str) -> str {
-    let sb = StrBuf.new(raw.len() + 8)
-    let mut i: i64 = 0
-    while i < raw.len() {
-        let b = raw.byte_at(i)
-        let ok_char = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
-        if ok_char {
-            sb.push(raw[i..i + 1])
-        } else {
-            sb.push("_")
-        }
-        i += 1
-    }
-    let out = sb.to_str()
-    if out == "" {
-        return "task"
-    }
-    return out
+    return effective_task_id(raw)
 }
 
 priv fn configure_repo_magic_merge(repo_dir: str, deadline_ms: i64) -> Result<(str, str), str> needs { fs, exec, env, clock } {
@@ -6135,6 +6135,22 @@ priv fn commit_worker_changes(
     return (ready, fail_phase, err_msg)
 }
 
+priv fn commit_submitted_worker(
+    rr: RunResult, wt_path: str, base_sha: str, task_id: str, worker_id: str,
+    owned_files: [str], allow_noop: bool, message: str, trace_handle: TraceHandle, deadline: i64
+) -> (bool, str, str, str) needs { fs, exec, clock } {
+    let actual = capture_worktree_rev_before_deadline(wt_path, true, deadline)
+    if actual.0 == "rev_error" or actual != (rr.submitted_head, rr.submitted_tree) {
+        return (false, "submission_revision_changed", "worker checkout changed after submission", "")
+    }
+    let (ok, phase, detail) = commit_worker_changes(wt_path, base_sha, task_id, worker_id, owned_files, allow_noop, message, trace_handle)
+    if not ok { return (false, phase, detail, "") }
+    match worker_cleanup_command(wt_path, "git", ["rev-parse", "HEAD"], deadline) {
+        Ok(sha) => return (true, phase, detail, sha.trim())
+        Err(e) => return (false, "commit_validation", e, "")
+    }
+}
+
 fn validate_salvage_candidate_commit(
     wt_path: str,
     base_sha: str,
@@ -6369,7 +6385,7 @@ struct PromotionFailure {
     retain: bool
 }
 
-priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, deadline_ms: i64) -> Result<void, PromotionFailure> needs { fs, exec, clock, rand } {
+priv fn promote_before_deadline(iw: IntegrationWorktree, policy: RefineryTargetPolicy, deadline_ms: i64) -> Result<void, PromotionFailure> needs { fs, exec, clock, rand } {
     if deadline_expired(deadline_ms) {
         return Err(PromotionFailure(detail: "hard_timeout before promotion", timeout_phase: "hard_timeout before promotion", completed: false, retain: false, recovery: None))
     }
@@ -6378,7 +6394,8 @@ priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, de
     let mut ref_state = "unknown"
     let mut checkout_verified = false
     let mut marker_clear_failed = false
-    match promote_integration_commit_with_status(iw, sha, tree, deadline_ms) {
+    let sha = policy.commit
+    match rf_promote_verified(policy, deadline_ms) {
         Ok(status) {
             match status {
                 None => return Ok()
@@ -6443,7 +6460,7 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
     if h_rc != 0 or t_rc != 0 { return Ok(("rev_parse", f"{h_err.trim()} {t_err.trim()}", 0, "", false, None)) }
     let sha = h_out.trim()
     let tree = t_out.trim()
-    rf_align_verify_modes(iw, sha, deadline_ms)?
+    let policy = rf_prepare_verification(iw, sha, tree, deadline_ms)?
     if verify_cmd.trim() != "" {
         let verified = exec_verifier_deadline(wp, verify_cmd, 60000, deadline_ms)
         match verified {
@@ -6473,7 +6490,7 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
             }
         }
     }
-    match promote_before_deadline(iw, sha, tree, deadline_ms) {
+    match promote_before_deadline(iw, policy, deadline_ms) {
         Ok(_) => return Ok(("", "", 0, "", false, None))
         Err(promotion) {
             let e = promotion.detail
@@ -6576,97 +6593,272 @@ priv fn empty_oracle_report() -> OracleReport {
     )
 }
 
-priv fn load_pending_batch_rejection(state_dir: str) -> bool needs { fs } {
-    let path = f"{state_dir}/pending_rejection.txt"
-    match fs_read_text(path) {
-        Ok(raw) => return raw.trim() != ""
-        Err(_) => return false
-    }
+priv fn save_worker_owner(repo: str, workdir: str, task_id: str, branch: str, base: str) -> Result<void, str> needs { fs } {
+    let state_dir = f"{workdir}/.mage"
+    let path = f"{state_dir}/worktree_owner.json"
+    if fs_exists(path)? { return Err(f"worker owner metadata already exists: {path}") }
+    fs_mkdir_all(state_dir)?
+    let data = f"{{\"owner\":\"mage\",\"repo\":{json_escape(repo)},\"task_id\":{json_escape(task_id)},\"branch\":{json_escape(branch)},\"base\":{json_escape(base)}}}"
+    let _ = fs_write_atomic(path, str_to_bytes(data))?
+    return Ok()
 }
 
-priv fn save_pending_batch_rejection(state_dir: str, pending: bool, mut runtime_files: [str]) needs { fs } {
-    let path = f"{state_dir}/pending_rejection.txt"
-    if not pending {
-        let _ = fs_remove(path)
-        return
+priv fn validate_worker_resume(repo: str, path: str, base_branch: str, base_sha: str, task_id: str, deadline: i64) -> Result<(str, str), str> needs { fs, exec, clock } {
+    if not fs_is_dir(path) { return Err(f"resume worktree is missing: {path}") }
+    let top = worker_cleanup_command(path, "git", ["rev-parse", "--show-toplevel"], deadline)?.trim()
+    let physical = worker_cleanup_command(path, "pwd", ["-P"], deadline)?.trim()
+    let repo_top = worker_cleanup_command(repo, "git", ["rev-parse", "--show-toplevel"], deadline)?.trim()
+    if top != physical or top == repo_top { return Err(f"resume path is not a separate worker worktree: {path}") }
+    let common_args = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+    let repo_common = worker_cleanup_command(repo, "git", common_args, deadline)?.trim()
+    let worker_common = worker_cleanup_command(path, "git", common_args, deadline)?.trim()
+    if worker_common != repo_common { return Err(f"resume worktree belongs to another repository: {path}") }
+    let branch = worker_cleanup_command(path, "git", ["symbolic-ref", "--short", "HEAD"], deadline)?.trim()
+    if branch == "" or branch == base_branch { return Err(f"invalid resume worker branch: {branch}") }
+    if worktree_registration(repo, top, branch) != "match" {
+        return Err(f"resume worktree is not registered: {path}")
     }
-    let _ = fs_mkdir_all(state_dir)
-    let _ = fs_write_text(path, "1\n")
-    if not str_list_contains(runtime_files, ".mage/pending_rejection.txt") {
-        runtime_files.push(".mage/pending_rejection.txt")
-    }
-}
-
-priv fn load_unresolved_check_files(state_dir: str) -> Map<str, bool> needs { fs } {
-    let mut out: Map<str, bool> = {}
-    let path = f"{state_dir}/unresolved_checks.txt"
-    match fs_read_text(path) {
-        Ok(raw) {
-            for line in raw.lines() {
-                let t = line.trim()
-                if t != "" {
-                    out.set(t, true)
-                }
-            }
+    let owner = read_worker_state(f"{path}/.mage/worktree_owner.json")?
+    if owner != "" {
+        let recorded_repo = json_get_str(owner, "repo")?
+        let recorded_common = worker_cleanup_command(recorded_repo, "git", common_args, deadline)?.trim()
+        if json_get_str(owner, "owner")? != "mage" or recorded_common != repo_common or effective_task_id(json_get_str(owner, "task_id")?) != effective_task_id(task_id) or json_get_str(owner, "branch")? != branch {
+            return Err(f"resume worker owner mismatch: {path}")
         }
-        Err(_) {}
+    } else if not branch.starts_with("mage/") or path_basename(top) != effective_task_id(task_id) {
+        return Err(f"resume worker ownership cannot be established: {path}")
     }
-    return out
+    let ancestor = worker_cleanup_command(path, "git", ["merge-base", base_sha, "HEAD"], deadline)?.trim()
+    let recorded_base = json_get_str(owner, "base").unwrap_or(ancestor)
+    if ancestor == "" or recorded_base != ancestor {
+        return Err(f"resume worker base mismatch: {path}")
+    }
+    let _ = load_tool_rejections(f"{path}/.mage")?
+    return Ok((branch, ancestor))
 }
 
-priv fn save_unresolved_check_files(state_dir: str, unresolved: Map<str, bool>, mut runtime_files: [str]) needs { fs } {
-    let path = f"{state_dir}/unresolved_checks.txt"
-    if unresolved.len() == 0 {
-        let _ = fs_remove(path)
-        return
-    }
-    let _ = fs_mkdir_all(state_dir)
-    let _ = fs_write_text(path, str_join(unresolved.keys(), "\n") + "\n")
-    if not str_list_contains(runtime_files, ".mage/unresolved_checks.txt") {
-        runtime_files.push(".mage/unresolved_checks.txt")
+priv fn read_worker_state(path: str) -> Result<str, str> needs { fs } {
+    if not fs_exists(path)? { return Ok("") }
+    match fs_read_text(path) {
+        Ok(raw) => return Ok(raw)
+        Err(e) => return Err(f"worker journal {path}: {e}")
     }
 }
 
-priv fn has_unresolved_inline_checks(workdir: str, state_dir: str, mut unresolved: Map<str, bool>, mut runtime_files: [str], deadline_ms: i64) -> bool needs { fs, exec, env, clock } {
-    if unresolved.len() == 0 {
-        return false
+priv fn check_rejection(path: str, digest: str) -> str {
+    return "check:" + json_encode([path, digest])
+}
+
+priv fn check_rejection_fields(record: str) -> Result<(str, str), str> {
+    let fields = json_array_items(record[6..])?
+    if fields.len() != 2 { return Err("invalid worker check journal entry") }
+    return Ok((json_parse_str(fields[0])?, json_parse_str(fields[1])?))
+}
+
+priv fn load_tool_rejections(state_dir: str) -> Result<[str], str> needs { fs } {
+    let raw = read_worker_state(f"{state_dir}/pending_rejection.txt")?.trim()
+    let checks = read_worker_state(f"{state_dir}/unresolved_checks.txt")?
+    if raw == "" or raw == "1" {
+        let mut entries: [str] = []
+        for path in checks.lines() {
+            if path != "" { entries.push(check_rejection(path, "")) }
+        }
+        if raw != "" or entries.len() > 0 { entries.push("submit") }
+        return Ok(entries)
     }
-    let keys = unresolved.keys()
-    let env_map: Map<str, str> = {}
-    let magic_bin = resolve_magic_bin()
-    let mut still_failing = false
-    for rel in keys {
-        let full = match safe_resolve_path(workdir, rel) {
-            Ok(p) => p
-            Err(_) {
-                unresolved.remove(rel)
+    let records = json_array_items(raw)?
+    let mut entries: [str] = []
+    for entry in records {
+        let key = json_get_str("{\"key\":" + entry + "}", "key")?
+        if not str_list_contains(entries, key) { entries.push(key) }
+    }
+    return Ok(entries)
+}
+
+priv fn save_tool_rejections(state_dir: str, entries: [str]) -> Result<void, str> needs { fs } {
+    let pending = f"{state_dir}/pending_rejection.txt"
+    let unresolved = f"{state_dir}/unresolved_checks.txt"
+    if entries.len() == 0 {
+        if fs_exists(unresolved)? and fs_remove(unresolved) != 0 { return Err(f"cannot clear {unresolved}") }
+        if fs_exists(pending)? and fs_remove(pending) != 0 { return Err(f"cannot clear {pending}") }
+        return Ok()
+    }
+    let mut checks: [str] = []
+    for entry in entries {
+        if entry.starts_with("check:") { checks.push(check_rejection_fields(entry)?.0) }
+    }
+    fs_mkdir_all(state_dir)?
+    let _ = fs_write_atomic(pending, str_to_bytes(json_encode(entries) + "\n"))?
+    if checks.len() > 0 {
+        let _ = fs_write_atomic(unresolved, str_to_bytes(str_join(checks, "\n") + "\n"))?
+    } else if fs_exists(unresolved)? and fs_remove(unresolved) != 0 {
+        return Err(f"cannot clear {unresolved}")
+    }
+    return Ok()
+}
+
+priv fn tool_changes_candidate(name: str) -> bool {
+    return not tool_is_submit(name) and not is_read_only_tool(name) and name != "job_status" and name != "job_logs" and name != "job_list"
+}
+
+priv fn tool_is_submit(name: str) -> bool {
+    return name == "submit" or name == "submit_task"
+}
+
+priv fn tool_rejection_key(call: ToolCall) -> str {
+    let path = json_get_str(call.input_json, "path").unwrap_or("")
+    if (call.name == "write" or call.name == "write_file" or call.name == "edit" or call.name == "edit_file") and path != "" {
+        let (norm, _) = normalize_owned_path(path)
+        return "path:" + norm
+    }
+    if call.name == "run" {
+        return "run:" + sha256_hex(json_encode([parse_json_str_or(call.input_json, "cmd", ""), json_encode(parse_json_str_list(call.input_json, "args"))]))
+    }
+    return "tool:" + make_repeat_call_key(call.name, call.input_json)
+}
+
+priv fn start_worker_tool(workdir: str, call: ToolCall) -> Result<[str], str> needs { fs } {
+    let state_dir = f"{workdir}/.mage"
+    let prior = load_tool_rejections(state_dir)?
+    let mut entries = prior
+    if not str_list_contains(entries, "submit") { entries.push("submit") }
+    let key = tool_rejection_key(call)
+    let active = if key.starts_with("path:") {
+        if key.ends_with(".mg") { check_rejection(key[5..], "") } else { key }
+    } else { "rescan:" + call.id }
+    if not str_list_contains(entries, active) { entries.push(active) }
+    save_tool_rejections(state_dir, entries)?
+    return Ok(prior)
+}
+
+priv fn finish_worker_tool(workdir: str, call: ToolCall, outcome: ToolExecOutcome, prior: [str], expired: bool) -> Result<void, str> needs { fs, exec, clock } {
+    let key = tool_rejection_key(call)
+    let path = if key.starts_with("path:") { key[5..] } else { "" }
+    let changed = outcome.ok and not is_noop_mutation_output(outcome.output)
+    let mut entries: [str] = ["submit"]
+    let mut missing_checks: [str] = []
+    for old in prior {
+        if old == "submit" or old.starts_with("rescan:") { continue }
+        if old == key and changed and not expired { continue }
+        if old.starts_with("check:") {
+            let (old_path, old_digest) = check_rejection_fields(old)?
+            if old_path == path and changed and outcome.ran_check and not expired { continue }
+            if call.name == "run" and outcome.ok and old_digest != "" and not fs_exists(f"{workdir}/{old_path}")? {
+                missing_checks.push(old)
                 continue
             }
         }
-        let exists = match fs_exists(full) {
-            Ok(b) => b
-            Err(_) => false
-        }
-        if not exists {
-            unresolved.remove(rel)
-            continue
-        }
-        let cap = deadline_timeout(15000, deadline_ms)
-        match exec_run_ex(magic_bin, ["check", rel], workdir, env_map, "", cap) {
-            Ok(t) {
-                if t.0 == 0 {
-                    unresolved.remove(rel)
-                } else {
-                    still_failing = true
+        entries.push(old)
+    }
+    if expired and path != "" {
+        entries.push(if path.ends_with(".mg") { check_rejection(path, "") } else { key })
+    } else if not expired and not outcome.ok {
+        entries.push(key)
+    } else if outcome.ran_check and not outcome.check_ok {
+        let digest = hash_file_bytes_sha256(f"{workdir}/{path}")?
+        entries.push(check_rejection(path, digest))
+    }
+    if missing_checks.len() > 0 {
+        let (_, paths) = git_changed_paths(workdir, "", false, 0)?
+        for old in missing_checks {
+            let (old_path, digest) = check_rejection_fields(old)?
+            let mut destination = ""
+            for candidate in paths {
+                if candidate != old_path and candidate.ends_with(".mg") and fs_exists(f"{workdir}/{candidate}")? and hash_file_bytes_sha256(f"{workdir}/{candidate}")? == digest {
+                    if destination != "" {
+                        destination = ""
+                        break
+                    }
+                    destination = candidate
                 }
             }
-            Err(_) {
-                still_failing = true
-            }
+            entries.push(if destination == "" { old } else { check_rejection(destination, digest) })
         }
     }
-    save_unresolved_check_files(state_dir, unresolved, mut runtime_files)
-    return still_failing
+    save_tool_rejections(f"{workdir}/.mage", entries)?
+    return Ok()
+}
+
+priv fn git_changed_paths(workdir: str, base_sha: str, include_commits: bool, deadline_ms: i64) -> Result<([str], [str]), str> needs { exec, clock } {
+    let raw = worker_cleanup_command(workdir, "git", ["--no-optional-locks", "-c", "core.filemode=true", "status", "--porcelain", "-z", "--untracked-files=all"], deadline_ms)?
+    let fields = worker_cleanup_nul_fields(raw)?
+    let mut dirty: [str] = []
+    let mut i = 0
+    while i < fields.len() {
+        let field = fields[i]
+        i += 1
+        if field.len() < 4 or field[2..3] != " " { return Err("malformed Git status") }
+        let status = field[..2]
+        for pos in 0..2 {
+            if not " MADRCUT?".contains(status[pos..pos + 1]) { return Err("invalid Git status code") }
+        }
+        let path = field[3..]
+        if status != "??" or not is_worker_porcelain_runtime_path(path) {
+            if not str_list_contains(dirty, path) { dirty.push(path) }
+        }
+        if status.contains("R") or status.contains("C") {
+            if i >= fields.len() { return Err("incomplete Git rename status") }
+            let source = fields[i]
+            i += 1
+            if not str_list_contains(dirty, source) { dirty.push(source) }
+        }
+    }
+    let mut changed = dirty
+    if base_sha != "" and include_commits {
+        let committed = worker_cleanup_command(workdir, "git", ["diff", "--name-only", "-z", "--no-renames", f"{base_sha}..HEAD"], deadline_ms)?
+        for p in worker_cleanup_nul_fields(committed)? {
+            if not str_list_contains(changed, p) { changed.push(p) }
+        }
+    }
+    return Ok((dirty, changed))
+}
+
+priv fn check_submitted_source(workdir: str, base_sha: str, state_dir: str, deadline_ms: i64) -> Result<void, str> needs { fs, exec, env, clock } {
+    let entries = load_tool_rejections(state_dir)?
+    let mut paths: [str] = []
+    if base_sha != "" {
+        let (_, changed) = git_changed_paths(workdir, base_sha, true, deadline_ms)?
+        for path in changed {
+            if path.ends_with(".mg") and fs_exists(f"{workdir}/{path}")? { paths.push(path) }
+        }
+    }
+    let mut failures: [str] = []
+    for entry in entries {
+        if entry.starts_with("check:") {
+            let (path, failed_digest) = check_rejection_fields(entry)?
+            let full = safe_resolve_path(workdir, path)?
+            if not fs_exists(full)? {
+                failures.push(entry)
+            } else {
+                if failed_digest != "" and hash_file_bytes_sha256(full)? == failed_digest { failures.push(entry) }
+                if not str_list_contains(paths, path) { paths.push(path) }
+            }
+        } else if entry != "submit" and not entry.starts_with("rescan:") {
+            failures.push(entry)
+        }
+    }
+    for path in paths {
+        if deadline_expired(deadline_ms) { return Err("hard_timeout") }
+        let (_, ok, _, _) = run_inline_magic_check_timeout(workdir, path, deadline_timeout(10000, deadline_ms))
+        if not ok {
+            let failure = check_rejection(path, hash_file_bytes_sha256(f"{workdir}/{path}")?)
+            if not str_list_contains(failures, failure) { failures.push(failure) }
+        }
+    }
+    if failures.len() > 0 {
+        failures.push("submit")
+        save_tool_rejections(state_dir, failures)?
+        return Err("earlier tool call or inline check failed; fix the error before submitting")
+    }
+    return Ok()
+}
+
+priv fn rejection_outcome(mut outcome: ToolExecOutcome, message: str) -> ToolExecOutcome {
+    outcome.ok = false
+    outcome.is_submit = false
+    outcome.exit_code = 1
+    outcome.output = message
+    return outcome
 }
 
 priv fn resolve_route_api_key_override(route: ModelRoute, fallback_key: str) -> str needs { env } {
@@ -6770,34 +6962,17 @@ priv fn team_worker_loop(
         let mut wt_err = ""
         let mut wt_timed_out = false
         let mut setup_failure = rf_setup_failure("")
-        if job.resume_worktree.trim() != "" and fs_is_dir(job.resume_worktree.trim()) {
+        if job.resume_worktree.trim() != "" {
             let res_t0 = now_ms()
             wt_path = job.resume_worktree.trim()
             resumed_from = wt_path
-            match git_before_deadline(wt_path, ["rev-parse", "--abbrev-ref", "HEAD"], 10000, parent_deadline_ms) {
-                Ok(bt) {
-                    let (brc, bout, berr) = bt
-                    if brc == 0 and bout.trim() != "" and bout.trim() != "HEAD" {
-                        branch = bout.trim()
-                        wt_ok = true
-                    } else {
-                        wt_err = f"resume worktree branch check failed: {berr.trim()}"
-                    }
+            match validate_worker_resume(repo_dir, wt_path, base_branch, base_sha, task.id, parent_deadline_ms) {
+                Ok(info) {
+                    branch = info.0
+                    eff_base_sha = info.1
+                    wt_ok = true
                 }
-                Err(e) {
-                    wt_err = f"resume worktree git error: {e}"
-                }
-            }
-            if wt_ok {
-                match git_before_deadline(wt_path, ["merge-base", base_sha, "HEAD"], 10000, parent_deadline_ms) {
-                    Ok(mb) {
-                        let (mb_rc, mb_out, _) = mb
-                        if mb_rc == 0 and mb_out.trim() != "" {
-                            eff_base_sha = mb_out.trim()
-                        }
-                    }
-                    Err(_) {}
-                }
+                Err(e) => wt_err = e
             }
             let res_t1 = now_ms()
             trace_emit_worktree_op(
@@ -6836,17 +7011,12 @@ priv fn team_worker_loop(
                     wt_ok = true
                     wt_owned_by_mage = true
                     pre_existing_mage_files = snapshot_worker_mage_files(wt_path, parent_deadline_ms)
-                    let owner_path = f"{wt_path}/.mage/worktree_owner.json"
-                    let own_json = f"{{\"owner\":\"mage\",\"repo\":{json_escape(repo_dir)},\"task_id\":{json_escape(task.id)},\"branch\":{json_escape(branch)}}}"
-                    match pre_existing_mage_files {
-                        Ok(files) {
-                            if not str_list_contains(files, ".mage/worktree_owner.json") and fs_exists(owner_path) == Ok(false) {
-                                if fs_mkdir_all(f"{wt_path}/.mage").is_ok() and fs_write_text(owner_path, own_json).is_ok() {
-                                    runtime_files.push(".mage/worktree_owner.json")
-                                }
-                            }
+                    match save_worker_owner(repo_dir, wt_path, task.id, branch, base_sha) {
+                        Ok(_) => runtime_files.push(".mage/worktree_owner.json")
+                        Err(e) {
+                            wt_ok = false
+                            wt_err = e
                         }
-                        Err(_) {}
                     }
                 }
                 Err(e) {
@@ -7053,6 +7223,7 @@ priv fn team_worker_loop(
         )
 
         let mut ready_to_merge = false
+        let mut submitted_commit = ""
         let mut commit_failure_phase = ""
         let mut merge_deadline_ms = parent_deadline_ms
         match run_res {
@@ -7081,44 +7252,20 @@ priv fn team_worker_loop(
                 rep.pricing_known = rr.pricing_known
                 rep.unknown_cost_turns = rr.unknown_cost_turns
                 if rr.status == "submitted" {
-                    let (cm_ready, cm_phase, cm_err) = commit_worker_changes(
-                        wt_path,
+                    let (cm_ready, cm_phase, cm_err, commit) = commit_submitted_worker(
+                        rr, wt_path,
                         eff_base_sha,
                         task.id,
                         worker_id,
                         task.owned_files,
                         task.allow_noop,
                         f"mage: {task.id}",
-                        trace_handle
+                        trace_handle, merge_deadline_ms
                     )
                     ready_to_merge = cm_ready
+                    submitted_commit = commit
                     commit_failure_phase = cm_phase
                     rep.error_msg = cm_err
-                } else if should_salvage_max_turns_checkpoint(
-                    rr.status,
-                    max(rr.accepted_mutations, 0),
-                    rr.best_checkpoint_sha,
-                    max(rr.best_test_pass_count, -1),
-                    oracle_cmd.trim() != ""
-                ) {
-                    let (sv_ready, sv_phase, sv_err) = salvage_best_checkpoint_in_worktree(
-                        wt_path,
-                        eff_base_sha,
-                        rr.best_checkpoint_sha,
-                        task.id,
-                        worker_id,
-                        task.owned_files,
-                        task.allow_noop,
-                        trace_handle
-                    )
-                    if sv_ready {
-                        ready_to_merge = true
-                        rep.submission = "auto-salvaged green best_checkpoint on max_turns"
-                    } else {
-                        ready_to_merge = false
-                        commit_failure_phase = sv_phase
-                        rep.error_msg = f"salvage failed ({sv_err}); worker finished with status={rr.status}"
-                    }
                 } else {
                     rep.error_msg = f"worker finished with status={rr.status}"
                     commit_failure_phase = rr.status
@@ -7144,6 +7291,7 @@ priv fn team_worker_loop(
                     eff_rev_key,
                     wt_path,
                     eff_base_sha,
+                    submitted_commit,
                     contract_text,
                     task.owned_files,
                     budget_wait_ms,
@@ -7252,22 +7400,23 @@ priv fn team_worker_loop(
                             rep.best_turn = rep.turns
                             rep.best_checkpoint_sha = frr.best_checkpoint_sha
                         }
-                        if frr.status != "submitted" and frr.status != "completed" {
+                        if frr.status != "submitted" {
                             ready_to_merge = false
                             commit_failure_phase = "peer_review_rejected"
                             rep.error_msg = f"peer_review fix did not complete (status={frr.status}): {verdict.reason}"
                             break
                         }
-                        let (cm_ok2, cm_p2, cm_e2) = commit_worker_changes(
-                            wt_path,
+                        let (cm_ok2, cm_p2, cm_e2, fixed_commit) = commit_submitted_worker(
+                            frr, wt_path,
                             eff_base_sha,
                             task.id,
                             worker_id,
                             task.owned_files,
                             task.allow_noop,
                             f"mage: {task.id} (review cycle {cycle})",
-                            trace_handle
+                            trace_handle, merge_deadline_ms
                         )
+                        submitted_commit = fixed_commit
                         if not cm_ok2 {
                             ready_to_merge = false
                             commit_failure_phase = cm_p2
@@ -7334,7 +7483,7 @@ priv fn team_worker_loop(
                     Err(_) {}
                 }
                 let tm0 = now_ms()
-                let iso_res = integrate_without_oracle_deadline(repo_dir, base_branch, branch, task.id, verify_cmd, task.owned_files, merge_deadline_ms)
+                let iso_res = integrate_without_oracle_deadline(repo_dir, base_branch, submitted_commit, task.id, verify_cmd, task.owned_files, merge_deadline_ms)
                 let iso_dur = max(now_ms() - tm0, 0)
                 if verify_cmd.trim() != "" and build_permit.is_ok() {
                     coord_release_build(coord)
@@ -7366,7 +7515,7 @@ priv fn team_worker_loop(
                     }
                     Ok(iw) {
                         let wp = iw.worktree_path
-                        match git_before_deadline(wp, ["-c", "user.name=mage", "-c", "user.email=mage@local", "merge", "--no-ff", "--no-edit", branch], 30000, merge_deadline_ms) {
+                        match git_before_deadline(wp, ["-c", "user.name=mage", "-c", "user.email=mage@local", "merge", "--no-ff", "--no-edit", submitted_commit], 30000, merge_deadline_ms) {
                             Err(e) {
                                 merge_ms = max(now_ms() - tm0, 0)
                                 failure_phase = "merge_exec_error"
@@ -7394,155 +7543,173 @@ priv fn team_worker_loop(
                                         failure_phase = "rev_parse"
                                         rep.error_msg = f"failed to capture evaluated commit: {ev_h_err.trim()} {ev_t_err.trim()}"
                                     } else {
-                                        let mut verify_passed = true
-                                        if verify_cmd.trim() != "" {
-                                            let mut v_res: Result<(i64, str, str), str> = Err("hard_timeout")
-                                            match acquire_build_before_deadline(coord, merge_deadline_ms) {
-                                                Err(e) => v_res = Err(e)
-                                                Ok(wait_ms) {
-                                                    verify_wait_ms = wait_ms
-                                                    let tv0 = now_ms()
-                                                    v_res = exec_verifier_deadline(wp, verify_cmd, 60000, merge_deadline_ms)
-                                                    verify_ms = max(now_ms() - tv0, 0)
-                                                    coord_release_build(coord)
-                                                }
+                                        match rf_prepare_verification(iw, evaluated_sha, evaluated_tree, merge_deadline_ms) {
+                                            Err(e) {
+                                                failure_phase = "verification_policy"
+                                                rep.error_msg = e
                                             }
-                                            match v_res {
-                                                Ok(v_tup) {
-                                                    let (v_rc, v_out, v_err) = v_tup
-                                                    if v_rc != 0 {
-                                                        verify_passed = false
-                                                        failure_phase = "verify_failed"
-                                                        let detail = if v_err.trim() != "" { v_err.trim() } else { v_out.trim() }
-                                                        let clipped = if detail.len() > 300 { detail[..300] } else { detail }
-                                                        rep.error_msg = f"verify_failed (rc={v_rc}): {clipped}"
+                                            Ok(policy) {
+                                                let mut verify_passed = true
+                                                if verify_cmd.trim() != "" {
+                                                    let mut v_res: Result<(i64, str, str), str> = Err("hard_timeout")
+                                                    match acquire_build_before_deadline(coord, merge_deadline_ms) {
+                                                        Err(e) => v_res = Err(e)
+                                                        Ok(wait_ms) {
+                                                            verify_wait_ms = wait_ms
+                                                            let tv0 = now_ms()
+                                                            v_res = exec_verifier_deadline(wp, verify_cmd, 60000, merge_deadline_ms)
+                                                            verify_ms = max(now_ms() - tv0, 0)
+                                                            coord_release_build(coord)
+                                                        }
+                                                    }
+                                                    match v_res {
+                                                        Ok(v_tup) {
+                                                            let (v_rc, v_out, v_err) = v_tup
+                                                            if v_rc != 0 {
+                                                                verify_passed = false
+                                                                failure_phase = "verify_failed"
+                                                                let detail = if v_err.trim() != "" { v_err.trim() } else { v_out.trim() }
+                                                                let clipped = if detail.len() > 300 { detail[..300] } else { detail }
+                                                                rep.error_msg = f"verify_failed (rc={v_rc}): {clipped}"
+                                                            }
+                                                        }
+                                                        Err(e) {
+                                                            verify_passed = false
+                                                            failure_phase = "verify_error"
+                                                            rep.error_msg = f"verify_error: {e}"
+                                                        }
                                                     }
                                                 }
-                                                Err(e) {
-                                                    verify_passed = false
-                                                    failure_phase = "verify_error"
-                                                    rep.error_msg = f"verify_error: {e}"
+                                                if verify_passed and not deadline_expired(merge_deadline_ms) {
+                                                    match check_integration_worktree_clean_before_deadline(wp, merge_deadline_ms) {
+                                                        Ok(_) {}
+                                                        Err(de) {
+                                                            verify_passed = false
+                                                            failure_phase = "dirty_after_verify"
+                                                            rep.error_msg = de
+                                                        }
+                                                    }
                                                 }
-                                            }
-                                        }
-                                        if verify_passed and not deadline_expired(merge_deadline_ms) {
-                                            match check_integration_worktree_clean_before_deadline(wp, merge_deadline_ms) {
-                                                Ok(_) {}
-                                                Err(de) {
-                                                    verify_passed = false
-                                                    failure_phase = "dirty_after_verify"
-                                                    rep.error_msg = de
+                                                if verify_passed and not deadline_expired(merge_deadline_ms) {
+                                                    match verify_branch_owned_files_before_deadline(wp, iw.base_sha, evaluated_sha, task.owned_files, merge_deadline_ms) {
+                                                        Ok(_) {}
+                                                        Err(oe) {
+                                                            verify_passed = false
+                                                            failure_phase = "ownership_violation"
+                                                            rep.error_msg = oe
+                                                        }
+                                                    }
                                                 }
-                                            }
-                                        }
-                                        if verify_passed and not deadline_expired(merge_deadline_ms) {
-                                            match verify_branch_owned_files_before_deadline(wp, iw.base_sha, evaluated_sha, task.owned_files, merge_deadline_ms) {
-                                                Ok(_) {}
-                                                Err(oe) {
-                                                    verify_passed = false
-                                                    failure_phase = "ownership_violation"
-                                                    rep.error_msg = oe
+                                                if verify_passed {
+                                                    match rf_revalidate_verification(policy, merge_deadline_ms) {
+                                                        Ok(_) {}
+                                                        Err(e) {
+                                                            verify_passed = false
+                                                            failure_phase = "verification_policy"
+                                                            rep.error_msg = e
+                                                        }
+                                                    }
                                                 }
-                                            }
-                                        }
-                                        if verify_passed and not deadline_expired(merge_deadline_ms) {
-                                            let mut prev_or = empty_oracle_report()
-                                            lock oracle_mu as cur_or {
-                                                prev_or = cur_or
-                                            }
-                                            match run_oracle_cmd(wp, oracle_cmd, coord, merge_deadline_ms) {
-                                                Err(oerr) {
-                                                    failure_phase = "oracle_error"
-                                                    rep.error_msg = oerr
-                                                }
-                                                Ok(otup) {
-                                                    let (new_or, o_dur) = otup
-                                                    verify_ms = verify_ms + o_dur
-                                                    let regressed = compute_effective_regressions(prev_or, new_or)
-                                                    let accepted = oracle_accept_merge(
-                                                        max(prev_or.score, 0),
-                                                        max(new_or.score, 0),
-                                                        max(prev_or.total, 0),
-                                                        max(new_or.total, 0),
-                                                        max(prev_or.zero_loss, 0),
-                                                        max(new_or.zero_loss, 0),
-                                                        max(prev_or.holdout_score, 0),
-                                                        max(new_or.holdout_score, 0),
-                                                        max(prev_or.holdout_total, 0),
-                                                        max(new_or.holdout_total, 0),
-                                                        max(regressed, 0)
-                                                    )
-                                                    trace_emit_oracle_eval(
-                                                        trace_handle,
-                                                        task.id,
-                                                        wave,
-                                                        new_or.score,
-                                                        new_or.total,
-                                                        new_or.holdout_score,
-                                                        new_or.holdout_total,
-                                                        new_or.zero_loss,
-                                                        regressed,
-                                                        accepted,
-                                                        o_dur
-                                                    )
-                                                    if deadline_expired(merge_deadline_ms) {
-                                                        failure_phase = "hard_timeout"
-                                                    } else if accepted {
-                                                        match promote_before_deadline(iw, evaluated_sha, evaluated_tree, merge_deadline_ms) {
-                                                            Ok(_) {
-                                                                lock oracle_mu as mut cur_or {
-                                                                    cur_or = new_or
-                                                                }
-                                                                merge_ok = true
-                                                            }
-                                                            Err(promotion) {
-                                                                let pe = promotion.detail
-                                                                promotion_timeout_phase = promotion.timeout_phase
-                                                                merge_timed_out = merge_timed_out or promotion.timeout_phase != ""
-                                                                retain_integration = retain_integration or promotion.retain
-                                                                if promotion.completed {
-                                                                    merge_ok = true
-                                                                    lock oracle_mu as mut cur_or {
-                                                                        cur_or = new_or
+                                                if verify_passed and not deadline_expired(merge_deadline_ms) {
+                                                    let mut prev_or = empty_oracle_report()
+                                                    lock oracle_mu as cur_or {
+                                                        prev_or = cur_or
+                                                    }
+                                                    match run_oracle_cmd(wp, oracle_cmd, coord, merge_deadline_ms) {
+                                                        Err(oerr) {
+                                                            failure_phase = "oracle_error"
+                                                            rep.error_msg = oerr
+                                                        }
+                                                        Ok(otup) {
+                                                            let (new_or, o_dur) = otup
+                                                            verify_ms = verify_ms + o_dur
+                                                            let regressed = compute_effective_regressions(prev_or, new_or)
+                                                            let accepted = oracle_accept_merge(
+                                                                max(prev_or.score, 0),
+                                                                max(new_or.score, 0),
+                                                                max(prev_or.total, 0),
+                                                                max(new_or.total, 0),
+                                                                max(prev_or.zero_loss, 0),
+                                                                max(new_or.zero_loss, 0),
+                                                                max(prev_or.holdout_score, 0),
+                                                                max(new_or.holdout_score, 0),
+                                                                max(prev_or.holdout_total, 0),
+                                                                max(new_or.holdout_total, 0),
+                                                                max(regressed, 0)
+                                                            )
+                                                            trace_emit_oracle_eval(
+                                                                trace_handle,
+                                                                task.id,
+                                                                wave,
+                                                                new_or.score,
+                                                                new_or.total,
+                                                                new_or.holdout_score,
+                                                                new_or.holdout_total,
+                                                                new_or.zero_loss,
+                                                                regressed,
+                                                                accepted,
+                                                                o_dur
+                                                            )
+                                                            if deadline_expired(merge_deadline_ms) {
+                                                                failure_phase = "hard_timeout"
+                                                            } else if accepted {
+                                                                match promote_before_deadline(iw, policy, merge_deadline_ms) {
+                                                                    Ok(_) {
+                                                                        lock oracle_mu as mut cur_or {
+                                                                            cur_or = new_or
+                                                                        }
+                                                                        merge_ok = true
                                                                     }
-                                                                } else if pe.starts_with("dirty_after_verify") {
-                                                                    failure_phase = "dirty_after_verify"
-                                                                } else if pe.starts_with("base_dirty") {
-                                                                    failure_phase = "base_dirty"
-                                                                } else if pe.starts_with("base_moved") {
-                                                                    failure_phase = "base_moved"
-                                                                } else {
-                                                                    failure_phase = if promotion.timeout_phase != "" { "hard_timeout" } else { "base_advance" }
+                                                                    Err(promotion) {
+                                                                        let pe = promotion.detail
+                                                                        promotion_timeout_phase = promotion.timeout_phase
+                                                                        merge_timed_out = merge_timed_out or promotion.timeout_phase != ""
+                                                                        retain_integration = retain_integration or promotion.retain
+                                                                        if promotion.completed {
+                                                                            merge_ok = true
+                                                                            lock oracle_mu as mut cur_or {
+                                                                                cur_or = new_or
+                                                                            }
+                                                                        } else if pe.starts_with("dirty_after_verify") {
+                                                                            failure_phase = "dirty_after_verify"
+                                                                        } else if pe.starts_with("base_dirty") {
+                                                                            failure_phase = "base_dirty"
+                                                                        } else if pe.starts_with("base_moved") {
+                                                                            failure_phase = "base_moved"
+                                                                        } else {
+                                                                            failure_phase = if promotion.timeout_phase != "" { "hard_timeout" } else { "base_advance" }
+                                                                        }
+                                                                        rep.error_msg = pe
+                                                                    }
                                                                 }
-                                                                rep.error_msg = pe
+                                                            } else {
+                                                                failure_phase = "oracle_rejected"
+                                                                let why = if new_or.total < prev_or.total or new_or.holdout_total < prev_or.holdout_total {
+                                                                    f"denominator_shrunk: total={prev_or.total}->{new_or.total} holdout_total={prev_or.holdout_total}->{new_or.holdout_total}"
+                                                                } else if regressed > 0 {
+                                                                    f"regression_detected: regressed={regressed} score={prev_or.score}->{new_or.score}"
+                                                                } else if new_or.holdout_score < prev_or.holdout_score {
+                                                                    f"holdout_regressed: {prev_or.holdout_score}->{new_or.holdout_score}"
+                                                                } else {
+                                                                    f"no_monotonic_improvement: score={prev_or.score}->{new_or.score} zero_loss={prev_or.zero_loss}->{new_or.zero_loss}"
+                                                                }
+                                                                rep.error_msg = f"oracle_rejected: {why}"
+                                                                trace_emit_oracle_rejected(
+                                                                    trace_handle,
+                                                                    task.id,
+                                                                    worker_id,
+                                                                    wave,
+                                                                    prev_or.score,
+                                                                    new_or.score,
+                                                                    prev_or.holdout_score,
+                                                                    new_or.holdout_score,
+                                                                    regressed,
+                                                                    why,
+                                                                    branch,
+                                                                    wt_path
+                                                                )
                                                             }
                                                         }
-                                                    } else {
-                                                        failure_phase = "oracle_rejected"
-                                                        let why = if new_or.total < prev_or.total or new_or.holdout_total < prev_or.holdout_total {
-                                                            f"denominator_shrunk: total={prev_or.total}->{new_or.total} holdout_total={prev_or.holdout_total}->{new_or.holdout_total}"
-                                                        } else if regressed > 0 {
-                                                            f"regression_detected: regressed={regressed} score={prev_or.score}->{new_or.score}"
-                                                        } else if new_or.holdout_score < prev_or.holdout_score {
-                                                            f"holdout_regressed: {prev_or.holdout_score}->{new_or.holdout_score}"
-                                                        } else {
-                                                            f"no_monotonic_improvement: score={prev_or.score}->{new_or.score} zero_loss={prev_or.zero_loss}->{new_or.zero_loss}"
-                                                        }
-                                                        rep.error_msg = f"oracle_rejected: {why}"
-                                                        trace_emit_oracle_rejected(
-                                                            trace_handle,
-                                                            task.id,
-                                                            worker_id,
-                                                            wave,
-                                                            prev_or.score,
-                                                            new_or.score,
-                                                            prev_or.holdout_score,
-                                                            new_or.holdout_score,
-                                                            regressed,
-                                                            why,
-                                                            branch,
-                                                            wt_path
-                                                        )
                                                     }
                                                 }
                                             }
@@ -7604,6 +7771,10 @@ priv fn team_worker_loop(
 
         let ref_t1 = now_ms()
         if ref_acquired {
+            if retain_integration and not merge_ok {
+                coord_mark_refinery_poisoned(coord, rep.error_msg)
+                trace_mark_refinery_poisoned(trace_handle)
+            }
             coord_release_refinery(coord, merge_ok)
         }
         watchdog_record_task_finish(wd, worker_id, merge_ok, ref_t1)
@@ -7649,15 +7820,7 @@ priv fn team_worker_loop(
 }
 
 priv fn parse_usd_to_micro(raw: str) -> Result<i64, str> {
-    match raw.trim().parse_f64() {
-        Some(v) {
-            if v < 0.0 {
-                return Err("budget must be >= 0")
-            }
-            return Ok(i64(v * 1000000.0 + 0.5))
-        }
-        None => return Err("invalid --budget-usd value")
-    }
+    return parse_budget_usd_to_micro(raw)
 }
 
 fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clock, async, rand } {
@@ -7713,6 +7876,7 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
             cli_max_builds = match val.parse_i64() { Some(n) => n, None => return Err("invalid --max-builds") }
         } else if flag == "--budget-micro-usd" {
             cli_budget_micro = match val.parse_i64() { Some(n) => n, None => return Err("invalid --budget-micro-usd") }
+            if not budget_cap_is_valid(cli_budget_micro) { return Err("invalid --budget-micro-usd") }
         } else if flag == "--budget-usd" {
             cli_budget_micro = parse_usd_to_micro(val)?
         } else if flag == "--budget-wait-ms" {
@@ -7752,6 +7916,11 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     let recipe = parse_team_recipe(raw_recipe)?
 
     let max_workers = if cli_workers > 0 { cli_workers } else { recipe.max_workers }
+    let mut scopes: [DelegateSpec] = []
+    for t in recipe.tasks {
+        scopes.push(DelegateSpec(task_id: t.id, role: t.role, prompt: t.prompt, owned_files: t.owned_files, depends_on: []))
+    }
+    validate_task_assignments(scopes, max_workers > 1 and scopes.len() > 1)?
     let max_provider = if cli_max_provider > 0 {
         cli_max_provider
     } else if recipe.max_provider_inflight > 0 {
@@ -7769,23 +7938,13 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     } else {
         16384
     }
+    let proj_cfg = load_mage_config_with_user(recipe.repo_dir, "")?
     let cli_v = cli_verify_cmd.trim()
-    let mut verify_cmd = if cli_v != "" { cli_v } else { recipe.verify_cmd.trim() }
+    let recipe_v = recipe.verify_cmd.trim()
+    let project_v = proj_cfg.default_verify_cmd.trim()
+    let verify_cmd = if cli_v != "" { cli_v } else if recipe_v != "" { recipe_v } else if project_v != "" { project_v } else { auto_detect_verify_cmd(recipe.repo_dir) }
     if verify_cmd == "" and not recipe.allow_unverified {
-        match load_mage_config_with_user(recipe.repo_dir, "") {
-            Ok(proj_cfg) {
-                if proj_cfg.default_verify_cmd.trim() != "" {
-                    verify_cmd = proj_cfg.default_verify_cmd.trim()
-                }
-            }
-            Err(_) {}
-        }
-    }
-    if verify_cmd == "" and not recipe.allow_unverified {
-        let discovered = discover_verify_plan(recipe.repo_dir, "")
-        if discovered.command.trim() != "" {
-            verify_cmd = discovered.command.trim()
-        }
+        return Err("team: no verification plan; set allow_unverified to opt in")
     }
     let peer_review_enabled = cli_peer_review or recipe.peer_review
     let eff_watchdog_ms = if cli_watchdog_ms > 0 { cli_watchdog_ms } else if recipe.watchdog_ms > 0 { recipe.watchdog_ms } else { 15000 }
@@ -7793,6 +7952,16 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     let eff_provider_ignore = merge_str_lists(recipe.provider_ignore, cli_provider_ignore)
     let eff_resume_root = if cli_resume_worktree != "" { cli_resume_worktree } else { recipe.resume_worktree }
     let eff_extra_turns = if cli_extra_turns > 0 { cli_extra_turns } else { recipe.extra_turns }
+    if eff_resume_root != "" and recipe.tasks.len() > 1 {
+        let resume_name = path_basename(eff_resume_root)
+        let mut matched = false
+        for t in recipe.tasks {
+            if t.resume_worktree == "" and (effective_task_id(t.id) == resume_name or t.id == resume_name) {
+                matched = true
+            }
+        }
+        if not matched { return Err("resume worktree does not match a team task") }
+    }
     let recipe_read_roots = parse_json_str_list(raw_recipe, "read_roots")
     let eff_read_roots = collect_read_roots(cli_read_roots, recipe_read_roots, recipe.repo_dir)
 
@@ -8012,6 +8181,7 @@ priv fn run_repair_core_with_routes_deadline(
     let model = worker_route.model
     let eff_provider = if max_provider > 0 { max_provider } else { max_workers }
     let eff_builds = if max_builds > 0 { max_builds } else { 2 }
+    if oracle_cmd.trim() == "" { return Err("repair requires an oracle command") }
     let eff_verify = if verify_cmd.trim() != "" { verify_cmd.trim() } else { auto_detect_verify_cmd(repo_dir) }
 
     let (base_branch, _) = configure_repo_magic_merge(repo_dir, run_deadline_ms)?
@@ -8027,6 +8197,7 @@ priv fn run_repair_core_with_routes_deadline(
 
     let (init_oracle, init_dur) = run_oracle_cmd(repo_dir, oracle_cmd, coord, run_deadline_ms)?
     fs_mkdir_all(wt_root)?
+    fs_chmod(wt_root, 448)?
     trace_emit_oracle_eval(
         trace_handle,
         "wave_0_baseline",
@@ -8110,12 +8281,18 @@ priv fn run_repair_core_with_routes_deadline(
         }
         let num_workers = min(max_workers, n_clusters)
 
+        let mut assignments: [DelegateSpec] = []
+        for cl in selected {
+            assignments.push(DelegateSpec(task_id: f"w{wave}_{cl.id}", role: "repair", prompt: cl.summary, owned_files: cl.files, depends_on: []))
+        }
+        validate_task_assignments(assignments, num_workers > 1)?
         waves_run = wave
         watchdog_reset_wave(wd, n_clusters)
         let wt_setup_mu = Mutex.new(0)
         let rem_workers_mu = Mutex.new(num_workers)
         let wave_wt_root = f"{wt_root}/wave_{wave}"
         fs_mkdir_all(wave_wt_root)?
+        fs_chmod(wave_wt_root, 448)?
 
         let task_ch: Channel<Option<WorkerJob>> = chan(n_clusters + num_workers + 1)
         let report_ch: Channel<WorkerTaskReport> = chan(n_clusters + 1)
@@ -8466,6 +8643,8 @@ priv fn cmd_repair(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, e
     if repo_dir == "" or oracle_cmd == "" or model == "" {
         return Err("usage: mage repair --repo <dir> --oracle-cmd \"<cmd>\" --api-url <url> --api-key-file <path> --model <m> [--max-waves 3] [--workers 4] [--max-turns 15] [--max-tokens 16384] [--budget-micro-usd N | --budget-usd 0.50] [--peer-review] [--watchdog-ms 15000] [--provider-ignore A,B] [--verify-cmd \"<cmd>\"] [--trace <path>]")
     }
+    let project_cfg = load_mage_config_with_user(repo_dir, "")?
+    let selected_verify = if verify_cmd.trim() != "" { verify_cmd } else { project_cfg.default_verify_cmd }
     let summary = run_repair_core_deadline(
         repo_dir,
         oracle_cmd,
@@ -8483,7 +8662,7 @@ priv fn cmd_repair(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, e
         peer_review_enabled,
         watchdog_ms,
         provider_ignore,
-        verify_cmd,
+        selected_verify,
         trace_path,
         run_deadline_ms
     )?
@@ -8985,6 +9164,7 @@ priv fn route_context_limit(route: ModelRoute) -> i64 {
 }
 
 struct DelegatePreparedTask {
+    commit: str
     pre_existing_mage_files: Result<[str], str>
     runtime_files: [str]
     branch: str
@@ -9110,6 +9290,16 @@ priv fn run_delegate_pool_worker(
             }
         }
         let pre_existing_mage_files = snapshot_worker_mage_files(wt_path, parent_deadline_ms)
+        let owner_saved = save_worker_owner(repo_dir, wt_path, spec_task_id, branch, base_sha)
+        if owner_saved.is_err() {
+            coord_release_worker_delegated(coord, held_permit)
+            let (recovery_note, _, _) = retain_worktree(repo_dir, wt_path, branch, "delegate worker")
+            send(res_ch, DelegateSubtaskOutcome(
+                task_id: spec_task_id, prepared: None, note: "delegate worker owner journal unavailable",
+                recovery_note: recovery_note, timed_out: false, turns: 0, cost_micro_usd: 0, unknown_cost_turns: 0
+            ))
+            continue
+        }
         let empty_hist: [CanonicalMessage] = []
         let mut child_jobs = job_registry_new(f"{wt_path}/.mage/jobs")
         let sub_res = run_agent_worker_route_with_jobs_deadline(
@@ -9159,15 +9349,15 @@ priv fn run_delegate_pool_worker(
                     timed_out = true
                     note = "hard_timeout"
                 } else if rr.status == "submitted" {
-                    let (cm_ok, _, cm_err) = commit_worker_changes(
-                        wt_path,
+                    let (cm_ok, _, cm_err, commit) = commit_submitted_worker(
+                        rr, wt_path,
                         base_sha,
                         spec_task_id,
                         f"delegate-p{pool_idx}-{idx}",
                         owned_files,
                         false,
                         f"mage delegate: {spec_task_id}",
-                        trace_handle
+                        trace_handle, eff_deadline_ms
                     )
                     if deadline_expired(eff_deadline_ms) {
                         timed_out = true
@@ -9184,6 +9374,7 @@ priv fn run_delegate_pool_worker(
                                 eff_rev_key,
                                 wt_path,
                                 base_sha,
+                                commit,
                                 spec_prompt,
                                 owned_files,
                                 30000,
@@ -9207,7 +9398,7 @@ priv fn run_delegate_pool_worker(
                             timed_out = true
                             note = "hard_timeout"
                         } else if review_ok {
-                            prepared = Some(DelegatePreparedTask(branch: branch, worktree_path: wt_path, owned_files: owned_files, deadline_ms: eff_deadline_ms, pre_existing_mage_files: pre_existing_mage_files, runtime_files: rr.runtime_files))
+                            prepared = Some(DelegatePreparedTask(commit: commit, branch: branch, worktree_path: wt_path, owned_files: owned_files, deadline_ms: eff_deadline_ms, pre_existing_mage_files: pre_existing_mage_files, runtime_files: merge_str_lists(rr.runtime_files, [".mage/worktree_owner.json"])))
                             note = rr.submission
                         }
                     } else {
@@ -9252,7 +9443,9 @@ fn execute_delegate_tool(
     trace_handle: TraceHandle,
     parent_deadline_ms: i64
 ) -> Result<DelegateExecSummary, str> needs { fs, net, exec, env, clock, async, rand } {
+    if verify_cmd.trim() == "" { return Err("delegate: no verification plan") }
     let specs = parse_delegate_specs(input_json)?
+    validate_task_assignments(specs, max_workers > 1)?
     let (br_rc, br_out, _) = git_before_deadline(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], 10000, parent_deadline_ms)?
     if br_rc != 0 or br_out.trim() == "" or br_out.trim() == "HEAD" {
         return Err("delegate: repo must be on a named git branch")
@@ -9266,6 +9459,7 @@ fn execute_delegate_tool(
     let stamp = now_ms()
     let wt_root = f"/tmp/mage_delegate_{stamp}_{rand_u64()}"
     fs_mkdir_all(wt_root)?
+    fs_chmod(wt_root, 448)?
     let pool_size = min(max(max_workers, 1), specs.len())
     let wt_setup_mu = Mutex.new(0)
     let spec_ch: Channel<Option<(i64, DelegateSpec)>> = chan(specs.len() + pool_size + 1)
@@ -9325,6 +9519,7 @@ fn execute_delegate_tool(
     for oc in outcomes {
         had_timeout = had_timeout or oc.timed_out
         let mut timeout_phase = if oc.timed_out { "hard_timeout before promotion" } else { "" }
+        let started_merge = now_ms()
         let mut ok_merge = false
         let mut note = oc.note
         add_recovery_note(oc.recovery_note, mut preserved_notes)
@@ -9357,7 +9552,7 @@ fn execute_delegate_tool(
                             note = "hard_timeout"
                             merge_timed_out = true
                         } else {
-                            let integration = integrate_without_oracle_deadline(repo_dir, base_branch, prepared.branch, oc.task_id, verify_cmd, prepared.owned_files, eff_deadline_ms)
+                            let integration = integrate_without_oracle_deadline(repo_dir, base_branch, prepared.commit, oc.task_id, verify_cmd, prepared.owned_files, eff_deadline_ms)
                             match integration.promotion_recovery {
                                 Some(recovery) {
                                     promotion_recoveries.push(recovery)
@@ -9377,6 +9572,10 @@ fn execute_delegate_tool(
                             } else {
                                 note = integration.detail
                             }
+                        }
+                        if uncertain_promotion {
+                            coord_mark_refinery_poisoned(coord, note)
+                            trace_mark_refinery_poisoned(trace_handle)
                         }
                         coord_release_refinery(coord, ok_merge)
                     }
@@ -9400,6 +9599,7 @@ fn execute_delegate_tool(
                 }
             }
         }
+        trace_emit_refinery_merge(trace_handle, oc.task_id, oc.task_id, started_merge, now_ms(), 0, 0, max(now_ms() - started_merge, 0), 0, 0, 0, if ok_merge { "" } else { note }, "", "", ok_merge)
         if ok_merge { merged += 1 }
         if timeout_phase != "" {
             let recovery_phase = if specs.len() > 1 { f"{timeout_phase} (task={oc.task_id})" } else { timeout_phase }
@@ -9558,6 +9758,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
     let mut last_provider = route.provider
     let mut status = "max_turns"
     let mut submission = ""
+    let mut submitted_revision = ("", "")
     let mut last_artifact_preview = ""
     let mut turns_done: i64 = 0
     let mut ok_turns: i64 = 0
@@ -9613,15 +9814,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
     }
     let mut next_soft_check_ms = soft_timeout_ms
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
-    let mut unresolved_check_files = load_unresolved_check_files(state_dir)
-    if unresolved_check_files.len() > 0 and not str_list_contains(runtime_files, ".mage/unresolved_checks.txt") {
-        runtime_files.push(".mage/unresolved_checks.txt")
-    }
-    let loaded_pending_rej = load_pending_batch_rejection(state_dir)
-    if loaded_pending_rej and not str_list_contains(runtime_files, ".mage/pending_rejection.txt") {
-        runtime_files.push(".mage/pending_rejection.txt")
-    }
-    let mut pending_batch_rejection = unresolved_check_files.len() > 0 or loaded_pending_rej
+    let mut pending_batch_rejection = load_tool_rejections(state_dir)?.len() > 0
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
@@ -10136,6 +10329,11 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                         forfeited_now = f_u
                         total_forfeited_micro += f_u
                     }
+                    for name in ["submit", "submit_task"] {
+                        if pe.message.contains(f"adapters: invalid {name} submission") {
+                            trace_rejected_submit(trace_handle, task_id, worker_id, turns_done + 1, name, pe.message)
+                        }
+                    }
                     let err_summary = f"{pe.kind}: {pe.message}"
                     let err_t0 = if pe.start_ms > 0 { pe.start_ms } else { max(ts_err - 1, 0) }
                     let err_t1 = if pe.end_ms >= err_t0 { pe.end_ms } else { ts_err }
@@ -10204,8 +10402,20 @@ priv fn run_agent_worker_route_with_jobs_deadline(
             break
         }
 
+        match validate_adapter_tool_calls(resp.tool_calls) {
+            Ok(_) {}
+            Err(e) {
+                for call in resp.tool_calls {
+                    if tool_is_submit(call.name) {
+                        trace_rejected_submit(trace_handle, task_id, worker_id, turns_done, call.name, e)
+                    }
+                }
+                status = f"provider_error: {e}"
+                break
+            }
+        }
         let low_stop = resp.stop_reason.trim().to_lower()
-        if low_stop == "length" or low_stop == "max_tokens" {
+        if low_stop == "length" or low_stop == "max_tokens" or provider_stop_is_incomplete(low_stop) {
             consecutive_length_stops += 1
             failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
             if consecutive_length_stops >= 3 or (max_turns > 0 and turns_done >= max_turns) {
@@ -10323,7 +10533,8 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                     plug_reg,
                     loop_read_roots,
                     mut call_guard,
-                    hard_deadline_ms
+                    hard_deadline_ms,
+                    true
                 )
                 for so in span_out {
                     outcomes.push(so)
@@ -10331,11 +10542,15 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                 continue
             }
             if tc_ord.name.starts_with("mcp__") {
-                outcomes.push(dispatch_mcp_with_hooks(mcp_servers, plug_reg, workdir, tc_ord, hard_deadline_ms))
+                let prior = start_worker_tool(workdir, tc_ord)?
+                let out = dispatch_mcp_with_hooks(mcp_servers, plug_reg, workdir, tc_ord, hard_deadline_ms)
+                finish_worker_tool(workdir, tc_ord, out, prior, deadline_expired(hard_deadline_ms))?
+                outcomes.push(out)
                 ci += 1
                 continue
             }
             if tc_ord.name == "delegate" {
+                let prior = start_worker_tool(workdir, tc_ord)?
                 let ht0 = now_ms()
                 let (h_blk, h_why) = run_pre_tool_hooks(plug_reg, workdir, tc_ord.name, tc_ord.input_json)
                 if h_blk {
@@ -10343,6 +10558,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                     let mut boc = empty_outcome("exec", ht0, ht1)
                     boc.output = h_why
                     boc.exit_code = 1
+                    finish_worker_tool(workdir, tc_ord, boc, prior, false)?
                     outcomes.push(boc)
                     ci += 1
                     continue
@@ -10416,6 +10632,11 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                             check_ms: 0,
                             check_queue_wait_ms: 0
                         ))
+                        if ds.ok and prior.len() == 0 {
+                            save_tool_rejections(state_dir, [])?
+                        } else {
+                            finish_worker_tool(workdir, tc_ord, outcomes[outcomes.len() - 1], prior, ds.timed_out)?
+                        }
                         if ds.promotion_uncertain {
                             status = "promotion_uncertain"
                             break
@@ -10448,6 +10669,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                         check_ms: 0,
                         check_queue_wait_ms: 0
                     ))
+                        finish_worker_tool(workdir, tc_ord, outcomes[outcomes.len() - 1], prior, deadline_expired(hard_deadline_ms))?
                         if deadline_expired(hard_deadline_ms) {
                             hard_expired_in_batch = true
                             break
@@ -10475,9 +10697,11 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                 plug_reg,
                 loop_read_roots,
                 mut call_guard,
-                hard_deadline_ms
+                hard_deadline_ms,
+                true
             )
             for so in single_out {
+                if so.output.starts_with("worker journal:") { return Err(so.output) }
                 if tc_ord.name == "run" {
                     record_runtime_spill_file(workdir, mut runtime_files, so.output)
                 }
@@ -10505,44 +10729,43 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         let mut turn_check_ok = false
         let mut turn_test_passes: i64 = cur_rev_test_passes
 
-        let mut batch_has_error = false
-        let mut be_i: i64 = 0
-        while be_i < resp.tool_calls.len() {
-            let be_name = resp.tool_calls[be_i].name
-            if be_name != "submit" and (not outcomes[be_i].ok or (outcomes[be_i].ran_check and not outcomes[be_i].check_ok)) {
-                batch_has_error = true
-            }
-            if outcomes[be_i].ran_check {
-                let cp = json_get_str(resp.tool_calls[be_i].input_json, "path").unwrap_or("").trim()
-                if cp != "" {
-                    if outcomes[be_i].check_ok {
-                        unresolved_check_files.remove(cp)
-                    } else {
-                        unresolved_check_files.set(cp, true)
-                    }
-                    save_unresolved_check_files(state_dir, unresolved_check_files, mut runtime_files)
-                }
-            }
-            be_i += 1
+        let mut batch_has_error: bool = false
+        for outcome in outcomes {
+            if not outcome.ok or (outcome.ran_check and not outcome.check_ok) { batch_has_error = true }
         }
-        if batch_has_error {
-            pending_batch_rejection = true
-            save_pending_batch_rejection(state_dir, true, mut runtime_files)
+        pending_batch_rejection = load_tool_rejections(state_dir)?.len() > 0
+        if pending_batch_rejection {
+            for path in [".mage/pending_rejection.txt", ".mage/unresolved_checks.txt"] {
+                if not str_list_contains(runtime_files, path) { runtime_files.push(path) }
+            }
         }
+        let mut final_candidate_call = -1
+        for j in 0..resp.tool_calls.len() {
+            if tool_changes_candidate(resp.tool_calls[j].name) { final_candidate_call = j }
+        }
+
         let mut ti: i64 = 0
         while ti < resp.tool_calls.len() {
             let tc = resp.tool_calls[ti]
             let mut oc = outcomes[ti]
-            if oc.ok and oc.is_submit and (batch_has_error or has_unresolved_inline_checks(workdir, state_dir, mut unresolved_check_files, mut runtime_files, hard_deadline_ms)) {
-                oc.ok = false
-                oc.is_submit = false
-                oc.exit_code = 1
-                pending_batch_rejection = true
-                save_pending_batch_rejection(state_dir, true, mut runtime_files)
-                oc.output = "submit_rejected: earlier tool call or inline check failed; fix the error before submitting"
+            let submit_revision = if oc.ok and oc.is_submit {
+                capture_worktree_rev_before_deadline(workdir, has_git_repo, hard_deadline_ms)
+            } else { ("", "") }
+            if oc.ok and oc.is_submit {
+                if batch_has_error or ti < final_candidate_call {
+                    oc = rejection_outcome(oc, "submit_rejected: submit must follow successful candidate changes")
+                } else {
+                    match check_submitted_source(workdir, base_sha, state_dir, hard_deadline_ms) {
+                        Ok(_) {}
+                        Err(e) => oc = rejection_outcome(oc, f"submit_rejected: {e}")
+                    }
+                }
+            }
+            let (oc_h, oc_t) = capture_worktree_rev_before_deadline(workdir, has_git_repo, hard_deadline_ms)
+            if oc.ok and oc.is_submit and (oc_h == "rev_error" or (oc_h, oc_t) != submit_revision) {
+                oc = rejection_outcome(oc, "submit_rejected: checkout changed during submission checks")
             }
             let rej_reason = classify_tool_rejection_reason(tc.name, oc.ok, oc.output)
-            let (oc_h, oc_t) = capture_worktree_rev_before_deadline(workdir, has_git_repo, hard_deadline_ms)
             if cur_rev_evidence.verify_passed and not evidence_matches_rev(cur_rev_evidence, oc_h, oc_t) {
                 cur_rev_evidence = RevisionEvidence(
                     task_id: task_id,
@@ -10575,6 +10798,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                 oc.ok,
                 rej_reason
             )
+            trace_inline_check(trace_handle, task_id, worker_id, turns_done, oc)
             if oc.ok {
                 let rev_seen = extract_rev_token(oc.output)
                 if rev_seen != "" {
@@ -10651,8 +10875,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                 if oc.is_submit {
                     did_submit = true
                     submission = oc.submission
-                    pending_batch_rejection = false
-                    save_pending_batch_rejection(state_dir, false, mut runtime_files)
+                    submitted_revision = (oc_h, oc_t)
                 }
                 history.push(CanonicalMessage(role: "tool", content: oc.output, tool_call_id: tc.id, tool_calls: [], continuation: []))
             } else {
@@ -10815,6 +11038,13 @@ priv fn run_agent_worker_route_with_jobs_deadline(
     let remaining_cents_report = snap.remaining_units / 10000
     let reserved_cents_report = snap.reserved_units / 10000
     let (cur_gate_h, cur_gate_t) = capture_worktree_rev_before_deadline(workdir, has_git_repo, hard_deadline_ms)
+    if status == "submitted" {
+        if cur_gate_h == "" or cur_gate_h == "rev_error" or (cur_gate_h, cur_gate_t) != submitted_revision {
+            status = "submission_revision_changed"
+        } else if is_team_mode {
+            save_tool_rejections(state_dir, [])?
+        }
+    }
     let gate_verified = evidence_matches_rev(cur_rev_evidence, cur_gate_h, cur_gate_t)
     let gate_ok = best_check_ok or gate_verified or best_test_pass_count >= 0
     let next_action = if (status == "submitted" or status == "completed") and gate_ok { "done" } else { "inspect_checkpoint_and_resume" }
@@ -10873,6 +11103,8 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         direct_mutations: direct_mutations,
         post_delegate_head: post_delegate_head,
         post_delegate_tree: post_delegate_tree,
+        submitted_head: submitted_revision.0,
+        submitted_tree: submitted_revision.1,
         runtime_files: runtime_files,
         preserved_notes: preserved_notes
     )
@@ -11332,9 +11564,11 @@ priv fn execute_session_prompt_deadline(
     let t0 = now_ms()
     let sid = f"s_{t0}"
     let mode = plan.mode
+    if mode == SessionMode.Repair { return Err("repair requires an oracle command") }
+    if mode == SessionMode.Swarm and vplan.command.trim() == "" { return Err("swarm: no verification plan for delegated promotion") }
     let eff_workers = if mode == SessionMode.Direct { 1 } else { max(max_workers, 1) }
     let coord_max_turns = if max_turns <= 0 { 1000000 } else { max((max_turns + 4) * eff_workers * 3, 1) }
-    let coord = coordinator_new(max(budget_micro, 0), coord_max_turns, eff_workers, eff_workers, max(eff_workers, 2))?
+    let coord = coordinator_new(budget_micro, coord_max_turns, eff_workers, eff_workers, max(eff_workers, 2))?
     let empty_ign: [str] = []
     let wd = watchdog_new(t0, 1, empty_ign, 90000, 180000)
     let trace_handle = trace_new_with_run_id(trace_path, sid, t0)?
@@ -11406,6 +11640,8 @@ priv fn execute_session_prompt_deadline(
                             direct_mutations: 0,
                             post_delegate_head: "",
                             post_delegate_tree: "",
+                            submitted_head: "",
+                            submitted_tree: "",
                             runtime_files: [],
                             preserved_notes: []
                         )
@@ -11473,13 +11709,26 @@ priv fn execute_session_prompt_deadline(
     let post_session_rev = capture_worktree_rev_before_deadline(repo_dir, is_git, deadline_ms)
     let workspace_mutated = rr.accepted_mutations > 0 or post_session_rev.0 != pre_session_rev.0 or post_session_rev.1 != pre_session_rev.1
 
+    let delegated_incomplete = rr.delegated_tasks_total > 0 and rr.delegated_tasks_merged < rr.delegated_tasks_total
+    let parent_unreviewed_edits = if rr.delegated_tasks_total == 0 {
+        workspace_mutated
+    } else {
+        rr.direct_mutations > 0 or post_session_rev.0 == "rev_error" or rr.post_delegate_head == "rev_error" or post_session_rev.0 != rr.post_delegate_head or post_session_rev.1 != rr.post_delegate_tree
+    }
     let mut verify_status = "skipped"
     let mut verify_blocked = false
     let worker_ok = rr.status == "completed" or rr.status == "submitted"
-    if worker_ok and vplan.command.trim() != "" and (explicit_verify or workspace_mutated) {
+    let must_verify_workspace = parent_unreviewed_edits or (rr.delegated_tasks_total == 0 and explicit_verify)
+    if worker_ok and not delegated_incomplete and vplan.command.trim() != "" and must_verify_workspace {
         let vres = run_verify_plan_deadline(repo_dir, vplan, deadline_ms)
         verify_status = verify_outcome_str(vres.outcome)
         verify_blocked = verify_outcome_blocks_merge(vres.outcome)
+        if not verify_blocked and capture_worktree_rev_before_deadline(repo_dir, is_git, deadline_ms) != post_session_rev {
+            verify_status = "dirty_after_verify"
+            verify_blocked = true
+        }
+    } else if worker_ok and rr.delegated_tasks_merged > 0 and not delegated_incomplete {
+        verify_status = "passed"
     } else if vplan.command.trim() == "" {
         verify_status = "no_verifier"
     }
@@ -11487,11 +11736,6 @@ priv fn execute_session_prompt_deadline(
     let mut review_rejected = false
     let mut review_timed_out = false
     let mut review_note = ""
-    let parent_unreviewed_edits = if rr.delegated_tasks_total == 0 {
-        workspace_mutated
-    } else {
-        rr.direct_mutations > 0 or post_session_rev.0 == "rev_error" or rr.post_delegate_head == "rev_error" or post_session_rev.0 != rr.post_delegate_head or post_session_rev.1 != rr.post_delegate_tree
-    }
     if worker_ok and not verify_blocked and is_git and workspace_mutated and review_enabled and parent_unreviewed_edits and not deadline_expired(deadline_ms) {
         let eff_rev_key = resolve_route_api_key_override(reviewer_route, api_key_override)
         let rv = run_peer_review_check_route_deadline(
@@ -11502,6 +11746,7 @@ priv fn execute_session_prompt_deadline(
             eff_rev_key,
             repo_dir,
             base_sha,
+            "",
             prompt,
             no_owned,
             30000,
@@ -11523,13 +11768,15 @@ priv fn execute_session_prompt_deadline(
         }
     }
 
-    let delegated_incomplete = rr.delegated_tasks_total > 0 and rr.delegated_tasks_merged < rr.delegated_tasks_total
     let prior_flush_failed = trace_flush(trace_handle) < 0
     let timed_out = verify_status == "hard_timeout" or rr.status == "hard_timeout" or review_timed_out or deadline_expired(deadline_ms)
     let mut outcome = if timed_out { SessionOutcome.Failed } else { map_run_status_to_outcome(rr.status, verify_blocked or review_rejected or delegated_incomplete or prior_flush_failed) }
     let _ = trace_emit_summary_outcome(trace_handle, eff_workers, if outcome == SessionOutcome.Completed { "ok" } else { "failed" })
     let trace_failed = trace_flush(trace_handle) < 0
     if trace_failed { outcome = SessionOutcome.Failed }
+    if outcome == SessionOutcome.Completed and rr.status == "submitted" {
+        save_tool_rejections(f"{repo_dir}/.mage", [])?
+    }
     let mut base_summary = if timed_out { "hard_timeout" } else if rr.submission.trim() != "" { rr.submission.trim() } else { rr.status }
     if base_summary == "hard_timeout" {
         for note in rr.preserved_notes {
@@ -11866,7 +12113,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.35 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.36 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11985,7 +12232,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.35 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.36 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

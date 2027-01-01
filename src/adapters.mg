@@ -762,8 +762,8 @@ fn validate_adapter_tool_calls(calls: [ToolCall]) -> Result<void, str> {
     for call in calls {
         if call.name == "submit" or call.name == "submit_task" {
             let keys = unique_json_object_keys(call.input_json)?
-            if keys.len() != 1 or json_get_str(call.input_json, "summary")?.trim() == "" {
-                return Err("adapters: submission requires one nonblank summary")
+            if keys.len() != 1 or json_get_str(call.input_json, "summary").unwrap_or("").trim() == "" {
+                return Err(f"adapters: invalid {call.name} submission: requires one nonblank summary")
             }
         }
     }

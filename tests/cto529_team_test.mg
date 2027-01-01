@@ -65,7 +65,7 @@ priv fn follow_team(scenario: str) -> Result<FollowTeam, str> needs { fs, net, e
     follow_git(dir, ["add", "."])?
     follow_git(dir, ["commit", "-m", "initial state"])?
     let turns = if scenario == "inline" { 1 } else if scenario == "blocked" { 2 } else { 3 }
-    let verify = if scenario == "blank" { "\"verify_cmd\":\"grep -qx before old.txt\"," } else if scenario == "mode" or scenario == "blocked" { "\"verify_cmd\":\"test -s old.txt\"," } else { "" }
+    let verify = if scenario == "blank" { "\"verify_cmd\":\"grep -qx before old.txt\"," } else if scenario == "mode" or scenario == "blocked" { "\"verify_cmd\":\"test -s old.txt\"," } else if scenario == "inline" { "\"allow_unverified\":true," } else { "" }
     let prompt = if scenario == "inline" { "Add a square function in utility.mg" } else if scenario == "blocked" { "Create new.txt and change old.txt" } else { "Replace before with after in old.txt" }
     let recipe = f"{root}/recipe.json"
     fs_write_text(recipe, f"{{\"repo_dir\":\"{dir}\",\"max_workers\":1,\"max_turns_per_worker\":{turns},{verify}\"budget_micro_usd\":1000000,\"tasks\":[{{\"id\":\"change\",\"owned_files\":[\"old.txt\",\"new.txt\",\"utility.mg\"],\"prompt\":\"{prompt}\"}}]}}")?

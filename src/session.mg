@@ -1,4 +1,5 @@
 import planner
+import billing
 
 enum SessionOutcome {
     Completed
@@ -89,18 +90,9 @@ priv fn session_parse_i64(raw: str, flag: str) -> Result<i64, str> {
 }
 
 priv fn session_parse_budget(raw: str) -> Result<i64, str> {
-    let tr = raw.trim()
-    if tr == "" {
-        return Err("missing value for flag: --budget")
-    }
-    match tr.parse_f64() {
-        Some(v) => {
-            if v < 0.0 {
-                return Err(f"invalid --budget value: {raw}")
-            }
-            return Ok(i64(v * 1000000.0 + 0.5))
-        }
-        None => return Err(f"invalid --budget value: {raw}")
+    match parse_budget_usd_to_micro(raw) {
+        Ok(v) => return Ok(v)
+        Err(e) => return Err(f"invalid --budget value: {e}")
     }
 }
 

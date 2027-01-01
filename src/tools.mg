@@ -467,6 +467,7 @@ fn format_magic_check_json_with_source(raw_json: str, stderr_text: str, source_t
         Ok(b) => b
         Err(_) => false
     }
+    let mut proofs_ok = true
     if is_ok {
         let mut proof_count: i64 = 0
         let mut total_obs: i64 = 0
@@ -478,6 +479,7 @@ fn format_magic_check_json_with_source(raw_json: str, stderr_text: str, source_t
                         for item in items {
                             let obs = match json_get_i64(item, "obligations") { Ok(n) => n, Err(_) => 0 }
                             total_obs += obs
+                            if json_get_bool(item, "passed") == Ok(false) { proofs_ok = false }
                         }
                     }
                     Err(_) {}
@@ -504,10 +506,12 @@ fn format_magic_check_json_with_source(raw_json: str, stderr_text: str, source_t
             Err(_) {}
         }
         let hdr = f"check_status=ok proofs={proof_count} obligations={total_obs} warnings={warn_count}"
-        if warn_count > 0 {
-            return (true, f"{hdr}{warn_buf.to_str()}")
+        if proofs_ok {
+            if warn_count > 0 {
+                return (true, f"{hdr}{warn_buf.to_str()}")
+            }
+            return (true, hdr)
         }
-        return (true, hdr)
     }
 
     let all_lines = if source_text != "" { source_text.lines() } else { [] }
@@ -609,6 +613,10 @@ fn format_magic_check_json(raw_json: str, stderr_text: str) -> (bool, str) {
 }
 
 fn run_inline_magic_check_ex(workdir: str, rel_path: str) -> (bool, bool, i64, str) needs { exec, env, fs } {
+    return run_inline_magic_check_timeout(workdir, rel_path, 10000)
+}
+
+fn run_inline_magic_check_timeout(workdir: str, rel_path: str, timeout_ms: i64) -> (bool, bool, i64, str) needs { exec, env, fs } {
     if not rel_path.ends_with(".mg") {
         return (false, true, 0, "")
     }
@@ -621,12 +629,13 @@ fn run_inline_magic_check_ex(workdir: str, rel_path: str) -> (bool, bool, i64, s
         }
         Err(_) => ""
     }
-    let run_res = exec_run_ex(magic_bin, ["check", "--json", rel_path], workdir, env_map, "", 10000)
+    let run_res = exec_run_ex(magic_bin, ["check", "--json", rel_path], workdir, env_map, "", timeout_ms)
     match run_res {
         Err(e) => return (true, false, -1, f"check_status=error ({e})")
         Ok(tup) {
             let (rc, stdout, stderr) = tup
             let (ok, summary) = format_magic_check_json_with_source(stdout, stderr, source_text)
+            if rc != 0 { return (true, false, rc, f"check_status=failed (exit={rc})\n{summary}") }
             return (true, ok, rc, summary)
         }
     }
