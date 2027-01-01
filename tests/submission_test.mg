@@ -1,83 +1,214 @@
 import ../src/main
+import ./support/worker
 
-priv fn checked(dir: str, script: str) -> Result<str, str> needs { exec } {
-    let (code, out, err) = exec_run_ex("sh", ["-ec", script], dir, {}, "", 15000)?
-    if code != 0 { return Err(f"fixture exit {code}: {script}\n{out}\n{err}") }
-    return Ok(out.trim())
+priv fn team_send_stale_batch(server: i64) needs { net } {
+    let conn = match http_accept(server) {
+        Ok(c) => c
+        Err(_) => return
+    }
+    let body = r#"{"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"edit1","type":"function","function":{"name":"edit","arguments":"{\"path\":\"hello.txt\",\"expected_rev\":\"000000000000\",\"old_text\":\"before\",\"new_text\":\"after\"}"}},{"id":"done","type":"function","function":{"name":"submit","arguments":"{\"summary\":\"Updated hello.txt\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+    let _ = http_respond(conn, 200, "application/json", body)
 }
 
-priv fn init_fixture(root: str, setup: str) -> Result<str, str> needs { fs, exec } {
+test "a stale edit cannot be silently closed by submit in the same response" with fs, net, exec, env, fake_clock(40000), async, rand {
+    let dir = f"/tmp/mage_team_batch_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/hello.txt", "before\n")?
+    let server = http_listen("127.0.0.1:0")?
+    defer http_close(server)
+    let port = http_local_port(server)?
+    let route = default_single_route(f"http://127.0.0.1:{port}/v1/chat/completions", "", "gpt-4.1")
+    let coord = coordinator_new(500000, 4, 1, 1, 1)?
+    let wd = watchdog_new(40000, 1, [], 90000, 180000)
+    let tr = trace_new_with_run_id("", "stale_batch", 40000)?
+    let mut result_pair: Result<(RunResult, [CanonicalMessage]), str> = Err("not started")
+    scope {
+        spawn team_send_stale_batch(server)
+        result_pair = run_agent_worker_route("t1", "w1", route, "synthetic", dir, "", [], true, false, false, "", 1, "Replace before with after in hello.txt", [], 1, 75, coord, wd, tr)
+    }
+    let (run, history) = result_pair?
+    let content = fs_read_text(f"{dir}/hello.txt")?
+    let _ = exec_run("rm", ["-r", "--", dir], "/tmp", 5000)?
+    assert content == "before\n"
+    let mut saw_rejection = false
+    for msg in history {
+        if msg.role == "tool" and msg.content.contains("stale_revision") {
+            saw_rejection = true
+        }
+    }
+    assert saw_rejection
+    assert run.status != "submitted" and run.status != "completed"
+}
+
+priv fn later_submit_reply(server: i64) needs { net } {
+    let write = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"w","type":"function","function":{"name":"write","arguments":"{\"path\":\"utility.mg\",\"content\":\"fn square(x: i64) -> i64 { return \\\"bad\\\" }\\n\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+    let submit = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"s","type":"function","function":{"name":"submit","arguments":"{\"summary\":\"Added square\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+    let mut first = true
+    while true {
+        let conn = match http_accept(server) { Ok(c) => c, Err(_) => return }
+        if http_req_path(conn) == "/stop" {
+            let _ = http_respond(conn, 200, "application/json", "{}")
+            return
+        }
+        let _ = http_respond(conn, 200, "application/json", if first { write } else { submit })
+        first = false
+    }
+}
+
+test "next turn submit cannot close an unchanged file with a failed inline check" with fs, net, exec, env, fake_clock(530003), async, rand {
+    let dir = f"/tmp/later_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    let server = http_listen("127.0.0.1:0")?
+    defer http_close(server)
+    let port = http_local_port(server)?
+    let route = default_single_route(f"http://127.0.0.1:{port}/v1/chat/completions", "", "gpt-4.1")
+    let coord = coordinator_new(500000, 4, 1, 1, 1)?
+    let wd = watchdog_new(now_ms(), 1, [], 90000, 180000)
+    let tr = trace_new_with_run_id("", "later", now_ms())?
+    let mut result: Result<(RunResult, [CanonicalMessage]), str> = Err("not started")
+    scope {
+        spawn later_submit_reply(server)
+        result = run_agent_worker_route("t", "w", route, "synthetic", dir, "", [], true, false, false, "", 1, "Add square to utility.mg", [], 2, 75, coord, wd, tr)
+        let _ = http_get(f"http://127.0.0.1:{port}/stop")
+    }
+    let (run, history) = result?
+    let _ = exec_run("rm", ["-r", "--", dir], "/tmp", 5000)?
+    let mut failed = false
+    for msg in history {
+        if msg.role == "tool" and msg.content.contains("check_status=failed") { failed = true }
+    }
+    assert failed
+    assert run.status != "submitted" and run.status != "completed"
+}
+
+test "team keeps the same type error off main when submit follows on turn two" with capture_io, fs, net, exec, env, fake_clock(530004), async, rand {
+    let root = f"/tmp/later_team_{rand_u64()}"
     let dir = f"{root}/repo"
     fs_mkdir_all(dir)?
-    fs_chmod(root, 448)?
-    let _ = checked(dir, r#"
-git init -qb main
-git config user.name "Yatharth Gupta"
-git config user.email "95569637+Warlord-K@users.noreply.github.com"
-git config core.filemode true
-git config commit.gpgsign false
-printf '.mage/\n__pycache__/\n' > .gitignore
+    let env: Map<str, str> = {}
+    let (rc, _, err) = exec_run_ex("sh", ["-ec", r#"
+git init -b main
+git config user.name "Test User"
+git config user.email "test@example.com"
+git commit --allow-empty -m base
+"#], dir, env, "", 10000)?
+    assert rc == 0
+    let recipe = f"{root}/recipe.json"
+    fs_write_text(recipe, f"{{\"repo_dir\":\"{dir}\",\"allow_unverified\":true,\"max_turns_per_worker\":2,\"budget_micro_usd\":500000,\"tasks\":[{{\"id\":\"square\",\"owned_files\":[\"utility.mg\"],\"prompt\":\"Add square to utility.mg\"}}]}}")?
+    let server = http_listen("127.0.0.1:0")?
+    defer http_close(server)
+    let port = http_local_port(server)?
+    let log = f"{root}/trace"
+    let mut result: Result<i64, str> = Err("not started")
+    scope {
+        spawn later_submit_reply(server)
+        result = cmd_team(["team", "--recipe", recipe, "--api-url", f"http://127.0.0.1:{port}/v1/chat/completions", "--api-key", "synthetic", "--model", "gpt-4.1", "--trace", log])
+        let _ = http_get(f"http://127.0.0.1:{port}/stop")
+    }
+    let trace = fs_read_text(log)?
+    let promoted = fs_exists(f"{dir}/utility.mg")?
+    let _ = exec_run("rm", ["-r", "--", root], "/tmp", 5000)?
+    assert trace.contains("\"tool\":\"magic_check\"") and trace.contains("\"exit_code\":1")
+    assert not promoted
+    assert not result.is_ok()
+}
+
+priv fn status_submit_reply(server: i64) needs { net } {
+    let write = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"w","type":"function","function":{"name":"write","arguments":"{\"path\":\"utility.mg\",\"content\":\"fn square(x: i64) -> i64 { return \\\"bad\\\" }\\n\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+    let submit = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"s","type":"function","function":{"name":"submit","arguments":"{\"summary\":\"Added square\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+    let status = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"r","type":"function","function":{"name":"run","arguments":"{\"cmd\":\"git status --short\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+    let mut turn = 0
+    while true {
+        let conn = match http_accept(server) { Ok(c) => c, Err(_) => return }
+        if http_req_path(conn) == "/stop" {
+            let _ = http_respond(conn, 200, "application/json", "{}")
+            return
+        }
+        let _ = http_respond(conn, 200, "application/json", if turn == 0 { write } else if turn == 1 { status } else { submit })
+        turn += 1
+    }
+}
+
+test "git status cannot clear a failed inline check before team submission" with capture_io, fs, net, exec, env, fake_clock(530004), async, rand {
+    let root = f"/tmp/later_team_{rand_u64()}"
+    let dir = f"{root}/repo"
+    fs_mkdir_all(dir)?
+    let env: Map<str, str> = {}
+    let (rc, _, err) = exec_run_ex("sh", ["-ec", r#"
+git init -b main
+git config user.name "Test User"
+git config user.email "test@example.com"
+git commit --allow-empty -m base
+"#], dir, env, "", 10000)?
+    assert rc == 0
+    let recipe = f"{root}/recipe.json"
+    fs_write_text(recipe, f"{{\"repo_dir\":\"{dir}\",\"allow_unverified\":true,\"max_turns_per_worker\":3,\"budget_micro_usd\":500000,\"tasks\":[{{\"id\":\"square\",\"owned_files\":[\"utility.mg\"],\"prompt\":\"Add square to utility.mg\"}}]}}")?
+    let server = http_listen("127.0.0.1:0")?
+    defer http_close(server)
+    let port = http_local_port(server)?
+    let log = f"{root}/trace"
+    let mut result: Result<i64, str> = Err("not started")
+    scope {
+        spawn status_submit_reply(server)
+        result = cmd_team(["team", "--recipe", recipe, "--api-url", f"http://127.0.0.1:{port}/v1/chat/completions", "--api-key", "synthetic", "--model", "gpt-4.1", "--trace", log])
+        let _ = http_get(f"http://127.0.0.1:{port}/stop")
+    }
+    let trace = fs_read_text(log)?
+    let promoted = fs_exists(f"{dir}/utility.mg")?
+    let _ = exec_run("rm", ["-r", "--", root], "/tmp", 5000)?
+    assert trace.contains("\"tool\":\"magic_check\"") and trace.contains("\"exit_code\":1")
+    assert trace.contains("\"tool\":\"run\"") and trace.contains("\"tool\":\"submit\"")
+    assert not promoted
+    assert not result.is_ok()
+}
+
+priv fn partial_replies(server: i64) needs { net } {
+    let partial = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"w","type":"function","function":{"name":"write","arguments":"{\"path\":\"new.txt\",\"content\":\"created\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+    let blocked = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Blocked. I could not finish old.txt. Do not merge."}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+    let mut first = true
+    while true {
+        let c = match http_accept(server) { Ok(v) => v, Err(_) => return }
+        if http_req_path(c) == "/stop" {
+            let _ = http_respond(c, 200, "application/json", "{}")
+            return
+        }
+        let _ = http_respond(c, 200, "application/json", if first { partial } else { blocked })
+        first = false
+    }
+}
+
+test "a worker asking for help after one successful write has not submitted the task" with capture_io, fs, net, exec, env, fake_clock(534002), async, rand {
+    let root = f"/tmp/partial_stop_{rand_u64()}"
+    let dir = f"{root}/repo"
+    fs_mkdir_all(dir)?
+    defer exec_run("rm", ["-rf", "--", root], "/tmp", 5000)
+    let (rc, _, _) = exec_run_ex("sh", ["-ec", r#"
+git init -q -b main
+git config user.name "Test User"
+git config user.email "test@example.com"
 echo before >old.txt
-"# + setup + r#"
-git add -A
+git add old.txt
 git commit -qm base
-git tag base
-"#)?
-    return Ok(dir)
-}
-
-priv fn dispose(root: str) needs { exec } {
-    let _ = exec_run("sh", ["-c", r#"
-if cd "$1/repo"; then
-    git worktree list --porcelain | awk '/^worktree /{print substr($0,10)}' | while IFS= read -r w; do
-        case "$w" in
-            /tmp/mage_wt_*|/tmp/mage_delegate_*|/tmp/mage_repair_*|/tmp/mage_refinery_*)
-                git worktree remove --force -- "$w" 2>/dev/null || continue
-                parent=$(dirname -- "$w")
-                case "$parent" in
-                    /tmp/mage_wt_*|/tmp/mage_delegate_*|/tmp/mage_repair_*) rmdir -- "$parent" 2>/dev/null || true ;;
-                esac
-                case "$parent" in
-                    /tmp/mage_repair_*) rmdir -- "$(dirname -- "$parent")" 2>/dev/null || true ;;
-                esac
-                ;;
-        esac
-    done
-fi
-cd /tmp && rm -rf -- "$1"
-"#, "cleanup", root], "/tmp", 15000)
-}
-
-priv fn unchanged(dir: str) -> Result<void, str> needs { exec } {
-    let _ = checked(dir, r#"
-test "$(git rev-parse HEAD)" = "$(git rev-parse base)"
-git diff --quiet base --
-git diff --cached --quiet base --
-test -z "$(git ls-files -o --exclude-standard)"
-"#)?
-    return Ok()
-}
-
-priv fn call(id: str, name: str, input: str) -> str {
-    return f"{{\"id\":{json_escape(id)},\"type\":\"function\",\"function\":{{\"name\":{json_escape(name)},\"arguments\":{json_escape(input)}}}}}"
-}
-
-priv fn run_call(id: str, cmd: str) -> str {
-    return call(id, "run", f"{{\"cmd\":{json_escape(cmd)}}}")
-}
-
-priv fn batch(calls: [str]) -> str {
-    let joined = str_join(calls, ",")
-    return r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":["# + joined + r#"]}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"cost":0.03}}"#
-}
-
-priv fn submit_reply() -> str {
-    return batch([call("s", "submit", r#"{"summary":"Completed the requested update"}"#)])
-}
-
-priv fn delegated(owned: [str]) -> str {
-    let files = json_encode(owned)
-    return batch([call("d", "delegate", f"{{\"tasks\":[{{\"id\":\"patch\",\"prompt\":\"Perform the requested update\",\"owned_files\":{files}}}]}}")])
+"#], dir, {}, "", 10000)?
+    assert rc == 0
+    let verify = "test -s old.txt"
+    let recipe = f"{root}/recipe.json"
+    fs_write_text(recipe, f"{{\"repo_dir\":\"{dir}\",\"max_turns_per_worker\":2,\"budget_micro_usd\":500000,\"tasks\":[{{\"id\":\"job\",\"owned_files\":[\"new.txt\",\"old.txt\"],\"prompt\":\"Create new.txt and update old.txt from before to after\"}}]}}")?
+    let server = http_listen("127.0.0.1:0")?
+    defer http_close(server)
+    let port = http_local_port(server)?
+    let mut result: Result<i64, str> = Err("not run")
+    scope {
+        spawn partial_replies(server)
+        result = cmd_team(["team", "--recipe", recipe, "--api-url", f"http://127.0.0.1:{port}/v1/chat/completions", "--api-key", "synthetic", "--model", "gpt-4.1", "--verify-cmd", verify, "--trace", f"{root}/trace"])
+        let _ = http_get(f"http://127.0.0.1:{port}/stop")
+    }
+    let trace = fs_read_text(f"{root}/trace")?
+    assert trace.contains("\"tool\":\"write\"") and trace.contains("\"finish_reason\":\"stop\"")
+    assert not trace.contains("\"tool\":\"submit\"")
+    assert fs_read_text(f"{dir}/old.txt")? == "before\n"
+    assert not fs_exists(f"{dir}/new.txt")?
+    assert result.is_err()
 }
 
 priv fn respond(server: i64, script: str, counts: chan<i64>) needs { net, async } {
@@ -90,7 +221,7 @@ priv fn respond(server: i64, script: str, counts: chan<i64>) needs { net, async 
             break
         }
         let parent_followup = n > 0 and http_req_body(conn).contains("PARENT_REQUEST") and replies[0].contains("\"delegate\"")
-        let body = if parent_followup { submit_reply() } else if n < replies.len() { replies[n] } else { r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Unable to continue"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"# }
+        let body = if parent_followup { fixture_submit_reply() } else if n < replies.len() { replies[n] } else { r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Unable to continue"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"# }
         n += 1
         let _ = http_respond(conn, 200, "application/json", body)
     }
@@ -143,23 +274,15 @@ priv fn worker_args(root: str, dir: str, route: str, owned: [str], turns: i64, e
     return Ok(args)
 }
 
-priv fn oracle_script(root: str, predicate: str, owned: [str]) -> Result<void, str> needs { fs } {
-    let files = json_encode(owned)
-    let base = f"{{\"score\":0,\"total\":1,\"clusters\":[{{\"id\":\"patch\",\"summary\":\"Perform the requested update\",\"files\":{files}}}]}}"
-    let passed = r#"{"score":1,"total":1,"passing_fixtures":["patch"],"clusters":[]}"#
-    fs_write_text(f"{root}/oracle", f"echo \"$PWD\" >> {root}/oracle.log\nif {predicate}\nthen echo '{passed}'\nelse echo '{base}'\nfi\n")?
-    return Ok()
-}
-
 priv fn gate_case(route: str, kind: str) -> Result<void, str> needs { fs, exec, net, async, env, rand } {
-    let root = f"/tmp/v536_gate_{rand_u64()}"
-    defer dispose(root)
-    let dir = init_fixture(root, "mkdir src\necho 'fn value() -> i64 { return 1 }' >src/types.mg\necho keep >notes.txt")?
+    let root = f"/tmp/scenario_gate_{rand_u64()}"
+    defer fixture_dispose(root)
+    let dir = fixture_init_fixture(root, "mkdir src\necho 'fn value() -> i64 { return 1 }' >src/types.mg\necho keep >notes.txt")?
     let mut owned = ["old.txt", "draft.txt", "utility.mg"]
-    let submit = call("s", "submit", r#"{"summary":"Finished"}"#)
-    let write = call("w", "write", r#"{"path":"draft.txt","content":"requested"}"#)
-    let stale = call("e", "edit", r#"{"path":"old.txt","expected_rev":"000000000000","old_text":"before","new_text":"after"}"#)
-    let invalid = call("bad", "write_file", r#"{"path":"utility.mg","content":"fn square(x: i64) -> i64 { return \"bad\" }\n"}"#)
+    let submit = fixture_call("s", "submit", r#"{"summary":"Finished"}"#)
+    let write = fixture_call("w", "write", r#"{"path":"draft.txt","content":"requested"}"#)
+    let stale = fixture_call("e", "edit", r#"{"path":"old.txt","expected_rev":"000000000000","old_text":"before","new_text":"after"}"#)
+    let invalid = fixture_call("bad", "write_file", r#"{"path":"utility.mg","content":"fn square(x: i64) -> i64 { return \"bad\" }\n"}"#)
     let stop = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Done. Ready to merge."}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
     let blocked = stop.replace("Done. Ready to merge.", "Blocked on another edit. Do not merge.")
     let mut scripts: [str] = []
@@ -169,74 +292,74 @@ priv fn gate_case(route: str, kind: str) -> Result<void, str> needs { fs, exec, 
     let mut verify = "test -s old.txt"
     let mut runner = r#"exec ./mage "$@""#
     if kind == "ordered" {
-        scripts.push(batch([write, submit]))
+        scripts.push(fixture_batch([write, submit]))
         success = true
     } else if kind == "early_write" {
-        scripts.push(batch([submit, write]))
+        scripts.push(fixture_batch([submit, write]))
     } else if kind == "early_run" {
-        scripts.push(batch([write, submit, run_call("last", "echo late >old.txt")]))
+        scripts.push(fixture_batch([write, submit, fixture_run_call("last", "echo late >old.txt")]))
     } else if kind == "early_alias" {
-        scripts.push(batch([call("s", "submit_task", r#"{"summary":"Approved"}"#), write]))
+        scripts.push(fixture_batch([fixture_call("s", "submit_task", r#"{"summary":"Approved"}"#), write]))
         expected_tool = "submit_task"
     } else if kind == "blank" {
-        scripts.push(batch([write, call("s", "submit", r#"{"summary":"  "}"#)]))
+        scripts.push(fixture_batch([write, fixture_call("s", "submit", r#"{"summary":"  "}"#)]))
     } else if kind == "stale" {
-        scripts.push(batch([write, stale, submit]))
-        scripts.push(submit_reply())
+        scripts.push(fixture_batch([write, stale, submit]))
+        scripts.push(fixture_submit_reply())
     } else if kind == "command" {
-        scripts.push(batch([write, run_call("check", "grep -qx after old.txt"), submit]))
-        scripts.push(submit_reply())
+        scripts.push(fixture_batch([write, fixture_run_call("check", "grep -qx after old.txt"), submit]))
+        scripts.push(fixture_submit_reply())
     } else if kind == "invalid_alias" {
-        scripts.push(batch([invalid, submit]))
-        scripts.push(submit_reply())
+        scripts.push(fixture_batch([invalid, submit]))
+        scripts.push(fixture_submit_reply())
         oracle_pass = "test -f utility.mg"
     } else if kind == "shell_source" {
-        scripts.push(batch([run_call("run", "printf '%s\\n' 'fn square(x: i64) -> i64 { return \"bad\" }' >utility.mg")]))
-        scripts.push(submit_reply())
+        scripts.push(fixture_batch([fixture_run_call("run", "printf '%s\\n' 'fn square(x: i64) -> i64 { return \"bad\" }' >utility.mg")]))
+        scripts.push(fixture_submit_reply())
         oracle_pass = "test -f utility.mg"
     } else if kind == "checker_exit" or kind == "checker_json" {
         let behavior = if kind == "checker_exit" { "echo '{\"ok\":true}'; exit 9" } else { "echo '{\"ok\":false}'; exit 0" }
         fs_write_text(f"{root}/checker", f"#!/bin/sh\necho called >>{root}/checker.log\n{behavior}\n")?
         fs_chmod(f"{root}/checker", 448)?
         runner = f"export MAGIC_BIN={root}/checker\n" + runner
-        scripts.push(batch([invalid, submit]))
-        scripts.push(submit_reply())
+        scripts.push(fixture_batch([invalid, submit]))
+        scripts.push(fixture_submit_reply())
         oracle_pass = "test -f utility.mg"
     } else if kind == "blocked" or kind == "text" {
-        scripts.push(batch([write]))
+        scripts.push(fixture_batch([write]))
         scripts.push(if kind == "text" { stop } else { blocked })
         expected_tool = "write"
     } else if kind == "checkpoint" {
-        scripts.push(batch([write, run_call("green", "test -s draft.txt && echo '1 passed'")]))
+        scripts.push(fixture_batch([write, fixture_run_call("green", "test -s draft.txt && echo '1 passed'")]))
         expected_tool = "run"
     } else if kind == "rename_in" or kind == "rename_out" {
         let cmd = if kind == "rename_in" { "git mv notes.txt draft.txt" } else { "git mv old.txt moved.txt" }
-        scripts.push(batch([run_call("r", cmd)]))
-        scripts.push(submit_reply())
+        scripts.push(fixture_batch([fixture_run_call("r", cmd)]))
+        scripts.push(fixture_submit_reply())
         verify = "true"
         oracle_pass = "test -e draft.txt || test -e moved.txt"
     } else if kind == "contract" {
         owned = ["src/types.mg", "src/relocated.mg"]
-        scripts.push(batch([run_call("r", "git mv src/types.mg src/relocated.mg")]))
-        scripts.push(submit_reply())
+        scripts.push(fixture_batch([fixture_run_call("r", "git mv src/types.mg src/relocated.mg")]))
+        scripts.push(fixture_submit_reply())
         oracle_pass = "test -f src/relocated.mg"
     } else if kind == "committed" or kind == "staged" {
         let tail = if kind == "committed" { " && git commit -qm edits" } else { "" }
-        scripts.push(batch([run_call("r", "echo surprise >notes.txt && echo requested >draft.txt && git add notes.txt draft.txt" + tail)]))
-        scripts.push(submit_reply())
+        scripts.push(fixture_batch([fixture_run_call("r", "echo surprise >notes.txt && echo requested >draft.txt && git add notes.txt draft.txt" + tail)]))
+        scripts.push(fixture_submit_reply())
     } else if kind == "file_link" or kind == "directory_link" {
         let target = if kind == "file_link" { "old.txt" } else { "src" }
-        scripts.push(batch([run_call("r", f"ln -s {target} draft.txt")]))
-        scripts.push(submit_reply())
+        scripts.push(fixture_batch([fixture_run_call("r", f"ln -s {target} draft.txt")]))
+        scripts.push(fixture_submit_reply())
         success = kind == "file_link"
         oracle_pass = "test -L draft.txt"
     } else if kind == "verify_dirty" {
-        scripts.push(batch([write]))
-        scripts.push(submit_reply())
+        scripts.push(fixture_batch([write]))
+        scripts.push(fixture_submit_reply())
         verify = f"echo ran >{root}/ran && echo dirty >old.txt"
     } else if kind == "verifier_failure" {
-        scripts.push(batch([write]))
-        scripts.push(submit_reply())
+        scripts.push(fixture_batch([write]))
+        scripts.push(fixture_submit_reply())
         verify = f"echo ran >{root}/ran && grep -qx prior old.txt"
     } else {
         return Err(kind)
@@ -244,7 +367,7 @@ priv fn gate_case(route: str, kind: str) -> Result<void, str> needs { fs, exec, 
     if route == "swarm" and not success and kind != "blocked" and kind != "text" {
         scripts.push(blocked)
     }
-    oracle_script(root, oracle_pass, owned)?
+    fixture_oracle_script(root, oracle_pass, owned)?
     let limit = if route == "swarm" { 2 } else { scripts.len() }
     let mut args = worker_args(root, dir, route, owned, limit, "")?
     args.push("--verify-cmd")
@@ -252,9 +375,9 @@ priv fn gate_case(route: str, kind: str) -> Result<void, str> needs { fs, exec, 
     args.push("--trace")
     args.push(f"{root}/trace")
     let mut replies: [str] = []
-    if route == "swarm" { replies.push(delegated(owned)) }
+    if route == "swarm" { replies.push(fixture_delegated(owned)) }
     for s in scripts { replies.push(s) }
-    if route == "swarm" { replies.push(submit_reply()) }
+    if route == "swarm" { replies.push(fixture_submit_reply()) }
     let r = invoke(root, args, replies, "0002", runner, "20")?
     assert r.calls >= (if route == "swarm" { 2 } else { 1 })
     let trace = fs_read_text(f"{root}/trace")?
@@ -264,25 +387,25 @@ priv fn gate_case(route: str, kind: str) -> Result<void, str> needs { fs, exec, 
     if success {
         assert r.code == 0
         if kind == "file_link" {
-            assert checked(dir, "readlink draft.txt")? == "old.txt"
+            assert fixture_checked(dir, "readlink draft.txt")? == "old.txt"
             assert fs_read_text(f"{dir}/old.txt")? == "before\n"
         } else {
             assert fs_read_text(f"{dir}/draft.txt")? == "requested"
         }
         if route != "direct" {
-            assert checked(dir, "git rev-list --count --first-parent base..HEAD")? == "1"
+            assert fixture_checked(dir, "git rev-list --count --first-parent base..HEAD")? == "1"
         }
     } else {
         assert r.code != 0
         if route != "direct" {
-            unchanged(dir)?
+            fixture_unchanged(dir)?
             assert fs_read_text(f"{dir}/notes.txt")? == "keep\n"
             assert not fs_exists(f"{dir}/draft.txt")?
             assert not fs_exists(f"{dir}/utility.mg")?
         }
     }
     if route == "direct" {
-        assert checked(dir, "git rev-parse HEAD")? == checked(dir, "git rev-parse base")?
+        assert fixture_checked(dir, "git rev-parse HEAD")? == fixture_checked(dir, "git rev-parse base")?
         if not success { assert not r.out.contains("\"tasks_merged\":1") }
     }
     return Ok()

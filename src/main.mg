@@ -2349,15 +2349,15 @@ fn execute_tool_batch_with_jobs_ext2(
             }
         } else {
             let tracked = persist_tools and tool_changes_candidate(calls[i].name)
-            let prior: [str] = if tracked {
-                match start_worker_tool(workdir, calls[i]) {
+            let prior: ([str], (str, str)) = if tracked {
+                match start_worker_tool(workdir, calls[i], hard_deadline_ms) {
                     Ok(entries) => entries
                     Err(e) {
                         outcomes[i] = rejection_outcome(outcomes[i], f"worker journal: {e}")
                         break
                     }
                 }
-            } else { [] }
+            } else { ([], ("", "")) }
             let ht0 = now_ms()
             let (h_blocked, h_reason) = run_pre_tool_hooks(plug_reg, workdir, calls[i].name, calls[i].input_json)
             if h_blocked {
@@ -3876,6 +3876,9 @@ fn build_resume_context(workdir: str) -> str needs { fs, exec } {
     let sb = StrBuf.new(1024)
     sb.push("\n\n=== RESUMED WORKTREE CONTEXT ===\n")
     sb.push(f"You are resuming an existing preserved worktree at `{workdir}`.\n")
+    if str_list_contains(load_tool_rejections(f"{workdir}/.mage").unwrap_or([]), "recovery_required") {
+        sb.push("The recovery journal is incomplete. Inspect the retained changes, make a repair, and verify it before submitting.\n")
+    }
     match load_checkpoint(f"{workdir}/.mage/checkpoint.json") {
         Ok(cp) {
             sb.push(f"Prior turns used: {cp.turns_used}\n")
@@ -5203,7 +5206,7 @@ priv fn run_agent_worker_wd_deadline(
         while call_idx < resp.tool_calls.len() and not deadline_expired(hard_deadline_ms) {
             let call = resp.tool_calls[call_idx]
             if call.name.starts_with("mcp__") {
-                let prior = start_worker_tool(workdir, call)?
+                let prior = start_worker_tool(workdir, call, hard_deadline_ms)?
                 let out = dispatch_mcp_with_hooks(mcp_servers, plug_reg, workdir, call, hard_deadline_ms)
                 finish_worker_tool(workdir, call, out, prior, deadline_expired(hard_deadline_ms))?
                 outcomes.push(out)
@@ -6633,7 +6636,7 @@ priv fn validate_worker_resume(repo: str, path: str, base_branch: str, base_sha:
     if ancestor == "" or recorded_base != ancestor {
         return Err(f"resume worker base mismatch: {path}")
     }
-    let _ = load_tool_rejections(f"{path}/.mage")?
+    prepare_worker_resume_recovery(path, ancestor, deadline)?
     return Ok((branch, ancestor))
 }
 
@@ -6655,24 +6658,58 @@ priv fn check_rejection_fields(record: str) -> Result<(str, str), str> {
     return Ok((json_parse_str(fields[0])?, json_parse_str(fields[1])?))
 }
 
-priv fn load_tool_rejections(state_dir: str) -> Result<[str], str> needs { fs } {
-    let raw = read_worker_state(f"{state_dir}/pending_rejection.txt")?.trim()
-    let checks = read_worker_state(f"{state_dir}/unresolved_checks.txt")?
-    if raw == "" or raw == "1" {
-        let mut entries: [str] = []
-        for path in checks.lines() {
-            if path != "" { entries.push(check_rejection(path, "")) }
-        }
-        if raw != "" or entries.len() > 0 { entries.push("submit") }
-        return Ok(entries)
-    }
+priv fn decode_tool_rejections(raw: str) -> Result<[str], str> {
     let records = json_array_items(raw)?
     let mut entries: [str] = []
     for entry in records {
         let key = json_get_str("{\"key\":" + entry + "}", "key")?
+        if key.starts_with("check:") { let _ = check_rejection_fields(key)? }
         if not str_list_contains(entries, key) { entries.push(key) }
     }
     return Ok(entries)
+}
+
+priv fn legacy_tool_rejections(raw: str, checks: str) -> [str] {
+    let mut entries: [str] = []
+    for path in checks.lines() {
+        if path != "" { entries.push(check_rejection(path, "")) }
+    }
+    if raw == "1" or entries.len() > 0 { entries.push("submit") }
+    return entries
+}
+
+priv fn load_tool_rejections(state_dir: str) -> Result<[str], str> needs { fs } {
+    let raw = read_worker_state(f"{state_dir}/pending_rejection.txt")?.trim()
+    let checks = read_worker_state(f"{state_dir}/unresolved_checks.txt")?
+    if raw == "" or raw == "1" { return Ok(legacy_tool_rejections(raw, checks)) }
+    return decode_tool_rejections(raw)
+}
+
+priv fn prepare_worker_resume_recovery(workdir: str, base_sha: str, deadline: i64) -> Result<void, str> needs { fs, exec, clock } {
+    let state_dir = f"{workdir}/.mage"
+    let raw = read_worker_state(f"{state_dir}/pending_rejection.txt")?.trim()
+    let checks = read_worker_state(f"{state_dir}/unresolved_checks.txt")?
+    let mut entries = legacy_tool_rejections(raw, checks)
+    let mut interrupted = false
+    match decode_tool_rejections(raw) {
+        Ok(recorded) {
+            for key in recorded {
+                if key.starts_with("rescan:") {
+                    interrupted = true
+                } else if not str_list_contains(entries, key) {
+                    entries.push(key)
+                }
+            }
+            if str_list_contains(recorded, "submit") and not interrupted { return Ok() }
+        }
+        Err(_) {}
+    }
+    let (_, changed) = git_changed_paths(workdir, base_sha, true, deadline)?
+    if changed.len() == 0 and (raw == "" or raw == "1") { return Ok() }
+    if not str_list_contains(entries, "submit") { entries.push("submit") }
+    if not str_list_contains(entries, "recovery_required") { entries.push("recovery_required") }
+    save_tool_rejections(state_dir, entries)?
+    return Ok()
 }
 
 priv fn save_tool_rejections(state_dir: str, entries: [str]) -> Result<void, str> needs { fs } {
@@ -6717,7 +6754,7 @@ priv fn tool_rejection_key(call: ToolCall) -> str {
     return "tool:" + make_repeat_call_key(call.name, call.input_json)
 }
 
-priv fn start_worker_tool(workdir: str, call: ToolCall) -> Result<[str], str> needs { fs } {
+priv fn start_worker_tool(workdir: str, call: ToolCall, deadline: i64) -> Result<([str], (str, str)), str> needs { fs, exec, clock } {
     let state_dir = f"{workdir}/.mage"
     let prior = load_tool_rejections(state_dir)?
     let mut entries = prior
@@ -6728,10 +6765,14 @@ priv fn start_worker_tool(workdir: str, call: ToolCall) -> Result<[str], str> ne
     } else { "rescan:" + call.id }
     if not str_list_contains(entries, active) { entries.push(active) }
     save_tool_rejections(state_dir, entries)?
-    return Ok(prior)
+    let before = if call.name == "run" and str_list_contains(prior, "recovery_required") {
+        capture_worktree_rev_before_deadline(workdir, true, deadline)
+    } else { ("", "") }
+    return Ok((prior, before))
 }
 
-priv fn finish_worker_tool(workdir: str, call: ToolCall, outcome: ToolExecOutcome, prior: [str], expired: bool) -> Result<void, str> needs { fs, exec, clock } {
+priv fn finish_worker_tool(workdir: str, call: ToolCall, outcome: ToolExecOutcome, journal: ([str], (str, str)), expired: bool) -> Result<void, str> needs { fs, exec, clock } {
+    let (prior, before) = journal
     let key = tool_rejection_key(call)
     let path = if key.starts_with("path:") { key[5..] } else { "" }
     let changed = outcome.ok and not is_noop_mutation_output(outcome.output)
@@ -6740,6 +6781,13 @@ priv fn finish_worker_tool(workdir: str, call: ToolCall, outcome: ToolExecOutcom
     for old in prior {
         if old == "submit" or old.starts_with("rescan:") { continue }
         if old == key and changed and not expired { continue }
+        if old == "recovery_required" and changed and not expired and (not outcome.ran_check or outcome.check_ok) {
+            if path != "" { continue }
+            if before.0 != "" and before.0 != "rev_error" {
+                let after = capture_worktree_rev(workdir, true, 0)
+                if after.0 != "rev_error" and after != before { continue }
+            }
+        }
         if old.starts_with("check:") {
             let (old_path, old_digest) = check_rejection_fields(old)?
             if old_path == path and changed and outcome.ran_check and not expired { continue }
@@ -6848,6 +6896,9 @@ priv fn check_submitted_source(workdir: str, base_sha: str, state_dir: str, dead
     if failures.len() > 0 {
         failures.push("submit")
         save_tool_rejections(state_dir, failures)?
+        if str_list_contains(failures, "recovery_required") {
+            return Err("worker recovery is incomplete; repair the retained changes before submitting again")
+        }
         return Err("earlier tool call or inline check failed; fix the error before submitting")
     }
     return Ok()
@@ -8746,7 +8797,7 @@ priv fn mock_anthropic_server(srv: i64, report_ch: chan<str>) needs { net, async
     let mut saw_cache_control = true
     let mut saw_stale_rejection = false
     let mut saw_cas_edit_ok = false
-    let mut saw_oppi_truncation = false
+    let mut saw_output_truncation = false
     let mut turns_served: i64 = 0
 
     let mut turn: i64 = 1
@@ -8782,19 +8833,19 @@ priv fn mock_anthropic_server(srv: i64, report_ch: chan<str>) needs { net, async
                 saw_cas_edit_ok = true
             }
             let sh_script = "i=1; while [ $i -le 450 ]; do printf 'log_line_%04d: abcdefghijklmnopqrstuvwxyz0123456789abcdefghij\\n' $i; i=$((i+1)); done"
-            resp_json = f"{{\"id\":\"msg_4\",\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{{\"type\":\"text\",\"text\":\"Running verbose command to verify Oppi 12k truncation and spill artifact.\"}},{{\"type\":\"tool_use\",\"id\":\"toolu_4\",\"name\":\"run\",\"input\":{{\"cmd\":\"sh\",\"args\":[\"-c\",{json_escape(sh_script)}],\"timeout_ms\":15000}}}}],\"usage\":{{\"input_tokens\":240,\"output_tokens\":90,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":1210}}}}"
+            resp_json = f"{{\"id\":\"msg_4\",\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{{\"type\":\"text\",\"text\":\"Running verbose command to verify 12k output truncation and spill artifact.\"}},{{\"type\":\"tool_use\",\"id\":\"toolu_4\",\"name\":\"run\",\"input\":{{\"cmd\":\"sh\",\"args\":[\"-c\",{json_escape(sh_script)}],\"timeout_ms\":15000}}}}],\"usage\":{{\"input_tokens\":240,\"output_tokens\":90,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":1210}}}}"
         } else {
             if req_body.contains("truncated=true") and req_body.contains("artifact=step_4_c0.log") {
-                saw_oppi_truncation = true
+                saw_output_truncation = true
             }
-            resp_json = "{\"id\":\"msg_5\",\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"text\",\"text\":\"Inspecting spilled artifact lines 220-224 and submitting.\"},{\"type\":\"tool_use\",\"id\":\"toolu_5a\",\"name\":\"artifact\",\"input\":{\"artifact\":\"step_4_c0.log\",\"start_line\":220,\"max_lines\":5}},{\"type\":\"tool_use\",\"id\":\"toolu_5b\",\"name\":\"submit\",\"input\":{\"summary\":\"Updated app.txt mode to release with MVCC CAS, verified stale_revision rejection, 12k Oppi truncation, and spilled artifact read.\"}}],\"usage\":{\"input_tokens\":310,\"output_tokens\":110,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":1450}}"
+            resp_json = "{\"id\":\"msg_5\",\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"text\",\"text\":\"Inspecting spilled artifact lines 220-224 and submitting.\"},{\"type\":\"tool_use\",\"id\":\"toolu_5a\",\"name\":\"artifact\",\"input\":{\"artifact\":\"step_4_c0.log\",\"start_line\":220,\"max_lines\":5}},{\"type\":\"tool_use\",\"id\":\"toolu_5b\",\"name\":\"submit\",\"input\":{\"summary\":\"Updated app.txt mode to release with MVCC CAS, verified stale_revision rejection, 12k output truncation, and spilled artifact read.\"}}],\"usage\":{\"input_tokens\":310,\"output_tokens\":110,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":1450}}"
         }
 
         let _ = http_respond(conn, 200, "application/json", resp_json)
         turn += 1
     }
 
-    let report = f"turns_served={turns_served} observed_rev={observed_rev} cache_control={saw_cache_control} stale_rejected={saw_stale_rejection} cas_edit_ok={saw_cas_edit_ok} oppi_truncated={saw_oppi_truncation}"
+    let report = f"turns_served={turns_served} observed_rev={observed_rev} cache_control={saw_cache_control} stale_rejected={saw_stale_rejection} cas_edit_ok={saw_cas_edit_ok} output_truncated={saw_output_truncation}"
     send(report_ch, report)
 }
 
@@ -8846,7 +8897,7 @@ fn cmd_demo_mock() -> Result<i64, str> needs { io, fs, net, exec, env, clock, as
 
     let file_updated = final_file.contains("mode = \"release\"")
     let artifact_has_mid = r.last_artifact_preview.contains("log_line_0220:")
-    let checks_ok = (r.status == "submitted" and r.turns == 5 and r.reserved_cents == 0 and wal_entries.len() == 5 and file_updated and spill_size > 25000 and artifact_has_mid and server_report.contains("stale_rejected=true") and server_report.contains("cas_edit_ok=true") and server_report.contains("oppi_truncated=true") and cp.turns_used == 5)
+    let checks_ok = (r.status == "submitted" and r.turns == 5 and r.reserved_cents == 0 and wal_entries.len() == 5 and file_updated and spill_size > 25000 and artifact_has_mid and server_report.contains("stale_rejected=true") and server_report.contains("cas_edit_ok=true") and server_report.contains("output_truncated=true") and cp.turns_used == 5)
 
     print("mage demo-mock:")
     print(f"  workdir={workdir}")
@@ -9096,7 +9147,7 @@ fn route_tools_with_extensions(
     allow_delegate: bool,
     plug_reg: PluginRegistry,
     mcp_servers: [McpServerConfig]
-) -> [CanonicalToolSpec] needs { exec, net, clock } {
+) -> [CanonicalToolSpec] needs { exec, net } {
     let mut tools = route_tools_with_delegate(allow_delegate)
     for pt in plug_reg.tools {
         tools.push(CanonicalToolSpec(
@@ -10542,7 +10593,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                 continue
             }
             if tc_ord.name.starts_with("mcp__") {
-                let prior = start_worker_tool(workdir, tc_ord)?
+                let prior = start_worker_tool(workdir, tc_ord, hard_deadline_ms)?
                 let out = dispatch_mcp_with_hooks(mcp_servers, plug_reg, workdir, tc_ord, hard_deadline_ms)
                 finish_worker_tool(workdir, tc_ord, out, prior, deadline_expired(hard_deadline_ms))?
                 outcomes.push(out)
@@ -10550,7 +10601,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                 continue
             }
             if tc_ord.name == "delegate" {
-                let prior = start_worker_tool(workdir, tc_ord)?
+                let prior = start_worker_tool(workdir, tc_ord, hard_deadline_ms)?
                 let ht0 = now_ms()
                 let (h_blk, h_why) = run_pre_tool_hooks(plug_reg, workdir, tc_ord.name, tc_ord.input_json)
                 if h_blk {
@@ -10632,7 +10683,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                             check_ms: 0,
                             check_queue_wait_ms: 0
                         ))
-                        if ds.ok and prior.len() == 0 {
+                        if ds.ok and prior.0.len() == 0 {
                             save_tool_rejections(state_dir, [])?
                         } else {
                             finish_worker_tool(workdir, tc_ord, outcomes[outcomes.len() - 1], prior, ds.timed_out)?
@@ -12113,7 +12164,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.36 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.6.0 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -12232,7 +12283,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.36 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.6.0 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
@@ -12306,7 +12357,7 @@ fn main() needs { io, fs, net, exec, env, clock, async, rand } {
     }
 }
 
-test "v058 P1-2 worker commits an owned staged rename" with fs, exec, fake_clock(1000), rand {
+test "worker commits an owned staged rename" with fs, exec, fake_clock(1000), rand {
     let repo = f"/tmp/mage_owned_rename_{rand_u64()}"
     fs_mkdir_all(repo)?
     let init = exec_run("git", ["-C", repo, "init", "-b", "main"], "/tmp", 10000)?

@@ -6,3 +6,7 @@ mage.bin
 target/
 *.o
 *.c
+/mage.new
+.magic-cache/
+*.temp
+*~

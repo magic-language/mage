@@ -908,7 +908,7 @@ priv fn rf_promotion_concurrent_error(added: bool) -> str {
     return "concurrent_base_edit_preserved"
 }
 
-priv fn rf_recover_checkout(cwd: str, sha: str, policy: RefineryTargetPolicy, locks: [str], deadline: i64) -> Result<void, str> needs { clock, exec, rand } {
+priv fn rf_recover_checkout(cwd: str, sha: str, policy: RefineryTargetPolicy, locks: [str], normalized: bool, deadline: i64) -> Result<void, str> needs { clock, exec, rand } {
     let cur_sha = policy.base_sha
     let merged_sha = policy.commit
     let old = rf_tree_blobs(rf_promotion_git(cwd, ["ls-tree", "-r", "-z", cur_sha], deadline)?)?
@@ -931,7 +931,12 @@ priv fn rf_recover_checkout(cwd: str, sha: str, policy: RefineryTargetPolicy, lo
             let got = modes.get(p).unwrap_or("")
             let original = policy.source_modes.get(p).unwrap_or("")
             let expected = policy.target_modes.get(p).unwrap_or("")
-            if got != "" and got != original and got != expected and got != rf_git_checkout_mode(policy, p) {
+            let allowed = if normalized {
+                got == expected
+            } else {
+                got == "" or got == original or got == expected or got == rf_git_checkout_mode(policy, p)
+            }
+            if not allowed {
                 return Err(f"concurrent_base_edit_preserved: permissions changed in {cwd}/{p}")
             }
             paths.push(p)
@@ -1075,7 +1080,7 @@ priv fn rf_verify_parked_files(cwd: str, parked: str, paths: [str], before: [str
     return Ok()
 }
 
-priv fn rf_recover_promotion(cwd: str, policy: RefineryTargetPolicy, locks: [str], deadline: i64) -> (str, str) needs { clock, exec, rand } {
+priv fn rf_recover_promotion(cwd: str, policy: RefineryTargetPolicy, locks: [str], gate: str, deadline: i64) -> (str, str) needs { clock, exec, rand } {
     let actual = match rf_promotion_git(cwd, ["rev-parse", "--verify", policy.branch], deadline) {
         Ok(v) => v.trim()
         Err(e) => return ("uncertain", e)
@@ -1085,21 +1090,27 @@ priv fn rf_recover_promotion(cwd: str, policy: RefineryTargetPolicy, locks: [str
     }
     let checked_out = policy.owner != ""
     let state = if actual == policy.commit { "advanced" } else { "unchanged" }
-    match rf_verify_recovered_promotion(cwd, actual, policy, checked_out, locks, deadline) {
+    let normalized = if gate == "" { false } else {
+        match rf_promotion_lock(cwd, [f"{gate}/normalized"], deadline) {
+            Ok(path) => path != ""
+            Err(e) => return (state, e)
+        }
+    }
+    match rf_verify_recovered_promotion(cwd, actual, policy, checked_out, locks, normalized, deadline) {
         Ok(_) => return (state, "")
         Err(e) => return (state, e)
     }
 }
 
-priv fn rf_verify_recovered_promotion(cwd: str, sha: str, policy: RefineryTargetPolicy, checked_out: bool, locks: [str], deadline: i64) -> Result<void, str> needs { clock, exec, rand } {
+priv fn rf_verify_recovered_promotion(cwd: str, sha: str, policy: RefineryTargetPolicy, checked_out: bool, locks: [str], normalized: bool, deadline: i64) -> Result<void, str> needs { clock, exec, rand } {
     if checked_out {
         let head = rf_promotion_git(cwd, ["symbolic-ref", "HEAD"], deadline)?
         if head.trim() != policy.branch { return Err(f"HEAD no longer points at {policy.branch}") }
-        rf_recover_checkout(cwd, sha, policy, locks, deadline)?
+        rf_recover_checkout(cwd, sha, policy, locks, normalized, deadline)?
         if sha == policy.base_sha {
             rf_verify_source_modes(policy, deadline)?
         } else {
-            rf_finalize_target_modes(policy, deadline)?
+            rf_verify_target_modes(policy, policy.owner, false, deadline)?
         }
     }
     return rf_promotion_verify_deadline(cwd, policy.branch, sha, checked_out, locks, deadline)
@@ -1123,6 +1134,7 @@ priv fn rf_clear_promotion_marker(cwd: str, marker: str, token: str, identity: s
 set -e
 [ ! -L "$1" ] && [ "$(stat -c '%d:%i' -- "$1")" = "$3" ] || exit 1
 [ -f "$1/$2" ] && [ ! -L "$1/$2" ] || exit 1
+if [ -d "$1/hooks" ]; then rm -rf -- "$1/hooks"; fi
 rm -- "$1/$2"
 [ "$(stat -c '%d:%i' -- "$1")" = "$3" ]
 rmdir -- "$1"
@@ -1222,8 +1234,8 @@ priv fn rf_mode_tree(cwd: str, tree: str, deadline: i64) -> Result<Map<str, str>
     return Ok(modes)
 }
 
-priv fn rf_inspect_modes(cwd: str, paths: str, deadline: i64) -> Result<Map<str, str>, str> needs { clock, exec } {
-    let script = r#"
+priv fn rf_mode_inventory_script() -> str {
+    return r#"
 set -eo pipefail
 declare -A dirs=([.]=1)
 {
@@ -1242,7 +1254,10 @@ declare -A dirs=([.]=1)
     done
 } | find -files0-from - -maxdepth 0 -printf '%y %m\t%p\0'
 "#
-    let raw = rf_command_deadline("bash", ["-c", script], cwd, paths, deadline)?
+}
+
+priv fn rf_inspect_modes(cwd: str, paths: str, deadline: i64) -> Result<Map<str, str>, str> needs { clock, exec } {
+    let raw = rf_command_deadline("bash", ["-c", rf_mode_inventory_script()], cwd, paths, deadline)?
     if not rf_complete_nul_output(raw) { return Err("truncated checkout mode inventory") }
     let mut modes: Map<str, str> = {}
     for entry in rf_split_nul(raw) {
@@ -1256,9 +1271,8 @@ declare -A dirs=([.]=1)
     return Ok(modes)
 }
 
-priv fn rf_apply_modes(cwd: str, planned: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
-    if planned == "" { return Ok() }
-    let script = r#"
+priv fn rf_apply_modes_script() -> str {
+    return r#"
 set -e
 safe_parents() {
     parent=${1%"/"*}
@@ -1288,7 +1302,11 @@ for ((i=${#dirs[@]}-1; i>=0; i--)); do
     chmod "00${mode#? }" -- "$p"
 done
 "#
-    let _ = rf_command_deadline("bash", ["-c", script], cwd, planned, deadline)?
+}
+
+priv fn rf_apply_modes(cwd: str, planned: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    if planned == "" { return Ok() }
+    let _ = rf_command_deadline("bash", ["-c", rf_apply_modes_script()], cwd, planned, deadline)?
     return Ok()
 }
 
@@ -1500,27 +1518,127 @@ priv fn rf_git_checkout_mode(policy: RefineryTargetPolicy, path: str) -> str {
     return if mode == "120000" { "l" } else { "" }
 }
 
-priv fn rf_finalize_target_modes(policy: RefineryTargetPolicy, deadline: i64) -> Result<void, str> needs { clock, exec } {
-    let actual = rf_inspect_modes(policy.owner, policy.paths, deadline)?
+priv fn rf_install_promotion_gate(policy: RefineryTargetPolicy, gate: str, deadline: i64) -> Result<void, str> needs { clock, exec } {
+    let cwd = policy.owner
+    let hook_path = rf_promotion_git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "hooks/reference-transaction"], deadline)?
+    let suffix = "/reference-transaction\n"
+    if not hook_path.ends_with(suffix) { return Err("cannot resolve Git hooks directory") }
+    let original = hook_path[..hook_path.len() - suffix.len()]
+    let setup = r#"
+set -euo pipefail
+umask 0077
+mkdir -- "$1" "$1/bin"
+printf '%s\0' "$2" "$3" "$4" "$5" > "$1/config"
+shopt -s nullglob
+for hook in "$2"/*; do
+    name=${hook##*/}
+    if [[ "$name" != reference-transaction && -f "$hook" && -x "$hook" ]]; then
+        ln -s -- reference-transaction "$1/bin/$name"
+    fi
+done
+"#
+    let _ = rf_command_deadline("bash", ["-c", setup, "bash", gate, original, policy.branch, policy.base_sha, policy.commit], cwd, "", deadline)?
     let mut rewritable: Set<str> = Set::new()
     for p in rf_split_nul(policy.added + policy.modified) { rewritable.insert(p) }
     for p in policy.new_dirs { rewritable.insert(p) }
-    let mut updates: [str] = []
+    let mut fields = [".", policy.source_modes.get(".").unwrap_or(""), "", ""]
     for p in rf_split_nul(policy.paths) {
-        let expected = policy.target_modes.get(p).unwrap_or("")
-        let got = actual.get(p).unwrap_or("")
-        if got == expected or (expected == "" and got == policy.source_modes.get(p).unwrap_or("")) { continue }
-        let derived = rf_git_checkout_mode(policy, p)
-        if not rewritable.contains(p) or expected == "" or got == "" or expected[..1] != got[..1] or (got != derived and got != policy.source_modes.get(p).unwrap_or("")) {
-            return Err(f"checkout_policy_drift: {policy.owner}/{p}: expected '{expected}', found '{got}'")
-        }
-        updates.push(f"{expected}\t{p}")
+        let target = policy.target_modes.get(p).unwrap_or("")
+        let source = policy.source_modes.get(p).unwrap_or("")
+        let may_rewrite = rewritable.contains(p) and target != ""
+        fields.push(p)
+        fields.push(target)
+        fields.push(if may_rewrite or (target == "" and source.starts_with("d ")) { source } else { "" })
+        fields.push(if may_rewrite { rf_git_checkout_mode(policy, p) } else { "" })
     }
-    rf_apply_modes(policy.owner, rf_path_list(updates), deadline)?
-    return rf_verify_target_modes(policy, policy.owner, false, deadline)
+    let write = "set -e; umask 0077; set -C; cat > \"$1\""
+    let _ = rf_command_deadline("sh", ["-c", write, "sh", f"{gate}/policy"], cwd, rf_path_list(fields), deadline)?
+    let _ = rf_command_deadline("sh", ["-c", write, "sh", f"{gate}/paths"], cwd, policy.paths, deadline)?
+    let write_hook = write + "; chmod u+x -- \"$1\""
+    let _ = rf_command_deadline("sh", ["-c", write_hook, "sh", f"{gate}/bin/reference-transaction"], cwd, rf_promotion_gate_script(), deadline)?
+    return Ok()
 }
 
-priv fn rf_run_promotion(cwd: str, args: [str], use_private_umask: bool, hard_deadline_ms: i64) -> Result<(bool, i64, str, str), str> needs { clock, exec } {
+priv fn rf_promotion_gate_script() -> str {
+    return "#!/bin/bash\ninspect() (\n" + rf_mode_inventory_script() + "\n)\napply() (\n" + rf_apply_modes_script() + r#"
+)
+set -euo pipefail
+gate=${0%/*}
+gate=${gate%/*}
+name=${0##*/}
+{
+    IFS= read -r -d '' original_dir
+    IFS= read -r -d '' branch
+    IFS= read -r -d '' base
+    IFS= read -r -d '' candidate
+} < "$gate/config"
+original=$original_dir/$name
+unset "GIT_CONFIG_KEY_$MAGE_HOOK_CONFIG_INDEX" "GIT_CONFIG_VALUE_$MAGE_HOOK_CONFIG_INDEX"
+if [[ $MAGE_HOOK_CONFIG_COUNT == unset ]]; then
+    unset GIT_CONFIG_COUNT
+else
+    export GIT_CONFIG_COUNT=$MAGE_HOOK_CONFIG_COUNT
+fi
+unset MAGE_HOOK_CONFIG_INDEX MAGE_HOOK_CONFIG_COUNT
+run_original() {
+    if [[ -f "$original" && -x "$original" ]]; then "$original" "$@"; fi
+}
+if [[ $name != reference-transaction || $1 != prepared ]]; then
+    run_original "$@"
+    exit
+fi
+
+transaction=$gate/transaction
+cat > "$transaction"
+advances=false
+while read -r old new ref; do
+    if [[ $ref == "$branch" ]]; then
+        [[ $old == "$base" && $new == "$candidate" ]] || exit 1
+        advances=true
+    fi
+done < "$transaction"
+if ! $advances; then
+    run_original "$@" < "$transaction"
+    exit
+fi
+
+check_modes() {
+    local phase=$1 entry path expected source derived actual
+    local -A observed=()
+    inspect < "$gate/paths" > "$gate/observed" || return 1
+    while IFS= read -r -d '' entry; do
+        path=${entry#*$'\t'}
+        actual=${entry%%$'\t'*}
+        if [[ $actual == 'l '* ]]; then actual=l; fi
+        if [[ $path != . ]]; then path=${path#./}; fi
+        observed["$path"]=$actual
+    done < "$gate/observed"
+    while IFS= read -r -d '' path && IFS= read -r -d '' expected &&
+          IFS= read -r -d '' source && IFS= read -r -d '' derived; do
+        actual=${observed[$path]:-}
+        if [[ $actual == "$expected" || ( -z $expected && $source == 'd '* && $actual == "$source" ) ]]; then
+            continue
+        fi
+        if [[ $phase == prepare && -n $actual && ${actual:0:1} == "${expected:0:1}" &&
+              ( $actual == "$source" || $actual == "$derived" ) ]]; then
+            printf '%s\t%s\0' "$expected" "$path"
+            continue
+        fi
+        printf 'checkout_policy_drift: %s/%s: expected %s, found %s\n' "$PWD" "$path" "$expected" "$actual" >&2
+        return 1
+    done < "$gate/policy"
+    return 0
+}
+
+check_modes prepare > "$gate/mode-updates"
+apply < "$gate/mode-updates"
+: > "$gate/normalized"
+run_original "$@" < "$transaction"
+check_modes verify
+"#
+}
+
+priv fn rf_run_promotion(cwd: str, args: [str], use_private_umask: bool, gate: str, hard_deadline_ms: i64) -> Result<(bool, i64, str, str), str> needs { clock, exec } {
     let mut budget = 30000
     if hard_deadline_ms > 0 {
         budget = min(budget, hard_deadline_ms - now_ms())
@@ -1533,16 +1651,25 @@ priv fn rf_run_promotion(cwd: str, args: [str], use_private_umask: bool, hard_de
     for arg in args {
         wrapped.push(arg)
     }
-    let env_map: Map<str, str> = {}
-    let mut sh_args = ["-c", "umask 0077; exec \"$@\"", "sh", "timeout"]
-    for w in wrapped {
-        sh_args.push(w)
+    let mut script = if use_private_umask { "umask 0077\n" } else { "" }
+    if gate != "" {
+        script += r#"
+gate=$1
+shift
+export MAGE_HOOK_CONFIG_COUNT=${GIT_CONFIG_COUNT-unset}
+index=${GIT_CONFIG_COUNT:-0}
+case $index in *[!0-9]*|'') exit 1 ;; esac
+export MAGE_HOOK_CONFIG_INDEX=$index
+export "GIT_CONFIG_KEY_$index=core.hooksPath" "GIT_CONFIG_VALUE_$index=$gate"
+export GIT_CONFIG_COUNT=$((index + 1))
+[ "$(git config --get core.hooksPath)" = "$gate" ] || exit 1
+"#
     }
-    let run_res = if use_private_umask {
-        exec_run_ex("sh", sh_args, cwd, env_map, "", budget)
-    } else {
-        exec_run_ex("timeout", wrapped, cwd, env_map, "", budget)
-    }
+    let mut sh_args = ["-ec", script + "exec \"$@\"", "sh"]
+    if gate != "" { sh_args.push(f"{gate}/bin") }
+    sh_args.push("timeout")
+    for w in wrapped { sh_args.push(w) }
+    let run_res = exec_run_ex("sh", sh_args, cwd, {}, "", budget)
     match run_res {
         Ok(t) {
             let (rc, out, err) = t
@@ -1619,6 +1746,16 @@ fn rf_promote_verified(policy: RefineryTargetPolicy, hard_deadline_ms: i64) -> R
             return Err(e)
         }
     }
+    let gate = if checked_out { f"{marker}/hooks" } else { "" }
+    if checked_out {
+        match rf_install_promotion_gate(policy, gate, hard_deadline_ms) {
+            Ok(_) {}
+            Err(e) {
+                rf_clear_promotion_marker(cwd, marker, token, identity, hard_deadline_ms)?
+                return Err(f"cannot install promotion gate: {e}")
+            }
+        }
+    }
     let guards = match rf_guard_promotion_dirs(cwd, policy.guarded_dirs, token, hard_deadline_ms) {
         Ok(out) => out
         Err(e) {
@@ -1628,7 +1765,7 @@ fn rf_promote_verified(policy: RefineryTargetPolicy, hard_deadline_ms: i64) -> R
         }
     }
     let args = if checked_out { ["merge", "--ff-only", "--no-overwrite-ignore", merged_sha] } else { ["update-ref", branch_ref, merged_sha, cur_sha] }
-    let (timed_out, rc, out, err) = match rf_run_promotion(cwd, args, policy.private_checkout, hard_deadline_ms) {
+    let (timed_out, rc, out, err) = match rf_run_promotion(cwd, args, policy.private_checkout, gate, hard_deadline_ms) {
         Ok(t) => t
         Err(e) {
             let detail = f"promotion_uncertain: {e}; marker retained: {marker}"
@@ -1647,7 +1784,7 @@ fn rf_promote_verified(policy: RefineryTargetPolicy, hard_deadline_ms: i64) -> R
                 return Err(f"promotion_blocked_lock_exists: {rf_clip(err.trim(), 200)}")
             }
         }
-        let (state, recovery_error) = rf_recover_promotion(cwd, policy, locks, hard_deadline_ms)
+        let (state, recovery_error) = rf_recover_promotion(cwd, policy, locks, gate, hard_deadline_ms)
         let timing = if state == "advanced" { "hard_timeout after promotion (base branch already advanced)" } else if state == "unchanged" { "hard_timeout before promotion" } else { "hard_timeout during promotion (base branch state unverified)" }
         let failure = if timed_out { timing } else { f"base_ff_failed: {err.trim()} {out.trim()}" }
         let advanced = if state == "advanced" { "true" } else if state == "unchanged" { "false" } else { "unknown" }
@@ -1707,7 +1844,7 @@ priv fn rf_finish_promotion(cwd: str, marker: str, token: str, identity: str, gu
 
 priv fn rf_verify_published_checkout(cwd: str, policy: RefineryTargetPolicy, checked_out: bool, locks: [str], deadline: i64) -> Result<void, str> needs { clock, exec } {
     rf_promotion_verify_deadline(cwd, policy.branch, policy.commit, checked_out, locks, deadline)?
-    if checked_out { rf_finalize_target_modes(policy, deadline)? }
+    if checked_out { rf_verify_target_modes(policy, policy.owner, false, deadline)? }
     return Ok()
 }
 

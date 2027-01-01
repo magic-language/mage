@@ -522,7 +522,7 @@ fn mcp_http_handshake(cfg: McpServerConfig) -> Result<str, str> needs { net } {
     return Ok(session_id)
 }
 
-fn mcp_discover_tools(cfg: McpServerConfig) -> Result<[McpToolSpec], str> needs { exec, net, clock } {
+fn mcp_discover_tools(cfg: McpServerConfig) -> Result<[McpToolSpec], str> needs { exec, net } {
     if cfg.transport == "stdio" {
         let mut stdin_text = mcp_build_initialize_req(1)
         stdin_text = stdin_text + "\n"
@@ -545,7 +545,7 @@ fn mcp_discover_tools(cfg: McpServerConfig) -> Result<[McpToolSpec], str> needs 
     return Err(f"mcp: unsupported transport `{cfg.transport}`")
 }
 
-fn mcp_call_tool(cfg: McpServerConfig, tool_name: str, args_json: str) -> Result<McpCallResult, str> needs { exec, net, clock } {
+fn mcp_call_tool(cfg: McpServerConfig, tool_name: str, args_json: str) -> Result<McpCallResult, str> needs { exec, net } {
     let started = clock_us()
     if cfg.transport == "stdio" {
         let mut stdin_text = mcp_build_initialize_req(1)

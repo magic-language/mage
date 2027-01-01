@@ -1,8 +1,8 @@
-import std/http as http
+import ../src/adapters
 import ../src/config
 import ../src/provider
-import ../src/adapters
 import ../src/tools
+import std/http as http
 
 priv fn stream_messages() -> [CanonicalMessage] {
     return [
@@ -129,6 +129,7 @@ priv fn ka_c_server_source() -> str {
 priv fn ka_client_probe_mg(port: i64) -> str {
     return f"import ./src/config\nimport ./src/provider\nimport ./src/adapters\nfn main() needs {{ net, clock, io }} {{\n    let route = ModelRoute(name: \"r\", protocol: \"openai_chat\", provider: \"openai\", model: \"gpt-4.1\", base_url: \"http://127.0.0.1:{port}/v1/chat/completions\", api_key_env: \"\", billing_mode: \"api_metered\", cli_bin: \"\", max_tokens: 4096, timeout_ms: 10000)\n    let req = TurnRequest(system_prompt: \"hi\", messages: [CanonicalMessage(role: \"user\", content: \"hi\", tool_call_id: \"\", tool_calls: [], continuation: [])], tools: [], max_tokens: 256, timeout_ms: 10000, stream: true, provider_ignore: [], workdir: \".\")\n    let payload = build_adapter_request_body(route, req).unwrap_or(\"{{}}\")\n    let r1 = call_http_adapter(route, req, \"\", payload, 10000, now_ms())\n    let r2 = call_http_adapter(route, req, \"\", payload, 10000, now_ms())\n    match r1 {{\n        Ok(a) => match r2 {{\n            Ok(b) => print(f\"OK:{{a.was_streamed}}:{{a.assistant_text}}:{{b.was_streamed}}:{{b.assistant_text}}\")\n            Err(e) => print(f\"ERR2:{{e.message}}\")\n        }}\n        Err(e) => print(f\"ERR1:{{e.message}}\")\n    }}\n}}\n"
 }
+
 test "adapters stream payloads emit stream true for chat openrouter anthropic and responses" {
     let chat_body = build_adapter_request_body(stream_route("openai_chat", "openai", "http://127.0.0.1:9/v1/chat/completions"), stream_request(true))?
     assert json_valid(chat_body)
@@ -281,6 +282,7 @@ test "adapters call_http_adapter reuses keep-alive TCP socket across consecutive
     }
     assert rep == "accepts=1 requests=2"
 }
+
 test "adapters call_http_adapter falls back to json body when content type is not sse" with net, fake_clock(3000), async {
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
@@ -533,6 +535,7 @@ test "Responses reconcile call-only records and streamed content before exposing
         assert call_responses_wire(wire).is_err()
     }
 }
+
 test "Responses streams reject duplicate failure fields on frames and final response wrappers" with net, fake_clock(3930), async {
     let final_body = r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#
     for duplicate in [r#""status":"completed","status":"completed""#, r#""type":"response.completed","type":"response.completed""#, r#""error":null,"error":null"#, r#""ok":true,"ok":true"#, r#""success":true,"success":true"#, r#""is_error":false,"is_error":false"#, r#""status":"failed","status":"completed""#] {
@@ -702,6 +705,7 @@ test "Responses reconciles object arguments and queued snapshots and preserves i
     assert parse_adapter_response_body("openai_responses", "test", "model", part + delta + final_text, 100)?.assistant_text == "ok"
     assert call_responses_wire(part + delta + final_text)?.assistant_text == "ok"
 }
+
 test "adapters call_http_adapter returns Err with http status for non 200 sse requests" with net, fake_clock(4000), async {
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
@@ -729,7 +733,7 @@ test "adapters call_http_adapter returns Err with http status for non 200 sse re
     }
 }
 
-test "D1 Responses streams reject nested failures, refusal identities, and repeated text deltas" with net, fake_clock(4100), async {
+test "Responses streams reject nested failures, refusal identities, and repeated text deltas" with net, fake_clock(4100), async {
     let call = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{}"}"#
     let message = r#"{"type":"message","id":"m","content":[{"type":"output_text","text":"ok"}]}"#
     let done = response_completion_data(call + "," + message)
@@ -745,7 +749,7 @@ test "D1 Responses streams reject nested failures, refusal identities, and repea
     }
 }
 
-test "D1 Chat and Anthropic live streams reject index, ID, reason, and input conflicts" with net, fake_clock(4200), async {
+test "Chat and Anthropic live streams reject index, ID, reason, and input conflicts" with net, fake_clock(4200), async {
     let call = r#"{"index":0,"id":"c","function":{"name":"write","arguments":"{}"}}"#
     let chat = r#"{"choices":[{"delta":{"tool_calls":["# + call + r#"]},"finish_reason":"tool_calls","native_finish_reason":"tool_calls"}]}"#
     let done = response_data("[DONE]")
@@ -769,7 +773,7 @@ test "D1 Chat and Anthropic live streams reject index, ID, reason, and input con
     assert call_provider_wire(proto, begin + close + (begin + close).replace(r#""index":0"#, r#""index":1"#) + finish).is_err()
 }
 
-test "v0520 D1 SSE validates object arguments, native reason transitions, refusal empty data, and arrival order" with net, fake_clock(4300), async {
+test "SSE validates object arguments, native reason transitions, refusal empty data, and arrival order" with net, fake_clock(4300), async {
     let done = response_data("[DONE]")
     let obj_frame = response_data(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"write","arguments":{"path":"a"}}}]},"finish_reason":"tool_calls"}]}"#)
     let obj_parsed = call_provider_wire("openai_chat", obj_frame + done)?
@@ -907,7 +911,7 @@ test "Chat and Anthropic streams reject mixed Gemini markers and preserve named 
     }
 }
 
-test "D1 Chat and Anthropic SSE reject each other's truncation markers" with net, fake_clock(4600), async {
+test "Chat and Anthropic SSE reject each other's truncation markers" with net, fake_clock(4600), async {
     let input = r#"{"stop_reason":"max_tokens","finish_reason":"length","refusal":["tool input"]}"#
     let chat = r#"{"choices":[{"delta":{"tool_calls":[{"id":"c","function":{"name":"write","arguments":"# + json_escape(input) + r#"}}]},"finish_reason":"tool_calls"}]"#
     let chat_end = response_data("[DONE]")
@@ -919,7 +923,7 @@ test "D1 Chat and Anthropic SSE reject each other's truncation markers" with net
     assert call_provider_wire("anthropic_messages", anth + anth_end + responses_wire_event("message_stop", r#"{"choices":[{"finish_reason":"length"}]}"#)).is_err()
 }
 
-test "D1 Responses SSE validates failure markers on early events and on completion" with net, fake_clock(4700), async {
+test "Responses SSE validates failure markers on early events and on completion" with net, fake_clock(4700), async {
     let input = r#"{"promptFeedback":{"blockReason":"SAFETY"},"finish_reason":"length","refusal":{"reason":"tool data"}}"#
     let call = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"# + input + "}"
     let created = response_data(r#"{"type":"response.created","response":{"status":"in_progress"}}"#)

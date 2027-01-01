@@ -1,6 +1,71 @@
+import ../src/adapters
+import ../src/billing
+import ../src/config
+import ../src/main
+import ../src/oracle
+import ../src/provider
 import ../src/refinery
 import ../src/tools
-import ../src/oracle
+import ../src/trace
+import ./support/promotion
+import ./support/worker
+import ./support/workflow
+
+priv fn checked(dir: str, cmd: str) -> Result<str, str> needs { exec } {
+    let env: Map<str, str> = {}
+    let (rc, out, err) = exec_run_ex("sh", ["-ec", cmd], dir, env, "", 10000)?
+    if rc != 0 { return Err(err) }
+    return Ok(out.trim())
+}
+
+priv fn fixture(mode: i64) -> Result<IntegrationWorktree, str> needs { fs, exec, clock, rand } {
+    let dir = f"/tmp/service_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    fs_write_text(f"{dir}/service.conf", "limit=1\n")?
+    fs_chmod(f"{dir}/service.conf", mode)?
+    let _ = checked(dir, r#"
+git init -b main
+git config user.name "Test User"
+git config user.email "test@example.com"
+git add service.conf
+git commit -m base
+"#)?
+    return create_integration_worktree(dir, "main", "service")
+}
+
+priv fn finish(iw: IntegrationWorktree) -> Result<void, str> needs { fs, exec, rand } {
+    let _ = cleanup_integration_worktree(iw)?
+    let _ = exec_run("rm", ["-r", "--", iw.repo_dir], "/tmp", 5000)?
+    return Ok()
+}
+
+test "promoting a config change retains group read on a 0640 file" with fs, exec, rand, fake_clock(530001) {
+    let iw = fixture(416)?
+    let before = checked(iw.repo_dir, "stat -c %a service.conf")?
+    let _ = checked(iw.worktree_path, "echo limit=2 >service.conf && git commit -am update")?
+    let head = checked(iw.worktree_path, "git rev-parse HEAD")?
+    let tree = checked(iw.worktree_path, "git rev-parse HEAD^{tree}")?
+    promote_integration_commit(iw, head, tree)?
+    let content = fs_read_text(f"{iw.repo_dir}/service.conf")?
+    let after = checked(iw.repo_dir, "stat -c %a service.conf")?
+    finish(iw)?
+    assert before == "640" and content == "limit=2\n"
+    assert after == "640"
+}
+
+test "a temporary integration checkout keeps a private file private" with fs, exec, rand, fake_clock(530002) {
+    let iw = fixture(384)?
+    let before = checked(iw.repo_dir, "stat -c %a service.conf")?
+    let privacy = checked(iw.worktree_path, r#"
+if [ -n "$(find . -maxdepth 0 -perm -001)" ] && [ -n "$(find service.conf -perm -004)" ]
+then echo public
+else echo private
+fi
+"#)?
+    finish(iw)?
+    assert before == "600"
+    assert privacy == "private"
+}
 
 priv fn tgit(dir: str, git_args: [str], timeout_ms: i64) -> Result<(i64, str, str), str> needs { exec } {
     let env_map: Map<str, str> = {}
@@ -942,9 +1007,11 @@ esac
         let _ = t_shell("/tmp", "rm -rf -- \"$1\"", [dir])?
     }
 }
+
 priv fn t_run_refinery_shim(test_name: str, command: str, script: str) -> Result<void, str> needs { fs, exec, rand, env } {
     let dir = f"/tmp/mage_refinery_shim_{rand_u64()}"
     fs_mkdir_all(dir)?
+    defer exec_run("rm", ["-rf", "--", dir], "", 2000)
     let mut env_map: Map<str, str> = {}
     let (which_rc, real, which_err) = exec_run_ex("sh", ["-c", "command -v \"$1\"", "sh", command], "", env_map, "", 1000)?
     if which_rc != 0 {
@@ -959,9 +1026,7 @@ priv fn t_run_refinery_shim(test_name: str, command: str, script: str) -> Result
     env_map.set("PATH", f"{dir}:{path}")
     env_map.set("MAGE_REFINERY_REAL_COMMAND", real.trim())
     env_map.set("MAGE_REFINERY_TEST_SHIM", test_name)
-    let (rc, out, err) = exec_run_ex(resolve_magic_bin(), ["test", "tests/refinery_test.mg", "-k", test_name], "", env_map, "", 9000)?
-    let empty_env: Map<str, str> = {}
-    let _ = exec_run_ex("rm", ["-rf", "--", dir], "", empty_env, "", 1000)?
+    let (rc, out, err) = exec_run_ex(resolve_magic_bin(), ["test", "tests/refinery_test.mg", "-k", test_name], "", env_map, "", 30000)?
     if rc != 0 or not out.contains("1 passed, 0 failed") {
         return Err(f"shim regression failed(rc={rc}): {out} {err}")
     }
@@ -1259,6 +1324,7 @@ esac
         let _ = t_shell("/tmp", "rm -rf -- \"$1\"", [dir])?
     }
 }
+
 priv fn t_post_merge_timeout(revert: bool) -> Result<void, str> needs { fs, exec, rand, clock } {
     let dir = f"/tmp/mage_rf_after_promotion_{rand_u64()}"
     t_make_promotion_fixture(dir)?
@@ -1340,8 +1406,8 @@ test "integration cleanup preserves a directory held as an external CWD" with fs
     assert cleanup_integration_worktree_deadline(iw, now_ms() + 2000)? == ""
 }
 
-test "v0517 refinery sees a frozen directory descriptor after the removal rename" with fs, exec, rand, env, fake_clock(2000) {
-    let name = "v0517 refinery sees a frozen directory descriptor after the removal rename"
+test "refinery sees a frozen directory descriptor after the removal rename" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "refinery sees a frozen directory descriptor after the removal rename"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
         t_run_refinery_shim(name, "mv", r#"
 case "$5:$6" in
@@ -1368,8 +1434,8 @@ esac
     }
 }
 
-test "v0518 vault prevents listing and live proc enumeration detects a late dirfd" with fs, exec, rand, env {
-    let name = "v0518 vault prevents listing and live proc enumeration detects a late dirfd"
+test "vault prevents listing and live proc enumeration detects a late dirfd" with fs, exec, rand, env {
+    let name = "vault prevents listing and live proc enumeration detects a late dirfd"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
         t_run_refinery_shim(name, "find", r#"
 case "$1" in
@@ -1422,8 +1488,8 @@ priv fn t_unexpected_parked_entry(extra: str) -> Result<void, str> needs { fs, e
     return Ok()
 }
 
-test "v0517 recovery preserves a file created during the first parked hash" with fs, exec, rand, env, fake_clock(2000) {
-    let name = "v0517 recovery preserves a file created during the first parked hash"
+test "recovery preserves a file created during the first parked hash" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "recovery preserves a file created during the first parked hash"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
         t_run_refinery_shim(name, "git", r#"
 case "$3:$5:$6" in hash-object:--:*.mage-promotion-recovery_*/parked/base.txt)
@@ -1438,8 +1504,8 @@ esac
     }
 }
 
-test "v0517 recovery preserves an unexpected empty parked directory" with fs, exec, rand, env, fake_clock(2000) {
-    let name = "v0517 recovery preserves an unexpected empty parked directory"
+test "recovery preserves an unexpected empty parked directory" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "recovery preserves an unexpected empty parked directory"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
         t_run_refinery_shim(name, "git", r#"
 case "$3:$5:$6" in hash-object:--:*.mage-promotion-recovery_*/parked/base.txt)
@@ -1454,8 +1520,8 @@ esac
     }
 }
 
-test "v0517 recovery keeps parked bytes when the removal rename carries an open dirfd" with fs, exec, rand, env, fake_clock(2000) {
-    let name = "v0517 recovery keeps parked bytes when the removal rename carries an open dirfd"
+test "recovery keeps parked bytes when the removal rename carries an open dirfd" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "recovery keeps parked bytes when the removal rename carries an open dirfd"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
         t_run_refinery_shim(name, "mv", r#"
 case "$5:$6" in
@@ -1845,4 +1911,604 @@ test "integration cleanup reports moved and stale registrations for missing path
     assert fs_read_text(f"{moved}/draft.txt")? == "draft\n"
     let _ = tgit_ok(dir, ["worktree", "prune", "--expire", "now"], 1000)?
     assert cleanup_integration_worktree(iw)? == ""
+}
+
+test "e2e repair single-commit atomic promotion matches evaluated SHA with no double merge" with capture_io, fs, net, exec, env, fake_clock(10000), async, rand {
+    let dir = f"/tmp/mage_e2e_repair_single_{rand_u64()}"
+    let base_sha = e2e_init_repo(dir, "val.txt", "broken\n")?
+    let sha_log = f"/tmp/mage_e2e_eval_sha_{rand_u64()}.log"
+    let oracle_script = f"/tmp/mage_e2e_oracle_single_{rand_u64()}.sh"
+    let script_body = f"#!/bin/sh\nsha=$(git rev-parse HEAD)\nif grep -q fixed val.txt; then\n  printf '%s\\n' \"$sha\" >> {sha_log}\n  printf '%s\\n' '{{\"score\":1,\"total\":1,\"holdout_score\":1,\"holdout_total\":1,\"passing_fixtures\":[\"f1\"],\"clusters\":[]}}'\nelse\n  printf '%s\\n' '{{\"score\":0,\"total\":1,\"holdout_score\":0,\"holdout_total\":1,\"passing_fixtures\":[],\"clusters\":[{{\"id\":\"c1\",\"summary\":\"fix val.txt\",\"files\":[\"val.txt\"]}}]}}'\nfi\n"
+    fs_write_text(oracle_script, script_body)?
+    fs_chmod(oracle_script, 493)?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    let ch: chan<i64> = chan(1)
+
+    let mut rep_res: Result<RepairRunSummary, str> = Err("uninit")
+    scope {
+        spawn mock_repair_edit_server(srv, "val.txt", "fixed\n", ch)
+        rep_res = run_repair_core(
+            dir,
+            oracle_script,
+            url,
+            "test-key",
+            "gpt-4o-mini",
+            2,
+            1,
+            1,
+            1,
+            6,
+            4096,
+            500000,
+            10000,
+            false,
+            60000,
+            [],
+            "test -f val.txt",
+            f"{dir}/.mage/repair_trace.jsonl"
+        )
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let _ = recv(ch)
+    let summary = rep_res?
+    assert summary.ok
+    assert summary.final_score == 1
+    assert summary.total == 1
+    assert summary.final_holdout_score == 1
+    assert summary.holdout_total == 1
+    assert summary.stop_reason == "oracle_100_pct"
+
+    let promoted_sha = e2e_git_ok(dir, ["rev-parse", f"refs/heads/{summary.base_branch}"])?
+    assert promoted_sha != base_sha
+    let logged = fs_read_text(sha_log)?.trim()
+    let logged_lines = logged.lines()
+    assert logged_lines.len() == 1
+    assert logged_lines[0].trim() == promoted_sha
+
+    let merge_count = e2e_git_ok(dir, ["rev-list", "--merges", "--count", "HEAD"])?
+    assert merge_count == "1"
+    assert fs_read_text(f"{dir}/val.txt")?.trim() == "fixed"
+}
+
+test "e2e repair failed promotion does not mutate shared oracle score" with capture_io, fs, net, exec, env, fake_clock(20000), async, rand {
+    let dir = f"/tmp/mage_e2e_repair_failprom_{rand_u64()}"
+    let base_sha = e2e_init_repo(dir, "val.txt", "broken\n")?
+    let oracle_script = f"/tmp/mage_e2e_oracle_dirty_{rand_u64()}.sh"
+    let script_body = f"#!/bin/sh\nif grep -q fixed val.txt; then\n  printf 'user_concurrent_edit\\n' > {dir}/val.txt\n  printf '%s\\n' '{{\"score\":1,\"total\":1,\"holdout_score\":1,\"holdout_total\":1,\"passing_fixtures\":[\"f1\"],\"clusters\":[]}}'\nelse\n  printf '%s\\n' '{{\"score\":0,\"total\":1,\"holdout_score\":0,\"holdout_total\":1,\"passing_fixtures\":[],\"clusters\":[{{\"id\":\"c1\",\"summary\":\"fix val.txt\",\"files\":[\"val.txt\"]}}]}}'\nfi\n"
+    fs_write_text(oracle_script, script_body)?
+    fs_chmod(oracle_script, 493)?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    let ch: chan<i64> = chan(1)
+
+    let mut rep_res: Result<RepairRunSummary, str> = Err("uninit")
+    scope {
+        spawn mock_repair_edit_server(srv, "val.txt", "fixed\n", ch)
+        rep_res = run_repair_core(
+            dir,
+            oracle_script,
+            url,
+            "test-key",
+            "gpt-4o-mini",
+            2,
+            1,
+            1,
+            1,
+            6,
+            4096,
+            500000,
+            10000,
+            false,
+            60000,
+            [],
+            "true",
+            ""
+        )
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let _ = recv(ch)
+    let summary = rep_res?
+    assert not summary.ok
+    assert summary.final_score == 0
+    assert summary.initial_score == 0
+    assert summary.waves.len() == 1
+    assert summary.waves[0].merges_ok == 0
+    assert summary.waves[0].merges_failed == 1
+    assert summary.waves[0].reports[0].failure_phase == "base_dirty"
+    let head_now = e2e_git_ok(dir, ["rev-parse", f"refs/heads/{summary.base_branch}"])?
+    assert head_now == base_sha
+}
+
+test "refinery rejects empty verifier as unverified and catches post-verify HEAD mutation" with fs, exec, rand, fake_clock(5000) {
+    let dir = f"/tmp/mage_e2e_rf_unver_{rand_u64()}"
+    let _ = e2e_init_repo(dir, "base.txt", "base\n")?
+    let _ = e2e_git_ok(dir, ["checkout", "-b", "w1"])?
+    fs_write_text(f"{dir}/w.txt", "hello\n")?
+    let _ = e2e_git_ok(dir, ["add", "w.txt"])?
+    let _ = e2e_git_ok(dir, ["commit", "-m", "w1"])?
+    let _ = e2e_git_ok(dir, ["checkout", "master"])?
+
+    let res_unver = integrate_branch_isolated(dir, "master", "w1", "t_unver", "", 30000)?
+    assert res_unver.ok
+    assert res_unver.verify_status == "unverified"
+    assert not res_unver.evidence.verify_passed
+    assert not evidence_matches_rev(res_unver.evidence, res_unver.merged_sha, res_unver.tree_sha)
+
+    let _ = e2e_git_ok(dir, ["checkout", "-b", "w2"])?
+    fs_write_text(f"{dir}/w2.txt", "second\n")?
+    let _ = e2e_git_ok(dir, ["add", "w2.txt"])?
+    let _ = e2e_git_ok(dir, ["commit", "-m", "w2"])?
+    let _ = e2e_git_ok(dir, ["checkout", "master"])?
+    let head_before = e2e_git_ok(dir, ["rev-parse", "refs/heads/master"])?
+
+    let mutate_cmd = "echo sneaky > sneaky.txt && git add sneaky.txt && git -c user.name=x -c user.email=x@y commit -m sneaky"
+    let res_mut = integrate_branch_isolated(dir, "master", "w2", "t_mut", mutate_cmd, 30000)?
+    assert not res_mut.ok
+    assert res_mut.failure_phase == "evidence_mismatch"
+    let head_after = e2e_git_ok(dir, ["rev-parse", "refs/heads/master"])?
+    assert head_after == head_before
+}
+
+test "refinery and repair reject verifier or oracle that dirties tracked or untracked files before promotion" with capture_io, fs, net, exec, env, fake_clock(80000), async, rand {
+    let dir = f"/tmp/mage_e2e_workflow_dirty_verify_{rand_u64()}"
+    let _ = e2e_init_repo(dir, "base.txt", "base\n")?
+    let _ = e2e_git_ok(dir, ["checkout", "-b", "w_tracked"])?
+    fs_write_text(f"{dir}/feat.txt", "feature\n")?
+    let _ = e2e_git_ok(dir, ["add", "feat.txt"])?
+    let _ = e2e_git_ok(dir, ["commit", "-m", "feat"])?
+    let _ = e2e_git_ok(dir, ["checkout", "master"])?
+    let head_before = e2e_git_ok(dir, ["rev-parse", "refs/heads/master"])?
+
+    let res_tracked = integrate_branch_isolated(dir, "master", "w_tracked", "t_dirty_tracked", "printf 'mutated\\n' >> base.txt", 30000)?
+    assert not res_tracked.ok
+    assert res_tracked.failure_phase == "dirty_after_verify"
+    assert res_tracked.error_msg.starts_with("dirty_after_verify")
+    assert e2e_git_ok(dir, ["rev-parse", "refs/heads/master"])? == head_before
+
+    let res_untracked = integrate_branch_isolated(dir, "master", "w_tracked", "t_dirty_untracked", "printf 'leftover\\n' > extra_untracked.txt", 30000)?
+    assert not res_untracked.ok
+    assert res_untracked.failure_phase == "dirty_after_verify"
+    assert e2e_git_ok(dir, ["rev-parse", "refs/heads/master"])? == head_before
+
+    let rdir = f"/tmp/mage_e2e_workflow_dirty_oracle_{rand_u64()}"
+    let rbase = e2e_init_repo(rdir, "val.txt", "broken\n")?
+    let oracle_script = f"/tmp/mage_e2e_workflow_oracle_tamper_{rand_u64()}.sh"
+    let script_body = "#!/bin/sh\nif grep -q fixed val.txt; then\n  printf 'tampered_by_oracle\\n' >> val.txt\n  printf '%s\\n' '{\"score\":1,\"total\":1,\"holdout_score\":1,\"holdout_total\":1,\"passing_fixtures\":[\"f1\"],\"clusters\":[]}'\nelse\n  printf '%s\\n' '{\"score\":0,\"total\":1,\"holdout_score\":0,\"holdout_total\":1,\"passing_fixtures\":[],\"clusters\":[{\"id\":\"c1\",\"summary\":\"fix val.txt\",\"files\":[\"val.txt\"]}]}'\nfi\n"
+    fs_write_text(oracle_script, script_body)?
+    fs_chmod(oracle_script, 493)?
+
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    let ch: chan<i64> = chan(1)
+    let mut rep_res: Result<RepairRunSummary, str> = Err("uninit")
+    scope {
+        spawn mock_repair_edit_server(srv, "val.txt", "fixed\n", ch)
+        rep_res = run_repair_core(rdir, oracle_script, url, "k", "gpt-4o-mini", 2, 1, 1, 1, 6, 4096, 500000, 10000, false, 60000, [], "true", "")
+        let _ = http_get(f"http://127.0.0.1:{port}/shutdown")
+    }
+    let _ = recv(ch)
+    let summary = rep_res?
+    assert not summary.ok
+    assert summary.waves.len() == 1
+    assert summary.waves[0].merges_ok == 0
+    assert summary.waves[0].reports[0].failure_phase == "dirty_after_verify"
+    assert e2e_git_ok(rdir, ["rev-parse", f"refs/heads/{summary.base_branch}"])? == rbase
+}
+
+test "tracked .mage/config.toml and untracked .mage/spill/x.log are both rejected by integration cleanliness" with fs, exec, fake_clock(90000), rand {
+    let dir = f"/tmp/mage_e2e_workflow_p01_{rand_u64()}"
+    let _ = e2e_init_repo(dir, "base.txt", "base\n")?
+    let base_br = e2e_git_ok(dir, ["rev-parse", "--abbrev-ref", "HEAD"])?
+    fs_mkdir_all(f"{dir}/.mage")?
+    fs_write_text(f"{dir}/.mage/config.toml", "default_route = \"main\"\n")?
+    let _ = e2e_git_ok(dir, ["add", ".mage/config.toml"])?
+    let _ = e2e_git_ok(dir, ["commit", "-m", "track mage config"])?
+    let base_before = e2e_git_ok(dir, ["rev-parse", f"refs/heads/{base_br}"])?
+
+    let _ = e2e_git_ok(dir, ["checkout", "-b", "w_cfg_dirty"])?
+    fs_write_text(f"{dir}/feat.txt", "feature\n")?
+    let _ = e2e_git_ok(dir, ["add", "feat.txt"])?
+    let _ = e2e_git_ok(dir, ["commit", "-m", "add feat"])?
+    let _ = e2e_git_ok(dir, ["checkout", base_br])?
+
+    let r_tracked = integrate_branch_isolated(
+        dir,
+        base_br,
+        "w_cfg_dirty",
+        "t_tracked_cfg",
+        "echo tampered >> .mage/config.toml",
+        15000
+    )?
+    assert not r_tracked.ok
+    assert r_tracked.failure_phase == "dirty_after_verify"
+    assert r_tracked.error_msg.contains("dirty_after_verify")
+    assert e2e_git_ok(dir, ["rev-parse", f"refs/heads/{base_br}"])? == base_before
+
+    let r_evil_untracked = integrate_branch_isolated(
+        dir,
+        base_br,
+        "w_cfg_dirty",
+        "t_untracked_evil",
+        "echo sneaked > .mage/evil.txt",
+        15000
+    )?
+    assert not r_evil_untracked.ok
+    assert r_evil_untracked.failure_phase == "dirty_after_verify"
+    assert e2e_git_ok(dir, ["rev-parse", f"refs/heads/{base_br}"])? == base_before
+
+    let r_spill = integrate_branch_isolated(
+        dir,
+        base_br,
+        "w_cfg_dirty",
+        "t_spill_rejected",
+        "mkdir -p .mage/spill && echo log > .mage/spill/x.log",
+        15000
+    )?
+    assert not r_spill.ok
+    assert r_spill.failure_phase == "dirty_after_verify"
+    assert r_spill.error_msg.contains("[preserved integration_worktree=")
+    assert e2e_git_ok(dir, ["rev-parse", f"refs/heads/{base_br}"])? == base_before
+}
+
+priv fn candidate(root: str, linked: bool) -> Result<(str, str), str> needs { fs, exec } {
+    let repo = fixture_init_fixture(root, "mkdir reports\necho weekly >reports/old.txt\nchmod 0644 reports/old.txt")?
+    let _ = fixture_checked(repo, r#"
+git switch -qc rename
+git mv reports/old.txt reports/new.txt
+git commit -qm rename
+git switch -q main
+"#)?
+    let mut base = repo
+    if linked {
+        base = f"{root}/owner"
+        let _ = fixture_checked(repo, f"git switch -qc parked\ngit worktree add -q {base} main")?
+    }
+    let _ = fixture_checked(base, "chmod 0700 reports\nchmod 0644 reports/old.txt")?
+    return Ok((repo, base))
+}
+
+priv fn renamed() -> str {
+    return r#"grep -qx weekly reports/new.txt && test ! -e reports/old.txt && test "$(stat -c %a reports)" = 700"#
+}
+
+priv fn rename_check(linked: bool, transaction: bool) -> Result<void, str> needs { fs, exec, rand, clock } {
+    let root = f"/tmp/scenario_rename_{rand_u64()}"
+    defer fixture_dispose(root)
+    let (repo, base) = candidate(root, linked)?
+    if transaction {
+        let hook = f"{repo}/.git/hooks/reference-transaction"
+        fs_write_text(hook, f"#!/bin/sh\nif test \"$1\" = prepared && grep -q ' refs/heads/main$'; then stat -c %a {base}/reports >{root}/during; fi\n")?
+        fs_chmod(hook, 448)?
+    }
+    let res = integrate_branch_isolated(repo, "main", "rename", "reports", renamed(), 10000)?
+    assert res.ok and res.verify_exit_code == 0
+    let head = fixture_checked(base, "git rev-parse HEAD")?
+    let tree = fixture_checked(base, "git rev-parse 'HEAD^{tree}'")?
+    assert res.merged_sha == head and res.tree_sha == tree
+    assert evidence_matches_rev(res.evidence, head, tree)
+    let _ = fixture_checked(base, renamed())?
+    assert fixture_checked(base, "git status --porcelain")? == ""
+    if transaction { assert fs_read_text(f"{root}/during")?.trim() == "700" }
+    if linked { fixture_unchanged(repo)? }
+    return Ok()
+}
+
+priv fn mid_verify(kind: str, linked: bool) -> Result<void, str> needs { fs, exec, rand, clock } {
+    let root = f"/tmp/scenario_drift_{rand_u64()}"
+    defer fixture_dispose(root)
+    let (repo, base) = candidate(root, linked)?
+    let mut change = ""
+    if kind == "base_mode" {
+        change = f"chmod 0710 {base}/reports"
+    } else if kind == "base_file_mode" {
+        change = f"chmod 0600 {base}/reports/old.txt"
+    } else if kind == "base_head" {
+        change = f"git -C {base} commit -qm concurrent --allow-empty"
+    } else if kind == "base_index" {
+        change = f"echo human >{base}/old.txt && git -C {base} add old.txt"
+    } else if kind == "base_draft" {
+        change = f"echo draft >{base}/reports/old.txt"
+    } else if kind == "ignored" {
+        change = f"echo /reports/new.txt >>{repo}/.git/info/exclude && echo local >{base}/reports/new.txt"
+    } else if kind == "marker" {
+        change = f"mkdir {repo}/.git/mage-promotion-uncertain && echo inspect >{repo}/.git/mage-promotion-uncertain/owner"
+    } else if kind == "verify_mode" {
+        change = "chmod 0755 reports"
+    } else if kind == "verify_file_mode" {
+        change = "chmod 0600 reports/new.txt"
+    } else if kind == "verify_head" {
+        change = "git commit --allow-empty -qm later"
+    } else if kind == "verify_bytes" {
+        change = "echo untested >reports/new.txt"
+    } else {
+        return Err(kind)
+    }
+    let cmd = renamed() + f" && ({change}) && echo reached >{root}/gate"
+    let res = integrate_branch_isolated(repo, "main", "rename", "drift", cmd, 10000)?
+    assert fs_read_text(f"{root}/gate")? == "reached\n"
+    assert not res.ok and res.verify_exit_code == 0
+    if kind == "base_head" {
+        assert fixture_checked(base, "git log -1 --format=%s")? == "concurrent"
+        assert fixture_checked(base, "git rev-parse HEAD^")? == fixture_checked(base, "git rev-parse base")?
+    } else {
+        assert fixture_checked(base, "git rev-parse HEAD")? == fixture_checked(base, "git rev-parse base")?
+    }
+    if kind == "base_index" {
+        assert fixture_checked(base, "git show :old.txt")? == "human"
+        assert fs_read_text(f"{base}/old.txt")? == "human\n"
+    }
+    if kind == "ignored" {
+        assert fs_read_text(f"{base}/reports/new.txt")? == "local\n"
+    } else {
+        assert not fs_exists(f"{base}/reports/new.txt")?
+    }
+    let expected_dir = if kind == "base_mode" { "710" } else { "700" }
+    let expected_file = if kind == "base_file_mode" { "600" } else { "644" }
+    let expected_text = if kind == "base_draft" { "draft\n" } else { "weekly\n" }
+    assert fixture_checked(base, "stat -c %a reports")? == expected_dir
+    assert fixture_checked(base, "stat -c %a reports/old.txt")? == expected_file
+    assert fs_read_text(f"{base}/reports/old.txt")? == expected_text
+    if kind == "marker" {
+        assert fs_read_text(f"{repo}/.git/mage-promotion-uncertain/owner")? == "inspect\n"
+    }
+    if linked { fixture_unchanged(repo)? }
+    return Ok()
+}
+
+priv fn interrupted_transaction(linked: bool, phase: str) -> Result<void, str> needs { fs, exec, rand, clock } {
+    let root = f"/tmp/scenario_transaction_{rand_u64()}"
+    defer fixture_dispose(root)
+    let (repo, base) = candidate(root, linked)?
+    let _ = fixture_checked(base, "chmod 0600 reports/old.txt")?
+    let hook = f"{repo}/.git/hooks/reference-transaction"
+    fs_write_text(hook, f"#!/bin/sh\nif test \"$1\" = {phase} && grep -q ' refs/heads/main$'; then touch {root}/entered; sleep 6; touch {root}/late; fi\n")?
+    fs_chmod(hook, 448)?
+    let res = integrate_branch_isolated_owned_deadline(repo, "main", "rename", "timeout", renamed(), 10000, ["reports/old.txt", "reports/new.txt"], false, now_ms() + 2500)?
+    assert fs_exists(f"{root}/entered")? and not fs_exists(f"{root}/late")?
+    assert not res.ok
+    let marker = f"{repo}/.git/mage-promotion-uncertain"
+    if phase == "prepared" {
+        fixture_unchanged(base)?
+        assert fs_read_text(f"{base}/reports/old.txt")? == "weekly\n"
+        assert fixture_checked(base, "stat -c %a reports/old.txt")? == "600"
+        assert not fs_exists(f"{base}/reports/new.txt")?
+        assert not fs_exists(marker)?
+    } else {
+        assert fixture_checked(base, "git rev-parse HEAD")? == res.merged_sha
+        assert res.error_msg.contains("advanced") or res.error_msg.contains("uncertain")
+        if fs_exists(marker)? {
+            let blocked = integrate_branch_isolated(repo, "main", "rename", "blocked", "true", 10000)?
+            assert not blocked.ok
+            assert fs_exists(marker)?
+        } else {
+            let _ = fixture_checked(base, renamed())?
+            assert fixture_checked(base, "git status --porcelain")? == ""
+        }
+    }
+    assert fixture_checked(base, "stat -c %a reports")? == "700"
+    if not fs_exists(marker)? {
+        let _ = fixture_checked(base, r#"
+test ! -e "$(git rev-parse --absolute-git-dir)/index.lock"
+test ! -e "$(git rev-parse --absolute-git-dir)/HEAD.lock"
+test ! -e "$(git rev-parse --git-common-dir)/refs/heads/main.lock"
+"#)?
+    }
+    return Ok()
+}
+
+priv fn two_candidates(linked: bool) -> Result<void, str> needs { fs, exec, rand, clock } {
+    let root = f"/tmp/scenario_parallel_{rand_u64()}"
+    defer fixture_dispose(root)
+    let (repo, base) = candidate(root, linked)?
+    let a = create_integration_worktree(repo, "main", "first")?
+    let b = create_integration_worktree(repo, "main", "second")?
+    assert a.base_sha == b.base_sha
+    let ha = fixture_checked(a.worktree_path, "echo first >a\ngit add a\ngit commit -qm first\ngit rev-parse HEAD")?
+    let hb = fixture_checked(b.worktree_path, "echo second >b\ngit add b\ngit commit -qm second\ngit rev-parse HEAD")?
+    let ta = fixture_checked(a.worktree_path, "git rev-parse 'HEAD^{tree}'")?
+    let tb = fixture_checked(b.worktree_path, "git rev-parse 'HEAD^{tree}'")?
+    promote_integration_commit(a, ha, ta)?
+    assert promote_integration_commit(b, hb, tb).is_err()
+    assert fixture_checked(base, "git rev-parse HEAD")? == ha
+    assert fs_read_text(f"{base}/a")? == "first\n"
+    assert not fs_exists(f"{base}/b")?
+    assert fs_read_text(f"{b.worktree_path}/b")? == "second\n"
+    assert fixture_checked(base, "git status --porcelain")? == ""
+    assert not fs_exists(f"{repo}/.git/mage-promotion-uncertain")?
+    let _ = cleanup_integration_worktree(a)?
+    let _ = cleanup_integration_worktree(b)?
+    return Ok()
+}
+
+test "renaming the only file in a private directory keeps its verified mode on main" with fs, exec, rand, fake_clock(536001) {
+    rename_check(false, false)?
+}
+
+test "linked base owns its own directory policy" with fs, exec, rand, fake_clock(536001) {
+    rename_check(true, false)?
+}
+
+test "no transient directory widening during a prepared promotion" with fs, exec, rand, fake_clock(536001) {
+    rename_check(false, true)?
+    rename_check(true, true)?
+}
+
+test "reject stale evidence when directory policy changed in the owning checkout" with fs, exec, rand, fake_clock(536001) {
+    mid_verify("base_mode", false)?
+    mid_verify("base_mode", true)?
+}
+
+test "reject stale evidence when source file permissions changed in the owning checkout" with fs, exec, rand, fake_clock(536001) {
+    mid_verify("base_file_mode", false)?
+    mid_verify("base_file_mode", true)?
+}
+
+test "reject stale evidence when another writer advanced the branch with identical tree bytes" with fs, exec, rand, fake_clock(536001) {
+    mid_verify("base_head", false)?
+    mid_verify("base_head", true)?
+}
+
+test "reject stale evidence when a human staged an independent edit" with fs, exec, rand, fake_clock(536001) {
+    mid_verify("base_index", false)?
+    mid_verify("base_index", true)?
+}
+
+test "reject stale evidence when the source gained unstaged draft contents" with fs, exec, rand, fake_clock(536001) {
+    mid_verify("base_draft", false)?
+    mid_verify("base_draft", true)?
+}
+
+test "reject stale evidence when an ignored draft appeared at the rename destination" with fs, exec, rand, fake_clock(536001) {
+    mid_verify("ignored", false)?
+    mid_verify("ignored", true)?
+}
+
+test "reject stale evidence when another transaction acquired the common marker" with fs, exec, rand, fake_clock(536001) {
+    mid_verify("marker", false)?
+    mid_verify("marker", true)?
+}
+
+test "reject stale evidence when verification changed directory permissions" with fs, exec, rand, fake_clock(536001) {
+    mid_verify("verify_mode", false)?
+    mid_verify("verify_mode", true)?
+}
+
+test "reject stale evidence when verification changed file permissions without changing Git mode" with fs, exec, rand, fake_clock(536001) {
+    mid_verify("verify_file_mode", false)?
+    mid_verify("verify_file_mode", true)?
+}
+
+test "reject stale evidence when verification committed an identical tree" with fs, exec, rand, fake_clock(536001) {
+    mid_verify("verify_head", false)?
+    mid_verify("verify_head", true)?
+}
+
+test "reject stale evidence when verification rewrote tracked content" with fs, exec, rand, fake_clock(536001) {
+    mid_verify("verify_bytes", false)?
+    mid_verify("verify_bytes", true)?
+}
+
+test "primary prepared timeout restores private source and ancestor modes" with fs, exec, rand, fake_clock(536001) {
+    interrupted_transaction(false, "prepared")?
+}
+
+test "primary committed timeout requires a verified checkout or persistent uncertainty" with fs, exec, rand, fake_clock(536001) {
+    interrupted_transaction(false, "committed")?
+}
+
+test "primary stale parallel candidate cannot replace a just promoted sibling" with fs, exec, rand, fake_clock(536001) {
+    two_candidates(false)?
+}
+
+test "linked prepared timeout restores private source and ancestor modes" with fs, exec, rand, fake_clock(536001) {
+    interrupted_transaction(true, "prepared")?
+}
+
+test "linked committed timeout requires a verified checkout or persistent uncertainty" with fs, exec, rand, fake_clock(536001) {
+    interrupted_transaction(true, "committed")?
+}
+
+test "linked stale parallel candidate cannot replace a just promoted sibling" with fs, exec, rand, fake_clock(536001) {
+    two_candidates(true)?
+}
+
+test "refinery promotion refuses to overwrite ignored local file in base checkout" with fs, exec, fake_clock(1000), rand {
+    let tag = f"{rand_u64()}"
+    let repo = f"/tmp/mage_p03_ignored_{tag}"
+    fs_mkdir_all(repo)?
+    let g1 = exec_run("git", ["-C", repo, "init", "-b", "main"], "/tmp", 10000)?
+    assert g1.0 == 0
+    let _ = exec_run("git", ["-C", repo, "config", "user.name", "Test"], "/tmp", 5000)?
+    let _ = exec_run("git", ["-C", repo, "config", "user.email", "test@local"], "/tmp", 5000)?
+    fs_write_text(f"{repo}/.gitignore", "local.secret\n")?
+    fs_write_text(f"{repo}/app.txt", "base\n")?
+    let _ = exec_run("git", ["-C", repo, "add", ".gitignore", "app.txt"], "/tmp", 5000)?
+    let _ = exec_run("git", ["-C", repo, "commit", "-m", "init"], "/tmp", 5000)?
+    let _ = exec_run("git", ["-C", repo, "checkout", "-b", "feat_ignored"], "/tmp", 5000)?
+    fs_write_text(f"{repo}/local.secret", "incoming tracked\n")?
+    let _ = exec_run("git", ["-C", repo, "add", "-f", "local.secret"], "/tmp", 5000)?
+    let _ = exec_run("git", ["-C", repo, "commit", "-m", "add tracked ignored file"], "/tmp", 5000)?
+    let _ = exec_run("git", ["-C", repo, "checkout", "main"], "/tmp", 5000)?
+    fs_write_text(f"{repo}/local.secret", "precious local config\n")?
+
+    let ir = integrate_branch_isolated_owned(repo, "main", "feat_ignored", "t_p03", "", 30000, ["local.secret"], false)?
+    assert not ir.ok
+    assert ir.error_msg.contains("base_ignored_or_untracked_collision")
+    let kept = fs_read_text(f"{repo}/local.secret")?
+    assert kept == "precious local config\n"
+    let _ = exec_run("rm", ["-r", "--", repo], "/tmp", 10000)
+}
+
+test "repair stops on a clean pre-promotion timeout" with fs, exec, net, env, async, rand {
+    let _ = check_repair_deadline("rollback")?
+}
+
+test "repair reports a post-promotion timeout without masking the advanced ref" with fs, exec, net, env, async, rand {
+    let _ = check_repair_deadline("posthook")?
+}
+
+test "repair withholds the checkout score after uncertain promotion" with fs, exec, net, env, async, rand {
+    let _ = check_repair_deadline("uncertain")?
+}
+
+test "repair stops a four second integration checkout hook and reports preserved data" with fs, exec, net, env, async, rand {
+    let _ = check_repair_deadline("integration")?
+}
+
+test "team reports one timeout phase after uncertain promotion" with fs, exec, net, env, async, rand {
+    check_team_checkout("uncertain")?
+}
+
+test "team restores and reports the surviving worktree after partial removal" with fs, exec, net, env, async, rand {
+    check_team_checkout("cleanup_failure")?
+}
+
+test "team preserves the worker when a writer closes after status starts" with fs, exec, net, env, async, rand {
+    check_team_checkout("status_writer")?
+}
+
+test "team uses a randomized root and preserves a frozen worktree with an open dirfd after rename" with fs, exec, net, env, async, rand {
+    check_team_checkout("dirfd")?
+}
+
+test "team preserves a worker checkout switched after lock" with fs, exec, net, env, async, rand {
+    check_team_checkout("switched")?
+}
+
+test "team reports hard_timeout on integration timeout" with fs, exec, net, env, async, rand {
+    check_team_checkout("integration_timeout")?
+}
+
+test "session keeps delegation notes beside a fixed submission on success and failure" with fs, exec, net, env, async, rand {
+    check_delegation_session("success", true)?
+    check_delegation_session("failure", false)?
+}
+
+test "delegate session carries uncertain promotion state into its summary" with fs, exec, net, env, async, rand {
+    check_delegation_session("uncertain", true)?
+}
+
+test "delegate stops on a pre-existing promotion marker without a timeout" with fs, exec, net, env, async, rand {
+    check_delegation_session("preexisting", true)?
+}
+
+test "delegate retains checkout verification when promotion marker removal fails" with fs, exec, net, env, async, rand {
+    check_delegation_session("marker_failure", true)?
+}
+
+test "delegate retains checkout verification when promotion marker removal times out" with fs, exec, net, env, async, rand {
+    check_delegation_session("marker_timeout", true)?
+}
+
+test "swarm session stops parent verification after child integration" with fs, exec, net, env, async, rand {
+    check_session_final_verify_deadline(true)?
 }

@@ -12,7 +12,7 @@ fn line_hash2(line: str) -> str {
     return h[..2]
 }
 
-fn resolve_magic_bin() -> str needs { env, fs } {
+fn resolve_magic_bin() -> str needs { env } {
     match env_get("MAGIC_BIN") {
         Some(p) {
             let trimmed = p.trim()
@@ -21,15 +21,6 @@ fn resolve_magic_bin() -> str needs { env, fs } {
             }
         }
         None {}
-    }
-    let default_bin = "/home/ubuntu/.t3/projects/exp-lab/magic/target/release/magic"
-    match fs_exists(default_bin) {
-        Ok(exists) {
-            if exists {
-                return default_bin
-            }
-        }
-        Err(_) {}
     }
     return "magic"
 }
@@ -253,7 +244,7 @@ fn path_matches_owned(rel_path: str, owned_files: [str]) -> bool {
     return false
 }
 
-fn truncate_oppi(raw: str, max_chars: i64) -> (str, bool, i64) {
+fn truncate_command_output(raw: str, max_chars: i64) -> (str, bool, i64) {
     let limit = if max_chars < 300 { 300 } else { max_chars }
     let total = raw.len()
     if total <= limit {
@@ -1862,7 +1853,7 @@ fn needs_shell_fallback(cmd: str) -> bool {
     return cmd.contains(" ") or cmd.contains("\t") or cmd.contains("&&") or cmd.contains("|") or cmd.contains(">") or cmd.contains("<") or cmd.contains(";") or cmd.contains("\n") or cmd.contains("$")
 }
 
-priv fn write_exclusive_spill(spill_dir: str, base_name: str, content: str) -> Result<(str, str), str> needs { fs, exec } {
+priv fn write_exclusive_spill(spill_dir: str, base_name: str, content: str) -> Result<(str, str), str> needs { exec } {
     let dir = strip_trailing_slashes(spill_dir)
     let stem = if base_name.ends_with(".log") { base_name[..base_name.len() - 4] } else { base_name }
     let ext = if base_name.ends_with(".log") { ".log" } else { "" }
@@ -1932,7 +1923,7 @@ priv fn tool_run_named(workdir: str, spill_dir: str, artifact_name: str, cmd: st
             let full_raw = raw_buf.to_str()
             let (chosen_name, spill_path) = write_exclusive_spill(spill_dir, artifact_name, full_raw)?
 
-            let (view, was_truncated, omitted) = truncate_oppi(full_raw, 12000)
+            let (view, was_truncated, omitted) = truncate_command_output(full_raw, 12000)
             let out = StrBuf.new(view.len() + 256)
             out.push("exit_code=")
             out.push_i64(exit_code)

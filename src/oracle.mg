@@ -570,7 +570,7 @@ priv fn normalize_path_components(raw_path: str) -> (str, bool) {
 fn is_path_owned_strict(rel_path: str, owned_files: [str], allow_unrestricted: bool) -> bool {
     let norm = normalize_path_components(rel_path)
     let target = norm.0
-    if target == "" {
+    if target.trim() == "" {
         return false
     }
     if owned_files.len() == 0 {
