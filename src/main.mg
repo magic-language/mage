@@ -2188,8 +2188,8 @@ priv fn run_tool_command_before_deadline(workdir: str, spill_dir: str, step_id: 
     let result = tool_run_ex(workdir, spill_dir, step_id, call_idx, run_cmd, run_args, cap)
     match result {
         Err(e) {
-            let artifact = f"step_{step_id}_c{call_idx}.log"
-            if e.starts_with("run_error: ") and e.contains(f" artifact={artifact} ") {
+            let artifact = extract_tool_artifact_name(e)
+            if e.starts_with("run_error: ") and artifact != "" {
                 let diagnostic = fs_read_text(f"{spill_dir}/{artifact}").unwrap_or("")
                 if diagnostic.len() > 0 and diagnostic.len() < 512 {
                     return Err(f"{e}\n{diagnostic.trim()}")
@@ -2544,7 +2544,12 @@ priv fn worker_filename_digits(s: str) -> bool {
 
 priv fn is_mage_step_spill_filename(name: str) -> bool {
     if not name.starts_with("step_") or not name.ends_with(".log") { return false }
-    let stem = name[5..name.len() - 4]
+    let mut stem = name[5..name.len() - 4]
+    let seq = stem.find("_n")
+    if seq >= 0 {
+        if not worker_filename_digits(stem[seq + 2..]) { return false }
+        stem = stem[..seq]
+    }
     let call = stem.find("_c")
     if call < 0 { return worker_filename_digits(stem) }
     return worker_filename_digits(stem[..call]) and worker_filename_digits(stem[call + 2..])
@@ -11570,7 +11575,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.26 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.27 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11689,7 +11694,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.26 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.27 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

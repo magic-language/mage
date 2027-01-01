@@ -288,7 +288,7 @@ git worktree remove --force -- "$path" || result changed
 git update-ref -d "$ref" "$base" || result branch
 result clean
 "#
-    let state = match exec_run_ex("sh", ["-c", script, "sh", path, branch, base_sha, rf_open_paths_script()], repo, env_map, "", 500) {
+    let state = match exec_run_ex("sh", ["-c", script, "sh", path, branch, base_sha, rf_open_paths_script()], repo, env_map, "", 2500) {
         Ok(t) => if t.0 == 0 { t.1 } else { "uncertain" }
         Err(_) => "uncertain"
     }

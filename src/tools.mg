@@ -1778,6 +1778,39 @@ fn needs_shell_fallback(cmd: str) -> bool {
     return cmd.contains(" ") or cmd.contains("\t") or cmd.contains("&&") or cmd.contains("|") or cmd.contains(">") or cmd.contains("<") or cmd.contains(";") or cmd.contains("\n") or cmd.contains("$")
 }
 
+priv fn write_exclusive_spill(spill_dir: str, base_name: str, content: str) -> Result<(str, str), str> needs { fs, exec } {
+    let dir = strip_trailing_slashes(spill_dir)
+    let stem = if base_name.ends_with(".log") { base_name[..base_name.len() - 4] } else { base_name }
+    let ext = if base_name.ends_with(".log") { ".log" } else { "" }
+    let script = r#"
+dir=$1
+stem=$2
+ext=$3
+n=0
+while [ "$n" -le 10000 ]; do
+    if [ "$n" -eq 0 ]; then
+        name="${stem}${ext}"
+    else
+        name="${stem}_n${n}${ext}"
+    fi
+    p="${dir}/${name}"
+    if [ ! -e "$p" ] && [ ! -L "$p" ] && (set -C; cat > "$p") 2>/dev/null; then
+        printf '%s' "$name"
+        exit 0
+    fi
+    n=$((n + 1))
+done
+exit 1
+"#
+    let env_map: Map<str, str> = {}
+    let (rc, chosen, err) = exec_run_ex("sh", ["-c", script, "sh", dir, stem, ext], dir, env_map, content, 10000)?
+    if rc != 0 or chosen.trim() == "" {
+        return Err(f"run: could not allocate exclusive spill file for {base_name}: {err.trim()}")
+    }
+    let name = chosen.trim()
+    return Ok((name, f"{dir}/{name}"))
+}
+
 priv fn tool_run_named(workdir: str, spill_dir: str, artifact_name: str, cmd: str, args: [str], timeout_ms: i64) -> Result<(i64, str), str> needs { fs, exec } {
     let clean_cmd = cmd.trim()
     if clean_cmd == "" {
@@ -1786,7 +1819,6 @@ priv fn tool_run_named(workdir: str, spill_dir: str, artifact_name: str, cmd: st
     fs_mkdir_all(spill_dir)?
     let eff_timeout = if timeout_ms <= 0 { 30000 } else { clamp(timeout_ms, 100, 300000) }
     let env_map: Map<str, str> = {}
-    let spill_path = f"{strip_trailing_slashes(spill_dir)}/{artifact_name}"
 
     let mut eff_cmd = clean_cmd
     let mut eff_args = args
@@ -1799,8 +1831,8 @@ priv fn tool_run_named(workdir: str, spill_dir: str, artifact_name: str, cmd: st
     match run_res {
         Err(e) {
             let timeout_msg = f"command_failed: {e}\ncmd={clean_cmd}\n"
-            fs_write_text(spill_path, timeout_msg)?
-            return Err(f"run_error: {e} artifact={artifact_name} spill_path={spill_path}")
+            let (chosen_name, spill_path) = write_exclusive_spill(spill_dir, artifact_name, timeout_msg)?
+            return Err(f"run_error: {e} artifact={chosen_name} spill_path={spill_path}")
         }
         Ok(tup) {
             let (exit_code, stdout, stderr) = tup
@@ -1814,7 +1846,7 @@ priv fn tool_run_named(workdir: str, spill_dir: str, artifact_name: str, cmd: st
                 raw_buf.push(stderr)
             }
             let full_raw = raw_buf.to_str()
-            fs_write_text(spill_path, full_raw)?
+            let (chosen_name, spill_path) = write_exclusive_spill(spill_dir, artifact_name, full_raw)?
 
             let (view, was_truncated, omitted) = truncate_oppi(full_raw, 12000)
             let out = StrBuf.new(view.len() + 256)
@@ -1830,7 +1862,7 @@ priv fn tool_run_named(workdir: str, spill_dir: str, artifact_name: str, cmd: st
                 out.push("false")
             }
             out.push(" artifact=")
-            out.push(artifact_name)
+            out.push(chosen_name)
             out.push(" spill_path=")
             out.push(spill_path)
             out.push("\n")

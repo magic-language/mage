@@ -84,3 +84,68 @@ git worktree add -q -b w_user ../w_user
     assert n4.contains("additional data")
     assert fs_exists(w_user)?
 }
+
+test "run preserves existing bytes at the next spill path" with fs, exec, rand, fake_clock(1000) {
+    let dir = f"/tmp/mage_collision_{rand_u64()}"
+    let spill = dir + "/.mage/spill"
+    fs_mkdir_all(spill)?
+    defer exec_run("rm", ["-rf", "--", dir], "/tmp", 5000)
+    let path = spill + "/step_3_c0.log"
+    fs_write_text(path, "local diagnostic with my notes\n")?
+    let (rc, out) = tool_run_ex(dir, spill, 3, 0, "echo", ["passed"], 5000)?
+    assert rc == 0
+    assert fs_read_text(path)? == "local diagnostic with my notes\n"
+    assert out.contains("artifact=step_3_c0_n1.log")
+    assert fs_read_text(spill + "/step_3_c0_n1.log")?.contains("passed")
+    let err_res = tool_run_ex(dir, spill, 3, 0, "/nonexistent_mage_cmd_xyz", [], 5000)
+    assert err_res.is_err()
+    assert fs_read_text(path)? == "local diagnostic with my notes\n"
+    assert fs_read_text(spill + "/step_3_c0_n1.log")?.contains("passed")
+    assert fs_read_text(spill + "/step_3_c0_n2.log")?.contains("command_failed")
+}
+
+test "cleanup removes collision-suffixed owned log while preserving pre-existing spill log" with fs, exec, rand, fake_clock(1000) {
+    let dir = f"/tmp/mage_collision_clean_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    defer exec_run("rm", ["-rf", "--", dir], "/tmp", 5000)
+    let setup = r#"
+set -eu
+git init -q -b main repo
+cd repo
+git config user.name "Yatharth Gupta"
+git config user.email "95569637+Warlord-K@users.noreply.github.com"
+echo .mage/ > .gitignore
+git add .gitignore
+git commit -qm base
+git worktree add -q -b w_col ../w_col
+git worktree add -q -b w_col_only ../w_col_only
+"#
+    let (rc, _, _) = exec_run_ex("sh", ["-c", setup], dir, {}, "", 5000)?
+    assert rc == 0
+
+    let w_col = dir + "/w_col"
+    fs_mkdir_all(w_col + "/.mage/spill")?
+    let orig = w_col + "/.mage/spill/step_3_c0.log"
+    fs_write_text(orig, "user annotation\n")?
+    let (c1, out1) = tool_run_ex(w_col, w_col + "/.mage/spill", 3, 0, "echo", ["ok"], 5000)?
+    assert c1 == 0
+    assert fs_read_text(orig)? == "user annotation\n"
+    assert out1.contains("artifact=step_3_c0_n1.log")
+    let h1 = hash_file_bytes_sha256(w_col + "/.mage/spill/step_3_c0_n1.log")?
+    let n1 = safe_cleanup_worker_worktree(dir + "/repo", w_col, "w_col", true, false, Ok([".mage/spill/step_3_c0.log"]), [f".mage/spill/step_3_c0_n1.log\n{h1}"], 0)
+    assert n1.contains("additional data")
+    assert fs_exists(w_col)?
+    assert fs_read_text(orig)? == "user annotation\n"
+
+    let w_col_only = dir + "/w_col_only"
+    let (c2, _) = tool_run_ex(w_col_only, w_col_only + "/.mage/spill", 3, 0, "echo", ["first"], 5000)?
+    assert c2 == 0
+    let (c3, out3) = tool_run_ex(w_col_only, w_col_only + "/.mage/spill", 3, 0, "echo", ["second"], 5000)?
+    assert c3 == 0
+    assert out3.contains("artifact=step_3_c0_n1.log")
+    let h2a = hash_file_bytes_sha256(w_col_only + "/.mage/spill/step_3_c0.log")?
+    let h2b = hash_file_bytes_sha256(w_col_only + "/.mage/spill/step_3_c0_n1.log")?
+    let n2 = safe_cleanup_worker_worktree(dir + "/repo", w_col_only, "w_col_only", true, false, Ok([]), [f".mage/spill/step_3_c0.log\n{h2a}", f".mage/spill/step_3_c0_n1.log\n{h2b}"], 0)
+    assert n2 == ""
+    assert not fs_exists(w_col_only)?
+}
