@@ -354,6 +354,7 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
     fs_write_text(oracle, f"if grep -q fixed val.txt; then {delay}printf '%s\\n' '{passing}'; else {baseline_delay}printf '%s\\n' '{failing}'; fi\n")?
     let mut verify_cmd = "true"
     if scenario == "verify" { verify_cmd = f"touch {marker}; exec sleep 5" }
+    if scenario == "verify_phrase" { verify_cmd = timeout_phrase_verifier() }
     if scenario == "baseline" { verify_cmd = f"touch {marker}; exec sleep 6" }
     if scenario == "integration" {
         install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret; sleep 4; touch {finished};; esac")?
@@ -378,7 +379,7 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
     let url = f"{host}:{port}/v1/chat/completions"
     let root = deadline_test_root()?
     let magic = resolve_magic_bin()
-    let timeout = if scenario == "preserve" { "10" } else if scenario == "baseline" { "7" } else if posthook or rollback { "4" } else { "2" }
+    let timeout = if scenario == "preserve" or scenario == "verify_phrase" { "10" } else if scenario == "baseline" { "7" } else if posthook or rollback { "4" } else { "2" }
     let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": timeout}
     let mut result: Result<(i64, str, str), str> = Err("not run")
     scope {
@@ -393,6 +394,12 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
         assert_preservation_note(dir, marker, out)?
         assert_worker_spill(worker, out)?
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    } else if scenario == "verify_phrase" {
+        assert rc != 0
+        assert out.contains("\"failure_phase\":\"verify_failed\"")
+        assert out.contains("hard_timeout after promotion post_promotion_verify_timed_out")
+        assert not out.contains("\"status\":\"hard_timeout\"")
+        assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
     } else if uncertain {
         assert rc != 0
         assert out.contains("\"merges_ok\":0")
@@ -467,6 +474,14 @@ test "v058 P0 repair reports the preserved integration worktree on merge success
     let _ = check_repair_deadline("preserve")?
 }
 
+priv fn timeout_phrase_verifier() -> str {
+    return "case \"$PWD\" in /tmp/mage_refinery_*) echo 'hard_timeout after promotion post_promotion_verify_timed_out'; exit 7;; esac"
+}
+
+test "repair classifies timeout phrases printed by a verifier as verify_failed" with fs, exec, net, env, async, rand {
+    let _ = check_repair_deadline("verify_phrase")?
+}
+
 priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec, net, env, async, rand } {
     let scratch = f"/tmp/mage_astra_team_{rand_u64()}"
     let dir = f"{scratch}/repo"
@@ -481,7 +496,7 @@ priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec
     let uncertain = scenario == "uncertain"
     let integration_timeout = scenario == "integration_timeout"
     let switched = scenario == "switched"
-    let timeout = if cleanup_timeout { "6" } else if uncertain or integration_timeout { "4" } else if preserve or cleanup_failure or status_writer or switched or scenario == "dirfd" { "10" } else { "2" }
+    let timeout = if cleanup_timeout { "6" } else if uncertain or integration_timeout { "4" } else if scenario == "verify_phrase" or preserve or cleanup_failure or status_writer or switched or scenario == "dirfd" { "10" } else { "2" }
     let mut vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": timeout}
     if uncertain {
         install_uncertain_promotion_hook(dir, marker, true)?
@@ -569,7 +584,7 @@ exec /usr/bin/rmdir "$@"
         if rc != 0 { return Err(err) }
         let path = env_get("PATH").unwrap_or("/usr/bin:/bin")
         vars.insert("PATH", f"{scratch}:{path}")
-    } else {
+    } else if scenario != "verify_phrase" {
         install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_wt_*) pwd > {marker}; sleep 2.5; touch {finished};; esac")?
     }
     let recipe = f"{scratch}/recipe.json"
@@ -584,7 +599,7 @@ exec /usr/bin/rmdir "$@"
     let mut result: Result<(i64, str, str), str> = Err("not run")
     scope {
         spawn deadline_test_server(srv, "")
-        result = exec_run_ex(magic, ["run", "src/main.mg", "--", "team", "--recipe", recipe, "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--workers", "1", "--watchdog-ms", "10"], root, vars, "", 30000)
+        result = exec_run_ex(magic, ["run", "src/main.mg", "--", "team", "--recipe", recipe, "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--workers", "1", "--watchdog-ms", "10", "--verify-cmd", if scenario == "verify_phrase" { timeout_phrase_verifier() } else { "true" }], root, vars, "", 30000)
         let _ = http_get(f"{host}:{port}/shutdown")
     }
     let (rc, out, err) = result?
@@ -656,6 +671,12 @@ exec /usr/bin/rmdir "$@"
         if scenario == "cleanup_stranded" {
             let _ = exec_run("rmdir", ["--", original], "/tmp", 5000)?
         }
+    } else if scenario == "verify_phrase" {
+        assert rc != 0
+        assert out.contains("\"failure_phase\":\"verify_failed\"")
+        assert out.contains("verify_failed (rc=7): hard_timeout after promotion post_promotion_verify_timed_out")
+        assert not out.contains("\"status\":\"hard_timeout\"")
+        assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
     } else if switched {
         if not fs_exists(marker)? { return Err(f"switched shim did not run: {out} {err}") }
         let path = fs_read_text(marker)?.trim()
@@ -719,9 +740,16 @@ test "v0515 team reports the quarantine when partial removal cannot be restored"
     check_team_checkout("cleanup_stranded")?
 }
 
-test "v0521 team preserves a worker checkout switched after lock and reports hard_timeout on integration timeout" with fs, exec, net, env, async, rand {
+test "v0521 team preserves a worker checkout switched after lock" with fs, exec, net, env, async, rand {
     check_team_checkout("switched")?
+}
+
+test "v0521 team reports hard_timeout on integration timeout" with fs, exec, net, env, async, rand {
     check_team_checkout("integration_timeout")?
+}
+
+test "team classifies timeout phrases printed by a verifier as verify_failed" with fs, exec, net, env, async, rand {
+    check_team_checkout("verify_phrase")?
 }
 priv fn astra_parent_server(srv: i64) -> Result<void, str> needs { net } {
     let mut requests: i64 = 0
@@ -746,6 +774,9 @@ priv fn astra_parent_server(srv: i64) -> Result<void, str> needs { net } {
             tool = "delegate"
             args = r#"{"tasks":[{"id":"fix","prompt":"ASTRA_WORKER_FIX val.txt","owned_files":["val.txt"]}]}"#
         }
+        if body.contains("verify_failed (rc=7): hard_timeout after promotion post_promotion_verify_timed_out") and body.contains("delegate_result merged=0/1 pool=1") and not body.contains("pool=1 hard_timeout") {
+            args = r#"{"summary":"parent fixed summary with verify_failed"}"#
+        }
         let resp = f"{{\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"id\":\"call_{requests}\",\"type\":\"function\",\"function\":{{\"name\":\"{tool}\",\"arguments\":{json_escape(args)}}}}}]}}}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}"
         let _ = http_respond(conn, 200, "application/json", resp)?
     }
@@ -758,19 +789,32 @@ priv fn check_astra_session(scenario: str, json: bool) -> Result<void, str> need
     let base = deadline_test_repo(dir)?
     let marker = f"{scratch}/integration"
     let worker = f"{scratch}/worker"
+    let cleanup_timeout = scenario == "cleanup_timeout"
     let delay = if scenario == "timeout" { "; sleep 8" } else { "" }
     let uncertain = scenario == "uncertain"
     let promoted = f"{scratch}/promoted"
     if uncertain { install_uncertain_promotion_hook(dir, promoted, true)? }
-    install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret{delay};; /tmp/mage_delegate_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user;; esac")?
+    let spill = if cleanup_timeout { "" } else { "; mkdir -p .mage/spill; echo keep > .mage/spill/step_user" }
+    install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret{delay};; /tmp/mage_delegate_*) pwd > {worker}{spill};; esac")?
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
     let port = http_local_port(srv)?
     let host = "http:" + "/" + "/127.0.0.1"
     let url = f"{host}:{port}/v1/chat/completions"
     let root = deadline_test_root()?
-    let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": if scenario == "timeout" { "3" } else if uncertain { "4" } else { "15" }}
-    let verify = if scenario == "failure" { "case \"$PWD\" in /tmp/mage_refinery_*) exit 1;; esac" } else { "true" }
+    let mut vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": if scenario == "timeout" { "3" } else if uncertain { "4" } else if cleanup_timeout { "5" } else { "15" }}
+    if cleanup_timeout {
+        let shim = f"{scratch}/git"
+        fs_write_text(shim, "#!/bin/sh\n" + r#"
+case "$PWD:$*" in /tmp/mage_delegate_*.cleanup_*:'ls-files -v -z') sleep 12;; esac
+exec /usr/bin/git "$@"
+"#)?
+        let (rc, _, err) = exec_run("chmod", ["+x", shim], scratch, 2000)?
+        if rc != 0 { return Err(err) }
+        let path = env_get("PATH").unwrap_or("/usr/bin:/bin")
+        vars.insert("PATH", f"{scratch}:{path}")
+    }
+    let verify = if scenario == "verify_phrase" { timeout_phrase_verifier() } else if scenario == "failure" { "case \"$PWD\" in /tmp/mage_refinery_*) exit 1;; esac" } else { "true" }
     let mut args = ["run", "src/main.mg", "--", "ASTRA_PARENT_DELEGATE", "--dir", dir, "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--workers", "2", "--mode", "swarm", "--verify", verify]
     if json { args.push("--json") }
     let mut result: Result<(i64, str, str), str> = Err("not run")
@@ -783,16 +827,25 @@ priv fn check_astra_session(scenario: str, json: bool) -> Result<void, str> need
     let (rc, out, err) = result?
     if not out.contains("[preserved integration_worktree=") { return Err(f"missing integration note: {out} {err}") }
     if json { assert out.contains("\"summary\":") }
-    if scenario == "timeout" or uncertain {
+    if scenario == "timeout" or uncertain or cleanup_timeout {
         assert out.contains("hard_timeout")
     } else {
         assert out.contains("parent fixed summary")
     }
     let wp = fs_read_text(worker)?.trim()
     assert out.contains(f"worktree={wp}]")
-    assert fs_read_text(f"{wp}/.mage/spill/step_user")? == "keep\n"
+    if not cleanup_timeout { assert fs_read_text(f"{wp}/.mage/spill/step_user")? == "keep\n" }
     assert deadline_test_git(wp, ["symbolic-ref", "--short", "HEAD"])? != "main"
-    if scenario == "success" {
+    if scenario == "verify_phrase" {
+        assert out.contains("parent fixed summary with verify_failed")
+        assert not out.contains("\"status\":\"hard_timeout\"")
+    }
+    if cleanup_timeout {
+        assert rc != 0
+        assert out.contains("\"tasks_merged\":1")
+        assert out.contains("hard_timeout after promotion")
+        assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    } else if scenario == "success" {
         assert rc == 0
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
     } else if uncertain {
@@ -820,6 +873,14 @@ test "v058 P0 session includes preserved integration path on checkout timeout" w
 
 test "v0516 delegate session carries uncertain promotion state into its summary" with fs, exec, net, env, async, rand {
     check_astra_session("uncertain", true)?
+}
+
+test "delegate verifier timeout phrases do not interrupt the parent" with fs, exec, net, env, async, rand {
+    check_astra_session("verify_phrase", true)?
+}
+
+test "delegate reports a worker cleanup timeout after promotion" with fs, exec, net, env, async, rand {
+    check_astra_session("cleanup_timeout", true)?
 }
 
 priv fn astra_filtered_tool_server(srv: i64) -> Result<void, str> needs { net } {

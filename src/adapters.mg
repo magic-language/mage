@@ -749,6 +749,14 @@ priv fn completed_responses_payload(envelope: str, event_name: str) -> Result<st
             return Err("adapters: responses error output item")
         }
         if event_kind == "response.output_item.done" {
+            let item_kind = json_get_str(item, "type")?
+            if item_kind.trim() == "" { return Err("adapters: responses done item missing type") }
+            if item_kind == "function_call" {
+                let args = json_get_str(item, "arguments")?
+                if json_get_str(item, "name")?.trim() == "" or not tool_arguments_are_object(args) {
+                    return Err("adapters: incomplete responses done function call")
+                }
+            }
             validate_responses_status(envelope, false)?
             validate_adapter_envelope(item, "responses_output")?
         }
@@ -1158,16 +1166,11 @@ priv fn responses_sse_payload(payload: str, event_name: str, completed: bool, mu
     if responses_refusal_event(event_name) {
         return Err("adapters: responses stream contains a refusal")
     }
-    if payload == "" {
-        if ["response.completed", "response.function_call_arguments.done", "response.output_text.done"].contains(event_name) {
-            return Err("adapters: responses terminal event missing payload")
-        }
-        return Ok("")
+    if (payload == "" or payload == "[DONE]") and event_name.starts_with("response.") {
+        return Err("adapters: responses event missing payload")
     }
+    if payload == "" { return Ok("") }
     if payload == "[DONE]" {
-        if event_name == "response.completed" {
-            return Err("adapters: response.completed missing response payload")
-        }
         if state.saw_done_marker or not completed {
             return Err("adapters: unexpected responses sse [DONE] marker")
         }
@@ -1481,7 +1484,7 @@ priv fn validate_gemini_feedback(feedback: str) -> Result<void, str> {
     let block = j_raw_or(feedback, "blockReason", "null")
     if block != "null" {
         let reason = json_parse_str(block)?.trim().to_upper()
-        if reason != "" and reason != "BLOCK_REASON_UNSPECIFIED" { return Err("adapters: gemini prompt blocked") }
+        if reason != "BLOCK_REASON_UNSPECIFIED" { return Err("adapters: gemini prompt blocked") }
     }
     return Ok()
 }
@@ -1592,7 +1595,7 @@ fn parse_adapter_response_body(
         return parse_anthropic_result(provider_name, model, trimmed, elapsed_ms)
     }
     if proto == "gemini" {
-        validate_adapter_envelope(trimmed, "error_only")?
+        validate_adapter_envelope(trimmed, "gemini")?
         return parse_gemini_result(provider_name, model, trimmed, elapsed_ms)
     }
     if proto == "openai_chat" or proto == "openrouter" or proto == "local" or proto == "github_copilot" {
@@ -1920,6 +1923,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
     let mut flat_completion_text = false
     let codex = policy == "codex" or policy == "codex_progress"
     let cli = policy == "cli"
+    let gemini = policy == "gemini"
     let responses_output = policy == "responses_output"
     let responses_terminal = policy == "responses_terminal"
     let responses_event = policy == "responses_event" or responses_terminal
@@ -1948,13 +1952,13 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         let record_entry = context == "cli_record_entry"
         let tools = key == "tools" and body.byte_at(pos) == 91 and ((responses_output and depth == 0) or (responses_event and depth <= 1) or (cli and (wrapper or context == "schema_record" or record_entry)))
         let block_delta = cli and (context == "cli_array_entry" or record_entry) and key == "delta" and kind == "content_block_delta"
-        let child_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" { if body.byte_at(pos) == 123 { "tool_definition" } else { "" } } else if first == 91 and cli and context == "schema_record" { "cli_record_entry" } else if first == 91 and cli and context == "" { "cli_array_entry" } else if block_delta { "cli_block_delta" } else { provider_child_context(context, key, kind) }
-        let tool_data = not codex and ["arguments", "input", "partial_json", "args"].contains(key) and provider_tool_data(obj, key, context, false)?
+        let child_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" { if body.byte_at(pos) == 123 { "tool_definition" } else { "" } } else if first == 91 and cli and context == "schema_record" { "cli_record_entry" } else if first == 91 and cli and context == "" { "cli_array_entry" } else if key == "safetyRatings" { "gemini_safety_rating" } else if block_delta { "cli_block_delta" } else { provider_child_context(context, key, kind) }
+        let tool_data = ["arguments", "input", "partial_json", "args"].contains(key) and provider_tool_data(obj, key, context, false)?
         let schema_context = if record_entry { "schema_record" } else { context }
         let opaque = (provider_schema_field(schema_context, key) and body.byte_at(pos) == 123) or tool_data
         let end = if opaque { envelope_json_end(body, pos) } else { validate_adapter_value(body, pos, depth + 1, policy, child_wrapper, child_turn, child_context, mut active_turn_id)? }
         let token = body[pos..end]
-        if (responses_output or responses_event or cli) and key == "incomplete_details" and token != "null" {
+        if key == "incomplete_details" and token != "null" {
             return Err("adapters: responses incomplete_details indicates non-completion")
         }
         if codex_id {
@@ -1999,9 +2003,14 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
             let reason = provider_stop_reason(obj, key, "", key == "stop_reason")?
             if provider_failure_event(reason) { return Err("adapters: cli_bridge incomplete provider response") }
         }
-        if cli and key == "promptFeedback" { validate_gemini_feedback(token)? }
-        if cli and key == "finishReason" and context == "gemini_candidate" and gemini_finish_reason(obj)? == "length" {
-            return Err("adapters: cli_bridge incomplete Gemini candidate")
+        if cli or codex or gemini {
+            if key == "promptFeedback" { validate_gemini_feedback(token)? }
+            if key == "blocked" and context == "gemini_safety_rating" and token == "true" {
+                return Err("adapters: blocked Gemini safety rating")
+            }
+            if key == "finishReason" and context == "gemini_candidate" and gemini_finish_reason(obj)? == "length" and not (gemini and depth == 2) {
+                return Err("adapters: incomplete Gemini candidate")
+            }
         }
         if cli and key == "arguments" and (kind == "function_call" or context == "chat_function") {
             let args = if token.starts_with("\"") { json_parse_str(token)? } else { token }
@@ -2017,7 +2026,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         if (cli or codex) and key == "exit_code" and token != "null" and token.parse_i64().unwrap_or(-1) != 0 {
             return Err("adapters: non-zero or invalid exit code")
         }
-        if policy != "error_only" and key == "status" {
+        if policy != "gemini" and key == "status" {
             let status = json_parse_str(token)?.trim().to_lower()
             if blocked_adapter_status(status, allow_progress) {
                 return Err("adapters: json envelope status indicates failure or non-completion")
@@ -2025,7 +2034,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
             if not terminal_adapter_status(status) { nonterminal_status = true }
             if status != "completed" and not (allow_progress and adapter_progress_status(status)) { noncompleted_status = true }
         }
-        if policy != "error_only" {
+        if policy != "gemini" {
             if (key == "is_error" and token == "true") or ((key == "ok" or key == "success") and token == "false") {
                 return Err("adapters: json envelope contains a failure flag")
             }

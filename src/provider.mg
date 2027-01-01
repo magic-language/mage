@@ -970,6 +970,7 @@ priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bo
         let opaque = (provider_schema_field(context, key) and body.byte_at(pos) == 123) or tool_data
         let end = if opaque { envelope_json_end(body, pos) } else { validate_provider_value(body, pos, depth + 1, streaming, next_context)? }
         let token = body[pos..end]
+        if key == "incomplete_details" and token != "null" { return Err("provider: incomplete_details indicates non-completion") }
         if provider_failure_field(key, token) { return Err("provider: json envelope contains a failure marker") }
         if key == "finish_reason" or key == "stop_reason" {
             let reason = provider_stop_reason(obj, key, "", key == "stop_reason")?
@@ -1057,7 +1058,6 @@ priv fn reconcile_chat_message(acc: OpenAiStreamAcc, message: str) -> Result<boo
     if not message.starts_with("{") { return Err("sse_invalid_chat_message") }
     let raw_calls = json_get_raw(message, "tool_calls").unwrap_or("")
     let raw_text = json_get_raw(message, "content").unwrap_or("")
-    if raw_calls == "" and raw_text == "" { return Ok(false) }
     let text = if ["", "null", "[]"].contains(raw_text) { "" } else { json_parse_str(raw_text)? }
     let records: [str] = if raw_calls == "" or raw_calls == "null" { [] } else { json_array_items(raw_calls)? }
     if text != str_join(acc.text_parts, "") or records.len() != acc.call_indices.len() {
@@ -1511,6 +1511,13 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
                         return Ok(true)
                     }
                 } else if dtype == "input_json_delta" {
+                    for record in [trimmed, d] {
+                        for key in ["id", "call_id"] {
+                            if json_get_raw(record, key).is_ok() and json_get_str(record, key)? != acc.block_ids[idx] {
+                                return Err("sse_conflicting_tool_call_field")
+                            }
+                        }
+                    }
                     let pj = json_get_str(d, "partial_json")?
                     acc.chunk_blocks.push(idx)
                     acc.chunk_texts.push(pj)
@@ -1724,13 +1731,15 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
 
     let text_buf = StrBuf.new(256)
     let mut calls: [ToolCall] = []
+    let mut history: [str] = []
     let mut thinking_blocks: [str] = []
     let mut reasoning_chars: i64 = 0
     let mut reasoning_chunks: i64 = 0
     for blk in blocks {
+        let mut replay = blk
         let kind = match json_get_str(blk, "type") {
             Ok(k) => k
-            Err(_) => continue
+            Err(_) => ""
         }
         if kind == "text" {
             match json_get_str(blk, "text") {
@@ -1762,7 +1771,11 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
             let name = json_get_str(blk, "name")?
             let input_json = json_get_raw(blk, "input")?
             calls.push(ToolCall(id: id, name: name, input_json: input_json))
+            if json_get_str(blk, "id").unwrap_or("") == "" {
+                replay = f"{{\"type\":\"tool_use\",\"id\":{json_escape(id)},\"name\":{json_escape(name)},\"input\":{input_json}}}"
+            }
         }
+        history.push(replay)
     }
     check_tool_call_ids(calls)?
     let eff_stop = if stop_reason == "max_tokens" { "length" } else { stop_reason }
@@ -1791,7 +1804,7 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
         stop_reason: eff_stop,
         assistant_text: text_buf.to_str(),
         tool_calls: calls,
-        raw_content_json: raw_content,
+        raw_content_json: "[" + str_join(history, ",") + "]",
         continuation: thinking_blocks,
         usage: TokenUsage(
             input_tokens: safe_in,

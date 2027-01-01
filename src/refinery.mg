@@ -162,7 +162,7 @@ printf '%s' "$admin"
 
 fn rf_unlock_cleanup_worktree(repo: str, path: str, admin: str, token: str) -> Result<void, str> needs { exec } {
     let vars: Map<str, str> = {}
-    let script = "[ -f \"$2/locked\" ] && [ ! -L \"$2/locked\" ] && printf '%s\\n' \"$3\" | cmp -s -- \"$2/locked\" - || exit 0; exec git worktree unlock -- \"$1\""
+    let script = "[ -f \"$2/locked\" ] && [ ! -L \"$2/locked\" ] && printf '%s\\n' \"$3\" | cmp -s -- \"$2/locked\" - || exit 0; [ ! -L \"$2/HEAD\" ] && chmod u+w -- \"$2\" \"$2/HEAD\" || exit 1; exec git worktree unlock -- \"$1\""
     let (rc, _, err) = exec_run_ex("sh", ["-c", script, "sh", path, admin, token], repo, vars, "", 1000)?
     if rc != 0 { return Err(f"cleanup unlock failed: {err.trim()}") }
     return Ok()
@@ -1037,7 +1037,27 @@ priv fn rf_run_promotion(cwd: str, args: [str], hard_deadline_ms: i64) -> Result
         }
     }
 }
-priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, merged_sha: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec, rand } {
+priv fn rf_promotion_lock_retry(cwd: str, locks: [str], packed_lock: str, hard_deadline_ms: i64) -> Result<str, str> needs { clock, exec } {
+    let mut attempt = 0
+    while attempt < 4 {
+        let existing = rf_promotion_lock(cwd, locks, hard_deadline_ms)?
+        if existing == "" { return Ok("") }
+        attempt += 1
+        if existing != packed_lock or attempt == 4 or (hard_deadline_ms > 0 and hard_deadline_ms - now_ms() <= 40) {
+            return Ok(existing)
+        }
+        sleep_ms(40)
+    }
+    return Ok("")
+}
+
+struct RefineryPromotionTimeout {
+    detail: str
+    state: str
+    verified: bool
+}
+
+priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, merged_sha: str, hard_deadline_ms: i64) -> Result<Option<RefineryPromotionTimeout>, str> needs { clock, exec, rand } {
     let branch_ref = f"refs/heads/{iw.base_branch}"
     let cur_sha = iw.base_sha
     let git_dir = rf_promotion_git(cwd, ["rev-parse", "--absolute-git-dir"], hard_deadline_ms)?.trim()
@@ -1056,16 +1076,8 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
         return Err(f"promotion_uncertain: previous promotion requires inspection: {marker}")
     }
     locks.push(packed_lock)
-    let mut attempt = 0
-    while attempt < 4 {
-        let existing = rf_promotion_lock(cwd, locks, hard_deadline_ms)?
-        if existing == "" { break }
-        attempt += 1
-        if existing != packed_lock or attempt == 4 or (hard_deadline_ms > 0 and hard_deadline_ms - now_ms() <= 40) {
-            return Err(f"promotion_blocked_lock_exists: {existing}")
-        }
-        sleep_ms(40)
-    }
+    let existing = rf_promotion_lock_retry(cwd, locks, packed_lock, hard_deadline_ms)?
+    if existing != "" { return Err(f"promotion_blocked_lock_exists: {existing}") }
     let mut added = ""
     let mut modified = ""
     let mut new_dirs = ""
@@ -1086,7 +1098,7 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
         Ok(_) {}
         Err(e) { return Err(f"promotion_uncertain: cannot reserve {marker}: {e}") }
     }
-    match rf_promotion_lock(cwd, locks, hard_deadline_ms) {
+    match rf_promotion_lock_retry(cwd, locks, packed_lock, hard_deadline_ms) {
         Ok(lock) {
             if lock != "" {
                 rf_clear_promotion_marker(cwd, marker, hard_deadline_ms)?
@@ -1105,20 +1117,22 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
         let advanced = if state == "advanced" { "true" } else if state == "unchanged" { "false" } else { "unknown" }
         let status = f"[ref_advanced={advanced} checkout_verified={recovery_error == ""}]"
         if recovery_error != "" {
-            if state == "advanced" {
-                return Err(f"{timing}; promotion_uncertain: {recovery_error}; marker retained: {marker} {status}")
+            let detail = if state == "advanced" {
+                f"{timing}; promotion_uncertain: {recovery_error}; marker retained: {marker} {status}"
+            } else {
+                f"promotion_uncertain: {recovery_error}; {timing}; marker retained: {marker} {status}"
             }
-            let timing_note = if state == "unchanged" and recovery_error.contains("hard_timeout") { "" } else { f"; {timing}" }
-            return Err(f"promotion_uncertain: {recovery_error}{timing_note}; marker retained: {marker} {status}")
+            return Ok(Some(RefineryPromotionTimeout(detail: detail, state: state, verified: false)))
         }
         match rf_clear_promotion_marker(cwd, marker, hard_deadline_ms) {
             Ok(_) {}
-            Err(e) { return Err(f"{timing}; {e}; marker not verified cleared {status}") }
+            Err(e) {
+                let detail = f"{timing}; {e}; marker not verified cleared {status}"
+                return Ok(Some(RefineryPromotionTimeout(detail: detail, state: state, verified: false)))
+            }
         }
-        if state == "advanced" {
-            return Err(f"{timing}; uncertain marker cleared {status}")
-        }
-        return Err(f"{timing} {status}")
+        let detail = if state == "advanced" { f"{timing}; uncertain marker cleared {status}" } else { f"{timing} {status}" }
+        return Ok(Some(RefineryPromotionTimeout(detail: detail, state: state, verified: true)))
     }
     if rc != 0 {
         let blocked = err.contains(".lock") or err.contains("File exists") or err.contains("Unable to create")
@@ -1142,11 +1156,12 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
     match rf_promotion_verify_deadline(cwd, branch_ref, merged_sha, checked_out, locks, hard_deadline_ms) {
         Ok(_) {
             match rf_clear_promotion_marker(cwd, marker, hard_deadline_ms) {
-                Ok(_) { return Ok() }
+                Ok(_) { return Ok(None) }
                 Err(e) {
                     let status = "[ref_advanced=true checkout_verified=true]"
                     if rf_check_deadline(hard_deadline_ms).is_err() {
-                        return Err(f"hard_timeout after promotion (base branch already advanced); {e}; marker not verified cleared {status}")
+                        let detail = f"hard_timeout after promotion (base branch already advanced); {e}; marker not verified cleared {status}"
+                        return Ok(Some(RefineryPromotionTimeout(detail: detail, state: "advanced", verified: false)))
                     }
                     return Err(f"{e} {status}")
                 }
@@ -1154,14 +1169,15 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
         }
         Err(e) {
             if e.starts_with("hard_timeout") or rf_check_deadline(hard_deadline_ms).is_err() {
-                return Err(f"hard_timeout after promotion (Git reported success; post-promotion verification timed out); promotion_uncertain: marker retained: {marker}")
+                let detail = f"hard_timeout after promotion (Git reported success; post-promotion verification timed out); promotion_uncertain: marker retained: {marker}"
+                return Ok(Some(RefineryPromotionTimeout(detail: detail, state: "advanced", verified: false)))
             }
             return Err(f"promotion_uncertain: {marker}: base_verify_failed: {e}")
         }
     }
 }
 
-priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str, hard_deadline_ms: i64) -> Result<void, str> needs { clock, exec, rand } {
+priv fn rf_advance_base_branch(iw: IntegrationWorktree, merged_sha: str, hard_deadline_ms: i64) -> Result<Option<RefineryPromotionTimeout>, str> needs { clock, exec, rand } {
     let bb = iw.base_branch
     let branch_ref = f"refs/heads/{bb}"
     let cur_sha = rf_promotion_git(iw.repo_dir, ["rev-parse", "--verify", branch_ref], hard_deadline_ms)?.trim()
@@ -1196,6 +1212,18 @@ fn promote_integration_commit_deadline(
     evaluated_tree: str,
     hard_deadline_ms: i64
 ) -> Result<void, str> needs { clock, exec, rand } {
+    match promote_integration_commit_with_status(iw, evaluated_sha, evaluated_tree, hard_deadline_ms)? {
+        None => return Ok()
+        Some(timeout) => return Err(timeout.detail)
+    }
+}
+
+fn promote_integration_commit_with_status(
+    iw: IntegrationWorktree,
+    evaluated_sha: str,
+    evaluated_tree: str,
+    hard_deadline_ms: i64
+) -> Result<Option<RefineryPromotionTimeout>, str> needs { clock, exec, rand } {
     rf_check_deadline(hard_deadline_ms)?
     let want_sha = evaluated_sha.trim()
     let want_tree = evaluated_tree.trim()
@@ -1429,7 +1457,10 @@ restore_directory() {
 }
 rollback_trash() {
     local trash=$1
-    mkdir -p -- "$item" && restore_directory "$trash" "$item" || return 1
+    mkdir -p -- "$item" || return 1
+    [[ -d $item && ! -L $item ]] || return 1
+    find "$item" -type d ! -perm -u+w -exec chmod u+w -- {} + || return 1
+    restore_directory "$trash" "$item" || return 1
     find "$trash" -depth -type d -empty -delete
 }
 purge_trash() {
@@ -1502,8 +1533,13 @@ check_stat_batch() {
     done
 }
 trash=$(mktemp -d "${vault}/.mage-trash.XXXXXXXX") || fail quarantine_trash_create_failed
+admin_frozen=
+thaw_admin() {
+    [[ -z $admin_frozen ]] || chmod u+w -- "$admin" "$admin/HEAD"
+}
 abort() {
     local reason=$1
+    thaw_admin || reason="$reason; worktree_admin_thaw_failed"
     rollback_trash "$trash" || reason="$reason; quarantine_rollback_incomplete: saved entries at $trash"
     fail "$reason"
 }
@@ -1551,8 +1587,15 @@ if (( ${#entry_paths[@]} > 0 )); then
 fi
 check_stat_batch dir_paths dir_ids || abort quarantine_directory_inode_mismatch
 problem=$(rmdir -- "${dir_paths[@]}" 2>&1) || abort "quarantine_rmdir_failed: $problem"
+if [[ -n $verify_owner && -n $admin ]]; then
+    [[ -f $admin/HEAD && ! -L $admin/HEAD ]] || abort worktree_ownership_changed
+    admin_frozen=1
+    chmod a-w -- "$admin" "$admin/HEAD" || abort worktree_admin_freeze_failed
+    ! present "$admin/HEAD.lock" || abort worktree_ownership_changed
+fi
 check_owner "$trash" || abort worktree_ownership_changed
 mkdir -- "$vault/.mage-committed" || abort quarantine_commit_failed
+thaw_admin || fail worktree_admin_thaw_failed
 purge_trash "$trash" || fail quarantine_trash_purge_failed
 rmdir -- "$vault/.mage-committed" "$vault" || fail quarantine_vault_remove_failed
 __MAGE_VAULT_RM__

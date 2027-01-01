@@ -1251,3 +1251,30 @@ test "provider JSON rejects invalid second tool inputs without releasing the fir
         assert parse_adapter_response_body("cli_bridge", provider, "model", r#"{"summary":"ok","records":[{"type":"function_call","name":"write","arguments":"[]"}]}"#, 100).is_err()
     }
 }
+
+test "nested provider termination markers block native and wrapped output while tool arguments stay opaque" {
+    let opaque = r#"{"error":"tool data","incomplete_details":true,"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"finishReason":"MAX_TOKENS","safetyRatings":[{"blocked":true}]}]}"#
+    let gemini = r#""candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"write","args":"# + opaque + "}}]}}]"
+    let chat = r#""choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"c","function":{"name":"write","arguments":"# + opaque + "}}]}}]"
+    let anth = r#""stop_reason":"tool_use","content":[{"type":"tool_use","call_id":"c","name":"write","input":"# + opaque + "}]"
+    let codex_start = "{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"id\":\"i\",\"text\":\"ok\"}}\n"
+    for marker in [r#""incomplete_details":{"reason":"content_filter"}"#, r#""incomplete_details":{"reason":"max_output_tokens"}"#, r#""incomplete_details":false"#, r#""incomplete_details":"blocked""#, r#""incomplete_details":[]"#] {
+        for protocol in ["openai_chat", "anthropic_messages"] {
+            let output = if protocol == "openai_chat" { chat } else { anth }
+            assert parse_adapter_response_body(protocol, "test", "model", "{" + output + r#","records":[{"response":{"# + marker + "}}]}", 100).is_err()
+            assert parse_adapter_response_body(protocol, "test", "model", "{" + output + r#","records":[{"incomplete_details":null}]}"#, 100)?.tool_calls.len() == 1
+        }
+    }
+    let clean = r#""records":[{"incomplete_details":null,"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"},"candidates":[{"safetyRatings":[{"blocked":false}]}]}]"#
+    assert parse_adapter_response_body("gemini", "test", "model", "{" + gemini + "," + clean + "}", 100)?.tool_calls.len() == 1
+    assert parse_adapter_response_body("cli_bridge", "codex", "model", codex_start + r#"{"type":"turn.completed","# + clean + "}", 100)?.assistant_text == "ok"
+    for marker in [r#""incomplete_details":{}"#, r#""promptFeedback":{"blockReason":"SAFETY"}"#, r#""promptFeedback":{"blockReason":""}"#, r#""candidates":[{"finishReason":"STOP","safetyRatings":[{"blocked":true}]}]"#, r#""candidates":[{"finishReason":"MAX_TOKENS"}]"#, r#""candidates":[{"finishReason":"SAFETY"}]"#, r#""candidates":[{"finishReason":"RECITATION"}]"#, r#""candidates":[{"finishReason":"BLOCKLIST"}]"#, r#""candidates":[{"finishReason":"PROHIBITED_CONTENT"}]"#, r#""candidates":[{"finishReason":"SPII"}]"#] {
+        let nested = r#""records":[{"response":{"# + marker + "}}]"
+        assert parse_adapter_response_body("gemini", "test", "model", "{" + gemini + "," + nested + "}", 100).is_err()
+        assert parse_adapter_response_body("cli_bridge", "codex", "model", codex_start + r#"{"type":"turn.completed","# + nested + "}", 100).is_err()
+        for provider in ["generic", "agy", "claude", "gemini"] {
+            assert parse_adapter_response_body("cli_bridge", provider, "model", r#"{"output":{"# + chat + "}," + nested + "}", 100).is_err()
+            assert parse_adapter_response_body("cli_bridge", provider, "model", r#"{"output":{"# + chat + "}," + clean + "}", 100)?.tool_calls.len() == 1
+        }
+    }
+}

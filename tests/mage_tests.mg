@@ -1778,3 +1778,20 @@ test "legacy stream accumulators do not release a valid sibling with bad tool in
         }
     }
 }
+
+test "legacy Anthropic history replays tool use and result with matching canonical IDs" {
+    for original in [r#""call_id":"alias","#, "", r#""id":null,"#, r#""id":"","#, r#""id":"explicit","#] {
+        let body = r#"{"stop_reason":"tool_use","content":[{"type":"text","text":"working"},{"type":"tool_use","# + original + r#""name":"write","input":{"error":"tool data","incomplete_details":true}}]}"#
+        let response = parse_anthropic_response(body)?
+        let expected = if original.contains("alias") { "alias" } else if original.contains("explicit") { "explicit" } else { "call_0" }
+        assert response.tool_calls[0].id == expected
+        let assistant = make_assistant_message_raw(response.raw_content_json)
+        let results = make_user_tool_results_message([make_tool_result_block(response.tool_calls[0].id, "ok", false)])
+        let content = json_array_items(json_get_raw(assistant, "content")?)?
+        assert json_get_str(content[0], "text")? == "working"
+        let result_blocks = json_array_items(json_get_raw(results, "content")?)?
+        assert json_get_str(content[1], "id")? == expected
+        assert json_get_str(result_blocks[0], "tool_use_id")? == expected
+        assert json_get_raw(content[1], "input")? == response.tool_calls[0].input_json
+    }
+}

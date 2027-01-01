@@ -1553,3 +1553,130 @@ fi
         assert fs_read_text(f"{path}/base.txt")? == "base\n"
     }
 }
+
+test "marker creation blocks a checkout switch while HEAD is frozen" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "marker creation blocks a checkout switch while HEAD is frozen"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "mkdir", r#"
+case "$2" in /tmp/.mage_rm_*/.mage-committed)
+    vault=$(dirname -- "$2") || exit 1
+    chmod u+r -- "$vault" || exit 1
+    for trash in "$vault"/.mage-trash.*; do
+        admin=$(git -C "$trash" rev-parse --absolute-git-dir) || exit 1
+        [ ! -w "$admin" ] && [ ! -w "$admin/HEAD" ] || exit 1
+        if git -C "$trash" switch -q -c unrelated > .git/switch-error 2>&1; then exit 1; fi
+        grep -F HEAD.lock .git/switch-error >/dev/null || exit 1
+        [ ! -e "$admin/HEAD.lock" ] || exit 1
+        touch .git/marker-switch-blocked
+    done;;
+esac
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_marker_switch_{rand_u64()}"
+        init_test_repo(dir)?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+        let iw = create_integration_worktree(dir, "master", "marker_switch")?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [iw.worktree_path])
+        let note = cleanup_integration_worktree(iw)?
+        if note != "" {
+            let detail = fs_read_text(f"{dir}/.git/switch-error").unwrap_or("")
+            let failure: Result<void, str> = Err(f"{note} {detail}")
+            failure?
+        }
+        assert fs_exists(f"{dir}/.git/marker-switch-blocked")?
+        assert not fs_exists(iw.worktree_path)?
+        assert not tgit_ok(dir, ["worktree", "list", "--porcelain"], 1000)?.contains(iw.worktree_path)
+    }
+}
+
+test "rollback restores staged files into a late read-only checkout" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "rollback restores staged files into a late read-only checkout"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "rmdir", r#"
+for path do
+    case "$(basename -- "$path")" in item_*)
+        printf 'late draft\n' > "$path/draft.txt" || exit 1
+        chmod 0555 -- "$path" "$path/nested" "$path/nested/deep" || exit 1;;
+    esac
+done
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_readonly_rollback_{rand_u64()}"
+        init_test_repo(dir)?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+        t_commit_cleanup_files(dir)?
+        let iw = create_integration_worktree(dir, "master", "readonly_rollback")?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [iw.worktree_path])
+        let note = cleanup_integration_worktree(iw)?
+        assert note.contains("quarantine_rmdir_failed")
+        assert note.contains(iw.worktree_path)
+        assert not note.contains("quarantine_rollback_incomplete")
+        assert fs_read_text(f"{iw.worktree_path}/draft.txt")? == "late draft\n"
+        assert fs_read_text(f"{iw.worktree_path}/nested/deep/other.txt")? == "nested data\n"
+        assert tgit_ok(iw.worktree_path, ["rev-parse", "HEAD"], 1000)? == iw.base_sha
+        let _ = t_shell(iw.worktree_path, "test -w . && test -w nested && test -w nested/deep", [])?
+    }
+}
+
+test "promotion retries a transient packed refs lock at the second check" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "promotion retries a transient packed refs lock at the second check"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "sh", r#"
+if [ "$1" = -c ] && [ -d .git/mage-promotion-uncertain ] && [ ! -e .git/saw-packed-lock ]; then
+    for lock do
+        case "$lock" in */packed-refs.lock)
+            (set -C; printf 'fixture\n' > "$lock") || exit 1
+            "$MAGE_REFINERY_REAL_COMMAND" "$@"
+            rc=$?
+            rm -- "$lock" || exit 1
+            touch .git/saw-packed-lock
+            exit "$rc";;
+        esac
+    done
+fi
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_second_lock_{rand_u64()}"
+        init_test_repo(dir)?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+        let res = integrate_branch_isolated(dir, "master", "worker", "second_lock", "true", 10000)?
+        if not res.ok {
+            let failure: Result<void, str> = Err(res.error_msg)
+            failure?
+        }
+        assert fs_exists(f"{dir}/.git/saw-packed-lock")?
+        assert not fs_exists(f"{dir}/.git/packed-refs.lock")?
+        assert not fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+    }
+}
+
+test "checkout switched before the freeze survives cleanup registered and writable" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "checkout switched before the freeze survives cleanup registered and writable"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "rmdir", r#"
+for path do
+    case "$(basename -- "$path")" in item_*)
+        vault=$(dirname -- "$path") || exit 1
+        chmod u+r -- "$vault" || exit 1
+        for trash in "$vault"/.mage-trash.*; do
+            git -C "$trash" switch -q -c unrelated || exit 1
+        done;;
+    esac
+done
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_before_freeze_{rand_u64()}"
+        init_test_repo(dir)?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+        t_commit_cleanup_files(dir)?
+        let iw = create_integration_worktree(dir, "master", "before_freeze")?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [iw.worktree_path])
+        let note = cleanup_integration_worktree(iw)?
+        assert note.contains("worktree_ownership_changed")
+        assert note.contains(iw.worktree_path)
+        assert worktree_registration(dir, iw.worktree_path, "unrelated") == "match"
+        assert fs_read_text(f"{iw.worktree_path}/nested/deep/other.txt")? == "nested data\n"
+        let admin = tgit_ok(iw.worktree_path, ["rev-parse", "--absolute-git-dir"], 1000)?
+        let _ = t_shell(iw.worktree_path, "test -w . && test -w \"$1\" && test -w \"$1/HEAD\" && test ! -e \"$1/locked\"", [admin])?
+    }
+}

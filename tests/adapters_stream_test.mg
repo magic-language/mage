@@ -840,3 +840,48 @@ test "Chat SSE reconciles a complete message and rejects contradictions or omiss
         }
     }
 }
+
+test "Responses rejects malformed done items and named sentinel frames on both stream paths" with net, fake_clock(4400), async {
+    let item = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{}"}"#
+    let complete = response_completion_data(item)
+    let prefix = r#"{"type":"response.output_item.done","output_index":0,"item":"#
+    let good = response_data(prefix + item + "}") + complete + response_data("[DONE]")
+    assert call_responses_wire(good)?.tool_calls.len() == 1
+    assert parse_adapter_response_body("openai_responses", "test", "model", good, 100)?.tool_calls.len() == 1
+    let delta = response_data(r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}"#)
+    for bad in ["{}", "null", item.replace(r#","arguments":"{}""#, ""), item.replace(r#""arguments":"{}""#, r#""arguments":{}"#), item.replace(r#""name":"write""#, r#""name":" ""#)] {
+        for continuation in [complete, delta + complete] {
+            let wire = response_data(prefix + bad + "}") + continuation
+            assert call_responses_wire(wire).is_err()
+            assert parse_adapter_response_body("openai_responses", "test", "model", wire, 100).is_err()
+        }
+    }
+    for kind in ["response.completed", "response.function_call_arguments.done", "response.output_text.done", "response.output_item.done", "response.output_item.added", "response.function_call_arguments.delta"] {
+        for wire in [responses_wire_event(kind, "") + complete, complete + responses_wire_event(kind, "[DONE]")] {
+            assert call_responses_wire(wire).is_err()
+            assert parse_adapter_response_body("openai_responses", "test", "model", wire, 100).is_err()
+        }
+    }
+}
+
+test "Chat and Anthropic live streams reject incomplete records and contradictory snapshots or identities" with net, fake_clock(4450), async {
+    let chat = response_data(r#"{"choices":[{"delta":{"tool_calls":[{"id":"c","function":{"name":"write","arguments":"{\"incomplete_details\":true}"}}]}}]}"#)
+    let chat_end = response_data(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#) + response_data("[DONE]")
+    let anth = response_data(r#"{"type":"message_start","message":{"content":[]}}"#) + response_data(r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c","name":"write","input":{}}}"#)
+    let anth_delta = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"incomplete_details\":true}""#
+    let anth_end = response_data(r#"{"type":"content_block_stop","index":0}"#) + response_data(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#) + response_data(r#"{"type":"message_stop"}"#)
+    assert call_provider_wire("openai_chat", chat + chat_end)?.tool_calls.len() == 1
+    assert call_provider_wire("anthropic_messages", anth + response_data(anth_delta + r#","id":"c"}}"#) + anth_end)?.tool_calls.len() == 1
+    for snapshot in ["{}", r#"{"role":"assistant"}"#, r#"{"tool_calls":[]}"#] {
+        assert call_provider_wire("openai_chat", chat + response_data(r#"{"choices":[{"message":"# + snapshot + r#","finish_reason":"tool_calls"}]}"#) + response_data("[DONE]")).is_err()
+    }
+    for identity in [r#","id":"d""#, r#","call_id":"d""#, r#","id":null"#] {
+        assert call_provider_wire("anthropic_messages", anth + response_data(anth_delta + identity + "}}") + anth_end).is_err()
+        assert call_provider_wire("anthropic_messages", anth + response_data(anth_delta + "}" + identity + "}") + anth_end).is_err()
+    }
+    for details in [r#"{"reason":"content_filter"}"#, r#"{"reason":"max_output_tokens"}"#, "0", "false", r#""blocked""#] {
+        let frame = response_data(r#"{"events":[{"type":"response.completed","response":{"status":"completed","incomplete_details":"# + details + "}}]}")
+        assert call_provider_wire("openai_chat", chat + frame + chat_end).is_err()
+        assert call_provider_wire("anthropic_messages", anth + frame + response_data(anth_delta + "}}") + anth_end).is_err()
+    }
+}
