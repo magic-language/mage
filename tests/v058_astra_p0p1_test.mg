@@ -291,7 +291,7 @@ test "v0514 worker cleanup preserves an expired worktree and removes 100 clean f
     let _ = deadline_test_git(repo, ["worktree", "add", "-b", "worker", work])?
     let expired = safe_cleanup_worker_worktree(repo, work, "worker", true, false, Ok([]), [], now_ms() - 1)
     assert expired.contains(f"worktree={work}]")
-    assert expired.contains("hard_timeout")
+    assert expired.contains("deadline expired during worktree cleanup")
     assert fs_read_text(f"{work}/file_99")? == "tracked\n"
     let deadline = now_ms() + 2000
     let note = safe_cleanup_worker_worktree(repo, work, "worker", true, false, Ok([]), [], deadline)
@@ -522,8 +522,12 @@ exec /usr/bin/mv "$@"
 if [ "$1:$2" = worktree:lock ]; then
     /usr/bin/git "$@" || exit $?
     for path do :; done
-    /usr/bin/git -C "$path" switch -q -c unrelated || exit $?
-    printf '%s\n' "$path" > "$marker"
+    case "$path" in /tmp/mage_wt_*)
+        if [ ! -e "$marker" ]; then
+            /usr/bin/git -C "$path" switch -q -c unrelated || exit $?
+            printf '%s\n' "$path" > "$marker"
+        fi;;
+    esac
     exit 0
 fi
 exec /usr/bin/git "$@"
@@ -652,6 +656,17 @@ exec /usr/bin/rmdir "$@"
         if scenario == "cleanup_stranded" {
             let _ = exec_run("rmdir", ["--", original], "/tmp", 5000)?
         }
+    } else if switched {
+        if not fs_exists(marker)? { return Err(f"switched shim did not run: {out} {err}") }
+        let path = fs_read_text(marker)?.trim()
+        assert rc == 0
+        assert out.contains("\"merge_ok\":true")
+        assert out.contains(f"\"preserved_worktree\":{json_escape(path)}")
+        assert fs_exists(path)?
+        assert deadline_test_git(path, ["rev-parse", "--abbrev-ref", "HEAD"])? == "unrelated"
+        assert fs_read_text(f"{path}/val.txt")? == "fixed\n"
+        assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+        let _ = exec_run("rm", ["-rf", "--", path], "/tmp", 5000)?
     } else {
         if not out.contains("hard_timeout") { return Err(f"team did not report hard_timeout: {out} {err}") }
         assert rc != 0
@@ -660,7 +675,12 @@ exec /usr/bin/rmdir "$@"
         assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
         assert not fs_exists(finished)?
         let path = fs_read_text(marker)?.trim()
-        assert path.starts_with("/tmp/mage_wt_")
+        if integration_timeout {
+            assert path.starts_with("/tmp/mage_refinery_")
+            assert fs_read_text(f"{path}/draft.txt")? == "draft\n"
+        } else {
+            assert path.starts_with("/tmp/mage_wt_")
+        }
         let _ = exec_run("rm", ["-r", "--", path], "/tmp", 5000)?
     }
     let _ = exec_run("rm", ["-r", "--", scratch], "/tmp", 5000)
@@ -697,6 +717,11 @@ test "v0517 team uses a randomized root and preserves a frozen worktree with an 
 
 test "v0515 team reports the quarantine when partial removal cannot be restored" with fs, exec, net, env, async, rand {
     check_team_checkout("cleanup_stranded")?
+}
+
+test "v0521 team preserves a worker checkout switched after lock and reports hard_timeout on integration timeout" with fs, exec, net, env, async, rand {
+    check_team_checkout("switched")?
+    check_team_checkout("integration_timeout")?
 }
 priv fn astra_parent_server(srv: i64) -> Result<void, str> needs { net } {
     let mut requests: i64 = 0

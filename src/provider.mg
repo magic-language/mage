@@ -65,6 +65,7 @@ struct OpenAiStreamAcc {
     native_reason: str
     saw_done: bool
     saw_finish_reason: bool
+    saw_message_snapshot: bool
     choice_index: i64
     provider_name: str
     input_tokens: i64
@@ -552,6 +553,7 @@ fn openai_stream_acc_new() -> OpenAiStreamAcc {
         native_reason: "",
         saw_done: false,
         saw_finish_reason: false,
+        saw_message_snapshot: false,
         choice_index: -1,
         provider_name: "",
         input_tokens: 0,
@@ -724,10 +726,11 @@ fn provider_child_context(context: str, key: str, kind: str) -> str {
     if context == "chat_call" and key == "function" { return "chat_function" }
     if context == "tool_definition" and key == "function" { return "tool_function" }
     if key == "output" or (key == "item" and (kind == "response.output_item.added" or kind == "response.output_item.done")) { return "responses_item" }
+    if key == "content" and context == "gemini_candidate" { return "gemini_content" }
     if key == "content" or (key == "content_block" and kind == "content_block_start") { return "anthropic_block" }
     if key == "delta" and kind == "content_block_delta" { return "anthropic_delta" }
+    if key == "delta" and kind == "message_delta" { return "anthropic_message_delta" }
     if key == "candidates" { return "gemini_candidate" }
-    if key == "content" and context == "gemini_candidate" { return "gemini_content" }
     if key == "parts" and context == "gemini_content" { return "gemini_part" }
     if key == "functionCall" and context == "gemini_part" { return "gemini_call" }
     if key == "records" { return "schema_record" }
@@ -761,10 +764,15 @@ priv fn register_tool_identities(mut seen: Map<str, i64>, index: i64, identities
     return Ok()
 }
 
+fn tool_arguments_are_object(args: str) -> bool {
+    return args.trim().starts_with("{") and json_valid(args.trim())
+}
+
 fn check_tool_call_ids(calls: [ToolCall]) -> Result<void, str> {
     let mut seen: Map<str, i64> = {}
     for call in calls {
         if call.name.trim() == "" { return Err("provider: incomplete tool call") }
+        if not tool_arguments_are_object(call.input_json) { return Err("provider: tool arguments must be a JSON object") }
     }
     for i in range(0, calls.len()) {
         register_tool_identities(mut seen, i, [calls[i].id])?
@@ -775,6 +783,9 @@ fn check_tool_call_ids(calls: [ToolCall]) -> Result<void, str> {
 fn validate_tool_records(records: [str], anthropic: bool) -> Result<void, str> {
     for record in records {
         if anthropic and json_get_str(record, "type").unwrap_or("") != "tool_use" { continue }
+        let id = json_get_str(record, "id").unwrap_or("")
+        let call_id = json_get_str(record, "call_id").unwrap_or("")
+        if id != "" and call_id != "" and id != call_id { return Err("provider: conflicting tool call identities") }
         let function = if anthropic { record } else { json_get_raw(record, "function").unwrap_or("{}") }
         if json_get_str(function, "name").unwrap_or("").trim() == "" {
             return Err("provider: incomplete tool call")
@@ -804,10 +815,11 @@ fn validate_chat_choices(choices: [str], streaming: bool) -> Result<void, str> {
     for choice in choices {
         if not choice.starts_with("{") { return Err("provider: invalid chat choice") }
         let _ = provider_index(choice, "index", 0)?
-        let _ = provider_stop_reason(choice, "finish_reason", "", false)?
+        let reason = provider_stop_reason(choice, "finish_reason", "", false)?
+        if choices.len() > 1 and provider_failure_event(reason) { return Err("provider: incomplete chat choice") }
         let _ = native_finish_reason(choice)?
-        let mut indices: Map<i64, bool> = {}
         for key in ["message", "delta"] {
+            let mut indices: Map<i64, bool> = {}
             let msg = json_get_raw(choice, key).unwrap_or("{}")
             let refusal = json_get_raw(msg, "refusal").unwrap_or("null")
             if refusal != "null" and json_parse_str(refusal).unwrap_or("refusal") != "" {
@@ -819,12 +831,12 @@ fn validate_chat_choices(choices: [str], streaming: bool) -> Result<void, str> {
                 for call in records {
                     if not call.starts_with("{") { return Err("provider: invalid chat tool call") }
                     let index = provider_index(call, "index", 0)?
-                    if streaming {
+                    if streaming and key == "delta" {
                         if indices.get(index).unwrap_or(false) { return Err("sse_duplicate_tool_call_index") }
                         indices.set(index, true)
                     }
                 }
-                if not streaming { validate_tool_records(records, false)? }
+                if not streaming or key == "message" { validate_tool_records(records, false)? }
             }
         }
     }
@@ -960,7 +972,9 @@ priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bo
         let token = body[pos..end]
         if provider_failure_field(key, token) { return Err("provider: json envelope contains a failure marker") }
         if key == "finish_reason" or key == "stop_reason" {
-            let _ = provider_stop_reason(obj, key, "", key == "stop_reason")?
+            let reason = provider_stop_reason(obj, key, "", key == "stop_reason")?
+            let top_level_reason = (key == "finish_reason" and context == "chat_choice" and depth == 2) or (key == "stop_reason" and (depth == 0 or (streaming and depth == 1 and context == "anthropic_message_delta")))
+            if not top_level_reason and provider_failure_event(reason) { return Err("provider: incomplete nested provider record") }
         }
         if key == "native_finish_reason" { let _ = native_finish_reason(obj)? }
         if key == "refusal" and token != "null" and json_parse_str(token).unwrap_or("refusal") != "" {
@@ -1038,6 +1052,36 @@ priv fn feed_chat_stream_call(mut acc: OpenAiStreamAcc, record: str) -> Result<b
     return Ok(id != "" or call_id != "" or name != "" or argument != "")
 }
 
+priv fn reconcile_chat_message(acc: OpenAiStreamAcc, message: str) -> Result<bool, str> {
+    if message == "null" { return Ok(false) }
+    if not message.starts_with("{") { return Err("sse_invalid_chat_message") }
+    let raw_calls = json_get_raw(message, "tool_calls").unwrap_or("")
+    let raw_text = json_get_raw(message, "content").unwrap_or("")
+    if raw_calls == "" and raw_text == "" { return Ok(false) }
+    let text = if ["", "null", "[]"].contains(raw_text) { "" } else { json_parse_str(raw_text)? }
+    let records: [str] = if raw_calls == "" or raw_calls == "null" { [] } else { json_array_items(raw_calls)? }
+    if text != str_join(acc.text_parts, "") or records.len() != acc.call_indices.len() {
+        return Err("sse_conflicting_chat_message")
+    }
+    let mut indices = acc.call_indices
+    indices.sort()
+    for i in range(0, records.len()) {
+        let record = records[i]
+        let index = indices[i]
+        let call = acc.calls.get(index).unwrap_or(chat_stream_call_new())
+        let id = if call.call_id != "" { call.call_id } else { call.id }
+        let fn_obj = json_get_raw(record, "function")?
+        let raw_args = json_get_raw(fn_obj, "arguments")?
+        let args = if raw_args.starts_with("\"") { json_parse_str(raw_args)? } else { raw_args }
+        let delta_args = str_join(call.argument_parts, "")
+        let msg_id = json_get_str(record, "call_id").unwrap_or(json_get_str(record, "id").unwrap_or(""))
+        if id == "" or msg_id != id or provider_index(record, "index", index)? != index or call.name != json_get_str(fn_obj, "name")? or not tool_arguments_are_object(args) or not tool_arguments_are_object(delta_args) or not provider_json_values_equal(delta_args, args, 0) {
+            return Err("sse_conflicting_chat_message_tool_call")
+        }
+    }
+    return Ok(true)
+}
+
 fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bool, str> {
     return openai_stream_acc_feed_event(mut acc, "", data_json)
 }
@@ -1110,16 +1154,13 @@ fn openai_stream_acc_feed_event(mut acc: OpenAiStreamAcc, event_name: str, data_
                             if acc.native_reason != "" and acc.native_reason != native { return Err("sse_conflicting_native_finish_reason") }
                             acc.native_reason = native
                         }
-                        if acc.saw_finish_reason {
-                            if fr != "" and fr != acc.stop_reason { return Err("sse_conflicting_finish_reason") }
-                            for key in ["delta", "message"] {
-                                let msg = json_get_raw(c0, key).unwrap_or("{}")
-                                let calls = json_get_raw(msg, "tool_calls").unwrap_or("null")
-                                let content = json_get_raw(msg, "content").unwrap_or("null")
-                                if (calls != "null" and json_array_items(calls)?.len() > 0) or (content != "null" and content != "[]" and json_parse_str(content).unwrap_or("content") != "") {
-                                    return Err("sse_activity_after_finish_reason")
-                                }
-                            }
+                        if acc.saw_finish_reason and fr != "" and fr != acc.stop_reason { return Err("sse_conflicting_finish_reason") }
+                        let delta = json_get_raw(c0, "delta").unwrap_or("{}")
+                        let raw_calls = json_get_raw(delta, "tool_calls").unwrap_or("null")
+                        let raw_text = json_get_raw(delta, "content").unwrap_or("null")
+                        let delta_text = if raw_text == "null" or raw_text == "[]" { "" } else { json_parse_str(raw_text)? }
+                        if (acc.saw_finish_reason or acc.saw_message_snapshot) and (delta_text != "" or (raw_calls != "null" and json_array_items(raw_calls)?.len() > 0)) {
+                            return Err("sse_activity_after_chat_completion")
                         }
                         if fr != "" {
                             acc.stop_reason = fr
@@ -1175,16 +1216,10 @@ fn openai_stream_acc_feed_event(mut acc: OpenAiStreamAcc, event_name: str, data_
                                     acc.reasoning_chunks = acc.reasoning_chunks + 1
                                     acc.reasoning_chars = acc.reasoning_chars + r_chars
                                 }
-                                match json_get_str(delta, "content") {
-                                    Ok(txt) {
-                                        if txt != "" {
-                                            acc.text_parts.push(txt)
-                                            got_token = true
-                                        }
-                                    }
-                                    Err(_) {}
+                                if delta_text != "" {
+                                    acc.text_parts.push(delta_text)
+                                    got_token = true
                                 }
-                                let raw_calls = json_get_raw(delta, "tool_calls").unwrap_or("null")
                                 if raw_calls != "null" {
                                     for tc in json_array_items(raw_calls)? {
                                         if feed_chat_stream_call(mut acc, tc)? { got_token = true }
@@ -1193,6 +1228,8 @@ fn openai_stream_acc_feed_event(mut acc: OpenAiStreamAcc, event_name: str, data_
                             }
                             Err(_) {}
                         }
+                        let message = json_get_raw(c0, "message").unwrap_or("null")
+                        if reconcile_chat_message(acc, message)? { acc.saw_message_snapshot = true }
                     }
                 }
                 Err(_) {}
@@ -1246,8 +1283,8 @@ fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, 
         let call = acc.calls.get(index).unwrap_or(chat_stream_call_new())
         let id = if call.call_id != "" { call.call_id } else if call.id != "" { call.id } else { f"call_{index}" }
         register_tool_identities(mut seen, index, [id, call.id, call.call_id])?
-        let joined = str_join(call.argument_parts, "")
-        let args = if joined == "" { "{}" } else { joined }
+        let args = str_join(call.argument_parts, "")
+        if not args.trim().starts_with("{") { return Err("provider: tool arguments must be a JSON object") }
         if not json_valid(args) {
             truncated_tc = true
             truncated_name = call.name
@@ -1604,7 +1641,8 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
             if initial != "" and grouped.get(i).is_some() and not provider_json_values_equal(initial, assembled[i], 0) {
                 return Err("sse_conflicting_initial_tool_input")
             }
-            let raw_in = if initial != "" { initial } else if assembled[i] != "" { assembled[i] } else { "{}" }
+            let raw_in = if grouped.get(i).is_some() { assembled[i] } else { json_get_raw(acc.block_raw[i], "input")? }
+            if not raw_in.trim().starts_with("{") { return Err("provider: tool arguments must be a JSON object") }
             if not json_valid(raw_in) {
                 truncated_tc = true
                 truncated_name = cname
@@ -1722,10 +1760,7 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
         } else if kind == "tool_use" {
             let id = effective_tool_call_id(blk, calls.len())
             let name = json_get_str(blk, "name")?
-            let input_json = match json_get_raw(blk, "input") {
-                Ok(r) => r
-                Err(_) => "{}"
-            }
+            let input_json = json_get_raw(blk, "input")?
             calls.push(ToolCall(id: id, name: name, input_json: input_json))
         }
     }
@@ -1810,11 +1845,9 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
                         let id = effective_tool_call_id(tc, calls.len())
                         let fn_obj = json_get_raw(tc, "function")?
                         let name = json_get_str(fn_obj, "name")?
-                        let args = match json_get_str(fn_obj, "arguments") {
-                            Ok(s) => s
-                            Err(_) => json_get_raw(fn_obj, "arguments").unwrap_or("{}")
-                        }
-                        let args_str = if args.trim() == "" { "{}" } else { args }
+                        let raw = json_get_raw(fn_obj, "arguments")?
+                        let args_str = if raw.starts_with("\"") { json_parse_str(raw)? } else { raw }
+                        if not args_str.trim().starts_with("{") { return Err("provider: tool arguments must be a JSON object") }
                         if not json_valid(args_str) {
                             truncated_tc = true
                             break

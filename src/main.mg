@@ -2606,39 +2606,53 @@ priv fn cleanup_preserved_result(label: str, path: str, reason: str) -> (str, st
     return (cleanup_preserved_note(label, path, reason), path)
 }
 
-priv fn cleanup_remove_worktree(repo: str, path: str, branch: str, admin: str, q: str, vault: str, item: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
-    let _ = worker_cleanup_command(repo, "sh", ["-c", rf_worktree_owner_script(), "sh", path, path, branch, admin], deadline_ms)?
+priv fn cleanup_remove_worktree(repo: str, path: str, branch: str, admin: str, token: str, q: str, vault: str, item: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
+    let _ = worker_cleanup_command(repo, "sh", ["-c", rf_worktree_owner_script(), "sh", path, path, branch, admin, token], deadline_ms)?
     let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", path, q], deadline_ms)?
     cleanup_check_quarantine(repo, q, pre_existing, runtime_files, deadline_ms)?
     rf_cleanup_vault_step(repo, rf_stage_cleanup_vault_script(), [q, vault, item], deadline_ms)?
-    rf_cleanup_vault_step(repo, rf_worktree_owner_script(), [item, path, branch, admin], deadline_ms)?
-    return rf_cleanup_vault_step(repo, rf_remove_in_vault_script(), [vault, item, rf_open_paths_script()], deadline_ms)
+    return rf_cleanup_vault_step(repo, rf_remove_in_vault_script(), [vault, item, rf_open_paths_script(), "remove", rf_worktree_owner_script(), path, branch, admin, token], deadline_ms)
 }
 
-priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> (str, str) needs { fs, exec, clock, rand } {
-    if not fs_exists(path).unwrap_or(false) { return ("", "") }
+priv fn cleanup_deadline_hit(reason: str, deadline_ms: i64) -> bool needs { clock } {
+    return reason == "hard_timeout" or reason == "hard_timeout before promotion" or deadline_expired(deadline_ms)
+}
+
+priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> (str, str, bool) needs { fs, exec, clock, rand } {
+    if not fs_exists(path).unwrap_or(false) { return ("", "", false) }
     let registration = worktree_registration(repo, path, branch)
-    if registration == "inconclusive" { return (unverified_worktree_note("worktree", path), "") }
-    if registration != "match" { return ("cleanup skipped: worktree path and branch do not match registration", "") }
+    if registration == "inconclusive" { return (unverified_worktree_note(if label == "integration_worktree" { label } else { "worktree" }, path), "", false) }
+    if registration != "match" { return ("cleanup skipped: worktree path and branch do not match registration", "", false) }
+    let timeout_note = "deadline expired during worktree cleanup"
     let admin = match worker_cleanup_command(repo, "sh", ["-c", rf_worktree_owner_script(), "sh", path, path, branch, ""], deadline_ms) {
         Ok(dir) => dir
-        Err(e) => return cleanup_preserved_result("worktree", path, e)
+        Err(e) {
+            let timed_out = cleanup_deadline_hit(e, deadline_ms)
+            return (cleanup_preserved_note(label, path, if timed_out { timeout_note } else { e }), path, timed_out)
+        }
     }
     let token = f"mage cleanup {rand_u64()}"
     match worker_cleanup_command(repo, "git", ["worktree", "lock", "--reason", token, "--", path], deadline_ms) {
         Err(e) {
+            let timed_out = cleanup_deadline_hit(e, deadline_ms)
             let _ = rf_unlock_cleanup_worktree(repo, path, admin, token)
-            return if fs_exists(path).unwrap_or(false) { cleanup_preserved_result(label, path, e) } else { (e, "") }
+            let reason = if timed_out { timeout_note } else { e }
+            return if fs_exists(path).unwrap_or(false) { (cleanup_preserved_note(label, path, reason), path, timed_out) } else { (reason, "", timed_out) }
         }
         Ok(_) {}
     }
     let q = f"{path}.cleanup_{rand_u64()}"
     let vault = rf_cleanup_vault_path(q)
     let item = f"{vault}/item_{rand_u64()}"
-    let outcome = cleanup_remove_worktree(repo, path, branch, admin, q, vault, item, pre_existing, runtime_files, deadline_ms)
-    let mut reason = match outcome {
-        Ok(_) => ""
-        Err(e) => e
+    let outcome = cleanup_remove_worktree(repo, path, branch, admin, token, q, vault, item, pre_existing, runtime_files, deadline_ms)
+    let mut timed_out = false
+    let mut reason = ""
+    match outcome {
+        Ok(_) {}
+        Err(e) {
+            timed_out = cleanup_deadline_hit(e, deadline_ms)
+            reason = if timed_out and (e == "hard_timeout" or e == "hard_timeout before promotion") { timeout_note } else { e }
+        }
     }
     if reason != "" and reason != "quarantine_vault_create_failed" and fs_exists(vault).unwrap_or(false) {
         let dest = if fs_exists(path).unwrap_or(false) { q } else { path }
@@ -2646,6 +2660,7 @@ priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: st
             Ok(_) {}
             Err(e) { reason = append_report_note(reason, e) }
         }
+        reason = append_report_note(reason, rf_cleanup_recovery_notes(vault, item))
     }
     if fs_exists(q).unwrap_or(false) {
         if reason == "" { reason = "quarantine removal incomplete" }
@@ -2656,34 +2671,44 @@ priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: st
             }
             Err(e) { reason = append_report_note(reason, e) }
         }
+        if fs_exists(q).unwrap_or(false) {
+            match rf_unlock_cleanup_worktree(repo, path, admin, token) {
+                Ok(_) {}
+                Err(e) { reason = append_report_note(reason, e) }
+            }
+            return (append_report_note(reason, cleanup_preserved_note("recovery_directory", q, "")), q, timed_out)
+        }
     }
     match rf_unlock_cleanup_worktree(repo, path, admin, token) {
         Ok(_) {}
         Err(e) { reason = append_report_note(reason, e) }
     }
-    if fs_exists(item).unwrap_or(false) { return cleanup_preserved_result("recovery_directory", item, reason) }
-    if fs_exists(q).unwrap_or(false) {
-        let _ = worker_cleanup_command(repo, "git", ["worktree", "repair", q], deadline_ms)
-        return cleanup_preserved_result("recovery_directory", q, reason)
-    }
     if fs_exists(path).unwrap_or(false) {
         let preserved_label = if worktree_registration(repo, path, branch) == "match" { label } else { "worktree" }
-        return cleanup_preserved_result(preserved_label, path, reason)
+        return (cleanup_preserved_note(preserved_label, path, reason), path, timed_out)
     }
-    if reason != "" { return (reason, "") }
+    if reason != "" { return (reason, "", timed_out) }
     match worker_cleanup_command(repo, "git", ["worktree", "remove", "--", path], deadline_ms) {
-        Err(e) => return (append_report_note(reason, f"cleanup retained branch={branch}: {e}"), "")
+        Err(e) {
+            timed_out = cleanup_deadline_hit(e, deadline_ms)
+            let detail = if timed_out { timeout_note } else { e }
+            return (f"cleanup retained branch={branch}: {detail}", "", timed_out)
+        }
         Ok(_) {}
     }
     return match worker_cleanup_command(repo, "git", ["branch", "-D", "--", branch], deadline_ms) {
-        Ok(_) => (reason, "")
-        Err(e) => (append_report_note(reason, f"cleanup retained branch={branch}: {e}"), "")
+        Ok(_) => ("", "", false)
+        Err(e) {
+            timed_out = cleanup_deadline_hit(e, deadline_ms)
+            let detail = if timed_out { timeout_note } else { e }
+            (f"cleanup retained branch={branch}: {detail}", "", timed_out)
+        }
     }
 }
 
-priv fn cleanup_worker_worktree_result(repo_dir: str, wt_path: str, branch: str, owned: bool, resumed: bool, pre_existing_files: Result<[str], str>, runtime_files: [str], deadline_ms: i64) -> (str, str) needs { fs, exec, clock, rand } {
+priv fn cleanup_worker_worktree_result(repo_dir: str, wt_path: str, branch: str, owned: bool, resumed: bool, pre_existing_files: Result<[str], str>, runtime_files: [str], deadline_ms: i64) -> (str, str, bool) needs { fs, exec, clock, rand } {
     let label = f"branch={branch} worktree"
-    if not fs_exists(wt_path).unwrap_or(false) { return ("", "") }
+    if not fs_exists(wt_path).unwrap_or(false) { return ("", "", false) }
     let expired = deadline_expired(deadline_ms)
     if not expired and owned and not resumed {
         match pre_existing_files {
@@ -2692,12 +2717,14 @@ priv fn cleanup_worker_worktree_result(repo_dir: str, wt_path: str, branch: str,
         }
     }
     let registration = worktree_registration(repo_dir, wt_path, branch)
-    if registration == "inconclusive" { return (unverified_worktree_note("worktree", wt_path), "") }
-    if registration != "match" { return ("", "") }
-    if expired { return cleanup_preserved_result(label, wt_path, "hard_timeout") }
-    if not owned or resumed { return cleanup_preserved_result(label, wt_path, "") }
-    let reason = match pre_existing_files { Err(e) => e; Ok(_) => "" }
-    return cleanup_preserved_result(label, wt_path, reason)
+    if registration == "inconclusive" { return (unverified_worktree_note("worktree", wt_path), "", expired) }
+    if registration != "match" { return ("", "", expired) }
+    if expired { return (cleanup_preserved_note(label, wt_path, "deadline expired during worktree cleanup"), wt_path, true) }
+    let mut reason = ""
+    if owned and not resumed {
+        match pre_existing_files { Err(e) { reason = e }; Ok(_) {} }
+    }
+    return (cleanup_preserved_note(label, wt_path, reason), wt_path, false)
 }
 
 fn safe_cleanup_worker_worktree(repo_dir: str, wt_path: str, branch: str, owned: bool, resumed: bool, pre_existing_files: Result<[str], str>, runtime_files: [str], deadline_ms: i64) -> str needs { fs, exec, clock, rand } {
@@ -6105,10 +6132,6 @@ priv fn run_oracle_cmd(repo_dir: str, oracle_cmd: str, coord: Mutex<Coordinator>
     }
 }
 
-priv fn integration_cleanup_note(iw: IntegrationWorktree, deadline_ms: i64) -> str needs { fs, exec, clock, rand } {
-    return cleanup_registered_worktree(iw.repo_dir, iw.worktree_path, iw.temp_branch, "integration_worktree", [], [], deadline_ms).0
-}
-
 priv fn create_integration_worktree_before_deadline(repo_dir: str, base_branch: str, task_id: str, deadline_ms: i64) -> Result<IntegrationWorktree, str> needs { fs, exec, rand, clock } {
     let (rc, out, err) = git_before_deadline(repo_dir, ["rev-parse", "--verify", f"refs/heads/{base_branch}"], 10000, deadline_ms)?
     let base_sha = out.trim()
@@ -6169,8 +6192,13 @@ priv fn has_promotion_timeout(note: str) -> bool {
 }
 
 priv fn merge_timeout_note(merged: bool, detail: str) -> str {
-    if has_promotion_timeout(detail) { return detail }
-    let phase = if merged or detail.contains("[ref_advanced=true ") { "after promotion" } else if promotion_uncertain(detail) { "during promotion (outcome uncertain)" } else { "before promotion" }
+    if merged {
+        let cleaned = detail.replace("hard_timeout before promotion", "hard_timeout after promotion")
+        if cleaned.starts_with("hard_timeout after promotion") { return cleaned }
+        return append_report_note("hard_timeout after promotion", cleaned)
+    }
+    if detail.starts_with("hard_timeout before promotion") or detail.starts_with("hard_timeout during promotion") or detail.starts_with("hard_timeout after promotion") { return detail }
+    let phase = if detail.contains("[ref_advanced=true ") { "after promotion" } else if promotion_uncertain(detail) { "during promotion (outcome uncertain)" } else { "before promotion" }
     return append_report_note(f"hard_timeout {phase}", detail)
 }
 
@@ -6265,19 +6293,30 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
     }
 }
 
-priv fn integration_finish_note(iw: IntegrationWorktree, detail: str, deadline_ms: i64) -> str needs { fs, exec, clock, rand } {
-    if promotion_uncertain(detail) or post_promotion_timeout(detail) {
-        return if fs_exists(iw.worktree_path).unwrap_or(false) { cleanup_preserved_note("integration_worktree", iw.worktree_path, "") } else { "" }
+priv fn integration_finish(iw: IntegrationWorktree, retain: bool, deadline_ms: i64) -> (str, bool) needs { fs, exec, clock, rand } {
+    if retain {
+        return (if fs_exists(iw.worktree_path).unwrap_or(false) { cleanup_preserved_note("integration_worktree", iw.worktree_path, "") } else { "" }, false)
     }
-    return integration_cleanup_note(iw, deadline_ms)
+    let (note, _, timed_out) = cleanup_registered_worktree(iw.repo_dir, iw.worktree_path, iw.temp_branch, "integration_worktree", [], [], deadline_ms)
+    return (note, timed_out)
 }
 
-priv fn integrate_without_oracle_deadline(repo_dir: str, base_branch: str, branch: str, task_id: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> Result<(str, str, i64), str> needs { fs, exec, clock, rand } {
-    let iw = create_integration_worktree_before_deadline(repo_dir, base_branch, sanitize_id(task_id), deadline_ms)?
-    match integrate_before_deadline(iw, branch, verify_cmd, owned_files, deadline_ms) {
-        Ok(result) => return Ok((result.0, append_report_note(result.1, integration_finish_note(iw, result.1, deadline_ms)), result.2))
-        Err(e) => return Err(append_report_note(e, integration_finish_note(iw, e, deadline_ms)))
+priv fn integrate_without_oracle_deadline(repo_dir: str, base_branch: str, branch: str, task_id: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> (str, str, i64, bool, bool) needs { fs, exec, clock, rand } {
+    let iw = match create_integration_worktree_before_deadline(repo_dir, base_branch, sanitize_id(task_id), deadline_ms) {
+        Ok(v) => v
+        Err(e) {
+            let timed_out = e.starts_with("hard_timeout") or deadline_expired(deadline_ms)
+            return (if timed_out { "hard_timeout" } else { "integration_worktree_error" }, e, 0, timed_out, false)
+        }
     }
+    let (phase, detail, conflicts) = match integrate_before_deadline(iw, branch, verify_cmd, owned_files, deadline_ms) {
+        Ok(v) => v
+        Err(e) => (if e.starts_with("hard_timeout") { "hard_timeout" } else { "isolated_refinery_error" }, e, 0)
+    }
+    let promotion_result = phase == "" or phase == "hard_timeout" or phase == "base_advance"
+    let retain = promotion_result and (promotion_uncertain(detail) or post_promotion_timeout(detail))
+    let (cleanup_note, cleanup_timed_out) = integration_finish(iw, retain, deadline_ms)
+    return (phase, append_report_note(detail, cleanup_note), conflicts, cleanup_timed_out or phase == "hard_timeout" or (retain and post_promotion_timeout(detail)), retain)
 }
 priv fn auto_detect_verify_cmd(repo_dir: str) -> str needs { fs, env } {
     let plan = discover_verify_plan(repo_dir, "")
@@ -6899,6 +6938,8 @@ priv fn team_worker_loop(
         }
         let ref_t0 = now_ms()
         let mut merge_ok = false
+        let mut merge_timed_out = false
+        let mut retain_integration = false
         let mut conflicts: i64 = 0
         let mut merge_ms: i64 = 0
         let mut verify_wait_ms: i64 = 0
@@ -6942,21 +6983,16 @@ priv fn team_worker_loop(
                     coord_release_build(coord)
                 }
                 merge_ms = iso_dur
-                match iso_res {
-                    Err(e) {
-                        failure_phase = if e.contains("hard_timeout") { "hard_timeout" } else { "isolated_refinery_error" }
-                        rep.error_msg = e
-                    }
-                    Ok(ir) {
-                        if ir.0 == "" {
-                            merge_ok = true
-                            rep.error_msg = append_report_note(rep.error_msg, ir.1)
-                        } else {
-                            failure_phase = ir.0
-                            rep.error_msg = ir.1
-                            conflicts = ir.2
-                        }
-                    }
+                let (iso_phase, iso_note, iso_conflicts, iso_timed_out, iso_retain) = iso_res
+                merge_timed_out = merge_timed_out or iso_timed_out
+                retain_integration = retain_integration or iso_retain
+                if iso_phase == "" {
+                    merge_ok = true
+                    rep.error_msg = append_report_note(rep.error_msg, iso_note)
+                } else {
+                    failure_phase = iso_phase
+                    rep.error_msg = iso_note
+                    conflicts = iso_conflicts
                 }
             } else {
                 let tm0 = now_ms()
@@ -6964,7 +7000,9 @@ priv fn team_worker_loop(
                 match worktree_res {
                     Err(e) {
                         merge_ms = max(now_ms() - tm0, 0)
-                        failure_phase = if e.contains("hard_timeout") { "hard_timeout" } else { "integration_worktree_error" }
+                        let timed_out = e.starts_with("hard_timeout") or deadline_expired(merge_deadline_ms)
+                        merge_timed_out = merge_timed_out or timed_out
+                        failure_phase = if timed_out { "hard_timeout" } else { "integration_worktree_error" }
                         rep.error_msg = e
                     }
                     Ok(iw) {
@@ -7156,7 +7194,11 @@ priv fn team_worker_loop(
                                 }
                             }
                         }
-                        rep.error_msg = append_report_note(rep.error_msg, integration_finish_note(iw, rep.error_msg, merge_deadline_ms))
+                        let oracle_retain = (merge_ok or failure_phase == "hard_timeout" or failure_phase == "base_advance") and (promotion_uncertain(rep.error_msg) or post_promotion_timeout(rep.error_msg))
+                        retain_integration = retain_integration or oracle_retain
+                        let (fin_note, fin_timed_out) = integration_finish(iw, oracle_retain, merge_deadline_ms)
+                        merge_timed_out = merge_timed_out or fin_timed_out
+                        rep.error_msg = append_report_note(rep.error_msg, fin_note)
                     }
                 }
             }
@@ -7166,11 +7208,12 @@ priv fn team_worker_loop(
         let mut preserved_worktree = ""
         if merge_ok {
             let cl_t0 = now_ms()
-            let (cleanup_note, surviving_path) = if post_promotion_timeout(rep.error_msg) {
-                if fs_is_dir(wt_path) { cleanup_preserved_result(f"branch={branch} worktree", wt_path, "") } else { ("", "") }
+            let (cleanup_note, surviving_path, cleanup_timed_out) = if merge_timed_out or retain_integration {
+                if fs_is_dir(wt_path) { (cleanup_preserved_note(f"branch={branch} worktree", wt_path, ""), wt_path, false) } else { ("", "", false) }
             } else {
                 cleanup_worker_worktree_result(repo_dir, wt_path, branch, wt_owned_by_mage, resumed_from != "", pre_existing_mage_files, runtime_files, merge_deadline_ms)
             }
+            merge_timed_out = merge_timed_out or cleanup_timed_out
             if cleanup_note != "" {
                 preserved_branch = branch
                 preserved_worktree = surviving_path
@@ -7179,7 +7222,7 @@ priv fn team_worker_loop(
             let cl_t1 = now_ms()
             trace_emit_worktree_op(trace_handle, task.id, worker_id, "cleanup", cl_t0, cl_t1, max(cl_t1 - cl_t0, 0), cleanup_note == "", cleanup_note)
         }
-        if rep.status == "hard_timeout" or deadline_expired(merge_deadline_ms) or failure_phase == "hard_timeout" or rep.error_msg.contains("hard_timeout") or post_promotion_timeout(rep.error_msg) {
+        if rep.status == "hard_timeout" or deadline_expired(merge_deadline_ms) or failure_phase == "hard_timeout" or merge_timed_out or post_promotion_timeout(rep.error_msg) {
             rep.status = "hard_timeout"
             failure_phase = "hard_timeout"
             rep.error_msg = merge_timeout_note(merge_ok, rep.error_msg)
@@ -8577,7 +8620,7 @@ priv fn append_recovery_notes(text: str, mut notes: [str]) {
         let phase = if post_promotion_timeout(text) { "hard_timeout after promotion" } else if text.contains("hard_timeout before promotion") { "hard_timeout before promotion" } else if text.contains("hard_timeout during promotion") { "hard_timeout during promotion" } else { "" }
         if phase != "" and not str_list_contains(notes, phase) { notes.push(phase) }
     }
-    for prefix in ["[ref_advanced=", "[uncertain_marker=", "[preserved "] {
+    for prefix in ["[ref_advanced=", "[uncertain_marker=", "[preserved ", "[unverified "] {
         append_tagged_report_notes(text, prefix, mut notes)
     }
 }
@@ -8907,37 +8950,46 @@ fn execute_delegate_tool(
                 } else {
                     coord_acquire_refinery_bounded(coord, deadline_timeout(300000, eff_deadline_ms))
                 }
+                let mut merge_timed_out = false
+                let mut retain_integration = false
                 match permit {
-                    Err(e) => note = if deadline_expired(eff_deadline_ms) { "hard_timeout" } else { f"refinery_timeout: {e}" }
+                    Err(e) {
+                        if deadline_expired(eff_deadline_ms) {
+                            note = "hard_timeout"
+                            merge_timed_out = true
+                        } else {
+                            note = f"refinery_timeout: {e}"
+                        }
+                    }
                     Ok(_) {
                         if deadline_expired(eff_deadline_ms) {
                             note = "hard_timeout"
+                            merge_timed_out = true
                         } else {
-                            let integrated = integrate_without_oracle_deadline(repo_dir, base_branch, prepared.branch, oc.task_id, verify_cmd, prepared.owned_files, eff_deadline_ms)
-                            let expired = deadline_expired(eff_deadline_ms)
-                            match integrated {
-                                Ok(ir) {
-                                    ok_merge = ir.0 == ""
-                                    if ok_merge {
-                                        note = append_report_note(note, ir.1)
-                                    } else {
-                                        note = if expired and not ir.1.starts_with("hard_timeout") { f"hard_timeout: {ir.1}" } else { ir.1 }
-                                    }
-                                }
-                                Err(e) => note = if expired and not e.starts_with("hard_timeout") { f"hard_timeout: {e}" } else { e }
+                            let (iso_phase, iso_note, _, iso_timed_out, iso_retain) = integrate_without_oracle_deadline(repo_dir, base_branch, prepared.branch, oc.task_id, verify_cmd, prepared.owned_files, eff_deadline_ms)
+                            let expired = deadline_expired(eff_deadline_ms) or iso_timed_out
+                            merge_timed_out = expired
+                            retain_integration = iso_retain
+                            ok_merge = iso_phase == ""
+                            if ok_merge {
+                                note = append_report_note(note, iso_note)
+                            } else {
+                                note = if expired and not iso_note.starts_with("hard_timeout") { f"hard_timeout: {iso_note}" } else { iso_note }
                             }
                         }
                         coord_release_refinery(coord, ok_merge)
                     }
                 }
-                let merge_timed_out = deadline_expired(eff_deadline_ms) or note.contains("hard_timeout") or post_promotion_timeout(note) or promotion_uncertain(note)
-                if ok_merge and not merge_timed_out {
-                    note = append_report_note(note, safe_cleanup_worker_worktree(repo_dir, prepared.worktree_path, prepared.branch, true, false, prepared.pre_existing_mage_files, prepared.runtime_files, eff_deadline_ms))
+                if ok_merge and not merge_timed_out and not retain_integration {
+                    let (cleanup_note, _, cleanup_timed_out) = cleanup_worker_worktree_result(repo_dir, prepared.worktree_path, prepared.branch, true, false, prepared.pre_existing_mage_files, prepared.runtime_files, eff_deadline_ms)
+                    merge_timed_out = merge_timed_out or cleanup_timed_out
+                    note = append_report_note(note, cleanup_note)
                 } else if fs_exists(prepared.worktree_path).unwrap_or(false) {
                     note = append_report_note(note, cleanup_preserved_note(f"branch={prepared.branch} worktree", prepared.worktree_path, ""))
                 }
                 if merge_timed_out or deadline_expired(eff_deadline_ms) {
                     note = merge_timeout_note(ok_merge, note)
+                    had_timeout = true
                 }
             }
         }
@@ -11242,7 +11294,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.20 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.21 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11355,7 +11407,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.20 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.21 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

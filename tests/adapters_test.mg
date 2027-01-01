@@ -241,7 +241,8 @@ test "adapters gemini request and response roundtrip" {
     assert body.contains("\"systemInstruction\"")
     assert body.contains("\"functionDeclarations\"")
     assert body.contains("\"functionCall\"")
-    assert body.contains("\"functionResponse\"")
+    assert body.contains(r#""functionCall":{"name":"read","id":"call_1""#)
+    assert body.contains(r#""functionResponse":{"name":"read","id":"call_1""#)
     assert not body.contains("\"provider\":")
     assert not body.contains("IgnoredProv")
 
@@ -960,20 +961,26 @@ test "Responses JSON requires unique item and call identities" {
 
 test "Adapter JSON rejects effective ID collisions and duplicate keys outside tool payloads" {
     let responses = r#"{"type":"function_call","id":"a","call_id":"b","name":"write","arguments":"{}"}"#
-    let chat = r#"{"id":"a","call_id":"b","function":{"name":"write","arguments":"{}"}}"#
-    let anth = r#"{"type":"tool_use","id":"a","call_id":"b","name":"write","input":{"x":1,"x":2}}"#
+    let chat = r#"{"id":"b","call_id":"b","function":{"name":"write","arguments":"{}"}}"#
+    let anth = r#"{"type":"tool_use","id":"b","call_id":"b","name":"write","input":{"x":1,"x":2}}"#
     for proto in ["openai_responses", "openai_chat", "anthropic_messages"] {
         let call = if proto == "openai_responses" { responses } else if proto == "openai_chat" { chat } else { anth }
         let prefix = if proto == "openai_responses" { r#"{"status":"completed","output":["# } else if proto == "openai_chat" { r#"{"choices":[{"message":{"tool_calls":["# } else { r#"{"content":["# }
         let suffix = if proto == "openai_chat" { "]}}]}" } else { "]}" }
-        let fallback = call.replace(r#""id":"a","call_id":"b""#, r#""id":"b""#)
-        let anonymous = call.replace(r#""id":"a","call_id":"b","#, "")
-        let reserved = call.replace(r#""call_id":"b""#, r#""call_id":"call_0""#)
+        let pair = if proto == "openai_responses" { r#""id":"a","call_id":"b""# } else { r#""id":"b","call_id":"b""# }
+        let fallback = call.replace(pair, r#""id":"b""#)
+        let anonymous = call.replace(pair + ",", "")
+        let reserved = call.replace(pair, r#""call_id":"call_0""#)
         let distinct = fallback.replace(r#""id":"b""#, r#""id":"d""#)
         let accepted = parse_adapter_response_body(proto, "test", "model", prefix + call + "," + distinct + suffix, 100)?
         assert accepted.tool_calls[0].id == "b" and accepted.tool_calls[1].id == "d"
-        for body in [prefix + call + "," + fallback + suffix, prefix + anonymous + "," + reserved + suffix, prefix + call.replace(r#""id":"a""#, r#""id":"a","\u0069d":"a""#) + suffix] {
+        let dup_key = if proto == "openai_responses" { call.replace(r#""id":"a""#, r#""id":"a","\u0069d":"a""#) } else { call.replace(r#""id":"b""#, r#""id":"b","\u0069d":"b""#) }
+        for body in [prefix + call + "," + fallback + suffix, prefix + anonymous + "," + reserved + suffix, prefix + dup_key + suffix] {
             assert parse_adapter_response_body(proto, "test", "model", body, 100).is_err()
+        }
+        if proto != "openai_responses" {
+            let mismatch = call.replace(r#""id":"b","call_id":"b""#, r#""id":"a","call_id":"b""#)
+            assert parse_adapter_response_body(proto, "test", "model", prefix + mismatch + suffix, 100).is_err()
         }
     }
     for body in [r#"{"status":"completed","output":[],"output":[]}"#, r#"{"status":"completed","output":[{"type":"message","output_index":1,"content":[]}]}"#] {
@@ -1204,4 +1211,43 @@ test "v0520 D1 JSON validates incomplete_details, shadowed IDs, nested stops, CL
     assert parse_adapter_response_body("gemini", "google", "model", gem_dup, 100).is_err()
     let gem_block = r#"{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"id":"c","name":"write","args":{"path":"a"}}}]}}]}"#
     assert parse_adapter_response_body("gemini", "google", "model", gem_block, 100).is_err()
+}
+
+test "provider JSON rejects invalid second tool inputs without releasing the first" {
+    let chat = r#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"a","function":{"name":"write","arguments":{}}},{"id":"b","function":{"name":"write","arguments":{}}}]}}]}"#
+    let responses = r#"{"status":"completed","output":[{"type":"function_call","id":"i","call_id":"a","name":"write","arguments":{}},{"type":"function_call","id":"j","call_id":"b","name":"write","arguments":{}}]}"#
+    let anth = r#"{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"a","name":"write","input":{}},{"type":"tool_use","id":"b","name":"write","input":{}}]}"#
+    let gem = r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"id":"a","name":"write","args":{"error":"tool data"}}},{"functionCall":{"id":"b","name":"write","args":{}}}]}}]}"#
+    for protocol in ["openai_chat", "openrouter", "openai_responses", "anthropic_messages", "gemini"] {
+        let body = if protocol == "openai_responses" { responses } else if protocol == "anthropic_messages" { anth } else if protocol == "gemini" { gem } else { chat }
+        let key = if protocol == "anthropic_messages" { "input" } else if protocol == "gemini" { "args" } else { "arguments" }
+        let marker = f",\"{key}\":{{}}}}]"
+        let target = if protocol == "openai_chat" or protocol == "openrouter" or protocol == "gemini" { f",\"{key}\":{{}}}}}}]" } else { marker }
+        let valid = parse_adapter_response_body(protocol, "test", "model", body, 100)?
+        assert valid.tool_calls.len() == 2
+        assert body.contains(target)
+        for payload in ["null", "[]", r#""[]""#, r#""{""#, ""] {
+            let tail = target[marker.len()-2..]
+            let replacement = if payload == "" { tail } else { f",\"{key}\":{payload}{tail}" }
+            match parse_adapter_response_body(protocol, "test", "model", body.replace(target, replacement), 100) {
+                Ok(result) { assert result.stop_reason == "length" and result.tool_calls.len() == 0 }
+                Err(_) {}
+            }
+        }
+    }
+    assert parse_adapter_response_body("openai_chat", "test", "model", chat.replace(r#""id":"b""#, r#""id":"b","call_id":"x""#), 100).is_err()
+    assert parse_adapter_response_body("anthropic_messages", "test", "model", anth.replace(r#""id":"b""#, r#""id":"b","call_id":"x""#), 100).is_err()
+    for protocol in ["openai_chat", "openrouter"] {
+        assert parse_adapter_response_body(protocol, "test", "model", chat.replace("]}}]}", r#"]}},{"finish_reason":"length","message":{"content":"cut"}}]}"#), 100).is_err()
+        assert parse_adapter_response_body(protocol, "test", "model", chat.replace(r#""message":{"tool_calls""#, r#""message":{"extra":{"finish_reason":"length"},"tool_calls""#), 100).is_err()
+    }
+    assert parse_adapter_response_body("anthropic_messages", "test", "model", anth.replace(r#""content":["#, r#""extra":{"stop_reason":"max_tokens"},"content":["#), 100).is_err()
+    assert parse_adapter_response_body("gemini", "test", "model", gem.replace("STOP", "SAFETY"), 100).is_err()
+    for provider in ["generic", "agy"] {
+        let baseline = r#"{"summary":"ok","records":[{"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"write","args":{"error":"tool data"}}}]}}]}]}"#
+        assert parse_adapter_response_body("cli_bridge", provider, "model", baseline, 100)?.assistant_text == "ok"
+        assert parse_adapter_response_body("cli_bridge", provider, "model", baseline.replace("STOP", "SAFETY"), 100).is_err()
+        assert parse_adapter_response_body("cli_bridge", provider, "model", baseline.replace(r#"{"candidates""#, r#"{"promptFeedback":{"blockReason":"SAFETY"},"candidates""#), 100).is_err()
+        assert parse_adapter_response_body("cli_bridge", provider, "model", r#"{"summary":"ok","records":[{"type":"function_call","name":"write","arguments":"[]"}]}"#, 100).is_err()
+    }
 }

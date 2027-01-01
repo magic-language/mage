@@ -801,3 +801,42 @@ test "v0520 D1 SSE validates object arguments, native reason transitions, refusa
         assert call_responses_wire(bad_wire).is_err()
     }
 }
+
+test "Responses stream distinguishes omitted payloads and explicit empty snapshots" with net, fake_clock(3800), async {
+    let call = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{}"}"#
+    let msg = r#"{"type":"message","id":"m","content":[{"type":"output_text","text":"ok"}]}"#
+    let complete = response_completion_data(call + "," + msg)
+    let empty = response_data(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":""}}"#)
+    let prefix = response_data(r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"i","delta":"{"}"#)
+    let suffix = response_data(r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"i","delta":"}"}"#)
+    let empty_text = response_data(r#"{"type":"response.content_part.added","output_index":1,"item_id":"m","content_index":0,"part":{"type":"output_text","text":""}}"#)
+    let text = response_data(r#"{"type":"response.output_text.delta","output_index":1,"item_id":"m","content_index":0,"delta":"ok"}"#)
+    let missing_args = response_data(r#"{"type":"response.function_call_arguments.done","output_index":0,"item_id":"i"}"#)
+    let missing_text = response_data(r#"{"type":"response.output_text.done","output_index":1,"item_id":"m","content_index":0}"#)
+    let queued = response_data(r#"{"type":"response.queued","response":{"status":"queued"}}"#)
+    let control = queued + empty + prefix + suffix + empty_text + text + complete
+    assert call_responses_wire(control)?.tool_calls.len() == 1
+    assert parse_adapter_response_body("openai_responses", "test", "model", control, 100)?.assistant_text == "ok"
+    let snapshot_prefix = empty.replace(r#""arguments":"""#, r#""arguments":"{""#)
+    for wire in [prefix + empty + suffix + complete, snapshot_prefix + empty + complete, text + empty_text + complete, missing_args + complete, missing_text + complete, complete.replace(r#""response":{ "#.trim(), r#""events":[{"type":"response.queued"}],"response":{"#), complete.replace(r#""response":{"#, r#""events":[{"type":"response.in_progress"}],"response":{"#)] {
+        assert call_responses_wire(wire).is_err()
+        assert parse_adapter_response_body("openai_responses", "test", "model", wire, 100).is_err()
+    }
+    for bad in [r#""[ ]""#, r#""{""#, "[]", "null"] {
+        let sibling = call.replace(r#""id":"i","call_id":"c""#, r#""id":"j","call_id":"d""#).replace(r#""{}""#, bad)
+        assert call_responses_wire(response_completion_data(call + "," + sibling)).is_err()
+    }
+}
+
+test "Chat SSE reconciles a complete message and rejects contradictions or omissions" with net, fake_clock(3800), async {
+    let delta = response_data(r#"{"choices":[{"delta":{"content":"ok","tool_calls":[{"index":0,"id":"a","function":{"name":"write","arguments":"{\"path\":\"a\"}"}}]}}]}"#)
+    let snapshot = r#"{"choices":[{"finish_reason":"tool_calls","message":{"content":"ok","tool_calls":[{"id":"a","function":{"name":"write","arguments":{"path":"a"}}}]}}]}"#
+    let done = "data: [DONE]\n\n"
+    for protocol in ["openai_chat", "openrouter"] {
+        let result = call_provider_wire(protocol, delta + response_data(snapshot) + done)?
+        assert result.tool_calls.len() == 1 and result.assistant_text == "ok"
+        for bad in [snapshot.replace(r#""path":"a""#, r#""path":"b""#), snapshot.replace(r#", "#.trim() + r#""arguments":{"path":"a"}"#, ""), snapshot.replace(r#""content":"ok""#, r#""content":"different""#), snapshot.replace(r#""id":"a""#, r#""id":"a","call_id":"b""#)] {
+            assert call_provider_wire(protocol, delta + response_data(bad) + done).is_err()
+        }
+    }
+}

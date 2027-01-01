@@ -117,12 +117,16 @@ fn worktree_registration(repo: str, path: str, expected_branch: str) -> str need
     let expected_path = f"worktree {out[..boundary]}"
     let expected_ref = f"branch refs/heads/{expected_branch}"
     let mut path_matches = false
+    let mut initializing = false
     for field in out[boundary + 1..].split("\0") {
         if field == "" { path_matches = false }
         if field.starts_with("worktree ") { path_matches = field == expected_path }
         if path_matches and field == expected_ref { return "match" }
+        if path_matches and (field == "locked initializing" or field == "HEAD 0000000000000000000000000000000000000000" or field == "HEAD 0000000000000000000000000000000000000000000000000000000000000000") {
+            initializing = true
+        }
     }
-    return "mismatch"
+    return if initializing { "inconclusive" } else { "mismatch" }
 }
 
 fn unverified_worktree_note(label: str, path: str) -> str {
@@ -131,7 +135,7 @@ fn unverified_worktree_note(label: str, path: str) -> str {
 
 fn rf_worktree_owner_script() -> str {
     return r#"
-item=$1; original=$2; branch=$3; expected=$4
+item=$1; original=$2; branch=$3; expected=$4; token=${5:-}
 fail() { printf '%s' "$1"; exit 1; }
 [ -d "$item" ] && [ ! -L "$item" ] && [ -f "$item/.git" ] && [ ! -L "$item/.git" ] || fail invalid_worktree_pointer
 IFS= read -r pointer < "$item/.git" || fail invalid_worktree_pointer
@@ -147,7 +151,11 @@ common=$(git rev-parse --path-format=absolute --git-common-dir) && common=$(real
 [ -z "$expected" ] || [ "$admin" = "$expected" ] || fail worktree_gitdir_changed
 back=$(cat -- "$admin/gitdir") && back=$(realpath -m -- "$back") && original_git=$(realpath -m -- "$original/.git") &&
     [ "$back" = "$original_git" ] || fail worktree_registration_changed
-printf 'ref: refs/heads/%s\n' "$branch" | cmp -s -- "$admin/HEAD" - || fail worktree_branch_changed
+if [ -n "$token" ]; then
+    [ -f "$admin/locked" ] && [ ! -L "$admin/locked" ] &&
+        printf '%s\n' "$token" | cmp -s -- "$admin/locked" - || fail worktree_lock_changed
+fi
+[ ! -L "$admin/HEAD" ] && printf 'ref: refs/heads/%s\n' "$branch" | cmp -s -- "$admin/HEAD" - || fail worktree_branch_changed
 printf '%s' "$admin"
 "#
 }
@@ -1034,7 +1042,8 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
     let cur_sha = iw.base_sha
     let git_dir = rf_promotion_git(cwd, ["rev-parse", "--absolute-git-dir"], hard_deadline_ms)?.trim()
     let common = rf_promotion_git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], hard_deadline_ms)?.trim()
-    let mut locks: [str] = [f"{common}/packed-refs.lock", f"{common}/{branch_ref}.lock"]
+    let packed_lock = f"{common}/packed-refs.lock"
+    let mut locks: [str] = [f"{common}/{branch_ref}.lock"]
     if checked_out {
         locks.push(f"{git_dir}/HEAD.lock")
         locks.push(f"{git_dir}/index.lock")
@@ -1046,9 +1055,16 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
     if rf_promotion_lock(cwd, [marker], hard_deadline_ms)? != "" {
         return Err(f"promotion_uncertain: previous promotion requires inspection: {marker}")
     }
-    let existing = rf_promotion_lock(cwd, locks, hard_deadline_ms)?
-    if existing != "" {
-        return Err(f"promotion_blocked_lock_exists: {existing}")
+    locks.push(packed_lock)
+    let mut attempt = 0
+    while attempt < 4 {
+        let existing = rf_promotion_lock(cwd, locks, hard_deadline_ms)?
+        if existing == "" { break }
+        attempt += 1
+        if existing != packed_lock or attempt == 4 or (hard_deadline_ms > 0 and hard_deadline_ms - now_ms() <= 40) {
+            return Err(f"promotion_blocked_lock_exists: {existing}")
+        }
+        sleep_ms(40)
     }
     let mut added = ""
     let mut modified = ""
@@ -1375,32 +1391,46 @@ fn rf_remove_in_vault_script() -> str {
     return r#"
 exec bash -s -- "$@" <<'__MAGE_VAULT_RM__'
 vault=$1; item=$2; scan=$3; action=${4:-remove}
+verify_owner=${5:-}; original=${6:-}; branch=${7:-}; admin=${8:-}; token=${9:-}
 export LC_ALL=C
+shopt -s nullglob dotglob
 fail() { printf '%s' "$1"; exit 1; }
 present() { [[ -e $1 || -L $1 ]]; }
-rollback_trash() {
-    local trash=$1 rec path dest parent remaining
-    local -a saved removed_dirs
-    local -A safe
-    mkdir -p -- "$item" && [[ -d $item && ! -L $item ]] || return 1
-    safe[$trash]=yes
-    mapfile -d '' -t saved < <(find "$trash" -mindepth 1 -printf '%y%p\0' && printf '\0')
-    [[ ${#saved[@]} -gt 0 && -z ${saved[-1]} ]] || return 1
-    for rec in "${saved[@]}"; do
-        [[ -n $rec ]] || continue
-        path=${rec:1}; dest=$item/${path#"$trash/"}; parent=${path%/*}
-        [[ ${safe[$parent]:-} == yes ]] || continue
-        if [[ ${rec:0:1} == d ]]; then
-            if mkdir -p -- "$dest" && [[ -d $dest && ! -L $dest ]]; then safe[$path]=yes; fi
+check_owner() {
+    [[ -z $verify_owner ]] || sh -c "$verify_owner" sh "$1" "$original" "$branch" "$admin" "$token" >/dev/null
+}
+restore_directory() {
+    local src=$1 dest=$2 path target
+    local -a files=() dirs=() create=()
+    [[ -d $src && ! -L $src && -d $dest && ! -L $dest ]] || return 1
+    for path in "$src"/*; do
+        if [[ -d $path && ! -L $path ]]; then
+            dirs+=("$path")
+            target=$dest/${path##*/}
+            if ! present "$target"; then create+=("$target"); fi
+            if (( ${#create[@]} == 256 )); then
+                mkdir -p -- "${create[@]}" || return 1
+                create=()
+            fi
         else
-            mv --no-copy -nT -- "$path" "$dest" || continue
+            files+=("$path")
+            if (( ${#files[@]} == 256 )); then
+                mv --no-copy -n -t "$dest" -- "${files[@]}" || return 1
+                files=()
+            fi
         fi
     done
-    remaining=$(find "$trash" ! -type d -printf x -quit) && [[ -z $remaining ]] || return 1
-    mapfile -d '' -t removed_dirs < <(find "$trash" -depth -type d -print0 && printf '\0')
-    [[ ${#removed_dirs[@]} -gt 1 && -z ${removed_dirs[-1]} ]] || return 1
-    unset 'removed_dirs[-1]'
-    rmdir -- "${removed_dirs[@]}"
+    if (( ${#files[@]} )); then mv --no-copy -n -t "$dest" -- "${files[@]}" || return 1; fi
+    if (( ${#create[@]} )); then mkdir -p -- "${create[@]}" || return 1; fi
+    for path in "${dirs[@]}"; do
+        target=$dest/${path##*/}
+        if [[ -d $target && ! -L $target ]]; then restore_directory "$path" "$target" || return 1; fi
+    done
+}
+rollback_trash() {
+    local trash=$1
+    mkdir -p -- "$item" && restore_directory "$trash" "$item" || return 1
+    find "$trash" -depth -type d -empty -delete
 }
 purge_trash() {
     chmod -R u+w -- "$1" && rm -rf -- "$1"
@@ -1408,16 +1438,32 @@ purge_trash() {
 if [[ $action == recover ]]; then
     [[ -d $vault && ! -L $vault ]] || exit 0
     chmod 0700 -- "$vault" || fail quarantine_vault_unseal_failed
-    shopt -s nullglob
+    dest=${5:-}
+    backup=$vault.recovery
     for trash in "$vault"/.mage-trash.*; do
         [[ -d $trash && ! -L $trash ]] || fail "quarantine_trash_invalid: $trash"
         if [[ -d $vault/.mage-committed ]]; then
             purge_trash "$trash" || fail "quarantine_trash_purge_failed: $trash"
         else
             rollback_trash "$trash" || fail "quarantine_rollback_incomplete: saved entries at $trash"
+            if present "$trash"; then
+                [[ -n $dest ]] || fail "quarantine_rollback_conflict: saved entries at $trash"
+                mv --no-copy --update=none-fail -T -- "$trash" "$backup" || fail "quarantine_backup_move_failed: $trash"
+            fi
         fi
     done
     if [[ -d $vault/.mage-committed ]]; then rmdir -- "$vault/.mage-committed" || exit 1; fi
+    if [[ -n $dest ]]; then
+        if present "$item"; then
+            [[ -d $item && ! -L $item ]] || fail quarantine_restore_mode_failed
+            [[ -w $item ]] || chmod u+w -- "$item" || fail quarantine_restore_mode_failed
+            mv --no-copy --update=none-fail -T -- "$item" "$dest" || fail quarantine_restore_move_failed
+            chmod u+rx -- "$dest" &&
+                find "$dest" -type d ! -perm -u+w -exec chmod u+w -- {} + &&
+                find "$dest" -type f ! -perm -u+w -exec chmod u+w -- {} + || fail quarantine_restore_mode_failed
+        fi
+        rmdir -- "$vault" || fail quarantine_vault_remove_failed
+    fi
     exit 0
 fi
 holder=$(bash -c "$scan" bash "$vault" "$$") || fail open_fd_check_failed
@@ -1474,6 +1520,7 @@ if (( ${#trash_dirs[@]} > 0 )); then
     mkdir -p -- "${trash_dirs[@]}" || abort quarantine_trash_mkdir_failed
 fi
 check_stat_batch dir_paths dir_ids || abort quarantine_directory_inode_mismatch
+check_owner "$item" || abort worktree_ownership_changed
 chmod u+w -- "${dir_paths[@]}" || abort quarantine_remove_chmod_failed
 entry_paths=(); entry_ids=(); entry_targets=()
 for i in "${entries[@]}"; do
@@ -1504,6 +1551,7 @@ if (( ${#entry_paths[@]} > 0 )); then
 fi
 check_stat_batch dir_paths dir_ids || abort quarantine_directory_inode_mismatch
 problem=$(rmdir -- "${dir_paths[@]}" 2>&1) || abort "quarantine_rmdir_failed: $problem"
+check_owner "$trash" || abort worktree_ownership_changed
 mkdir -- "$vault/.mage-committed" || abort quarantine_commit_failed
 purge_trash "$trash" || fail quarantine_trash_purge_failed
 rmdir -- "$vault/.mage-committed" "$vault" || fail quarantine_vault_remove_failed
@@ -1511,21 +1559,24 @@ __MAGE_VAULT_RM__
 "#
 }
 
+fn rf_cleanup_recovery_notes(vault: str, item: str) -> str needs { fs } {
+    let mut note = ""
+    let backup = f"{vault}.recovery"
+    if rf_path_present(backup) { note = f" [preserved recovery_directory={backup}] (conflicting old copies)" }
+    if rf_path_present(vault) {
+        note += f" [preserved recovery_directory={vault}]"
+        for name in fs_list_dir(vault).unwrap_or([]) {
+            if name.starts_with(".mage-trash.") { note += f" [preserved recovery_directory={vault}/{name}]" }
+        }
+    }
+    if rf_path_present(item) { note += f" [preserved recovery_directory={item}]" }
+    return note.trim()
+}
+
 fn rf_recover_cleanup_vault(cwd: str, vault: str, item: str, dest: str) -> Result<void, str> needs { exec } {
     let env_map: Map<str, str> = {}
-    let (rc, out, err) = exec_run_ex("sh", ["-c", rf_remove_in_vault_script(), "sh", vault, item, "", "recover"], cwd, env_map, "", 1000)?
+    let (rc, out, err) = exec_run_ex("sh", ["-c", rf_remove_in_vault_script(), "sh", vault, item, "", "recover", dest], cwd, env_map, "", 5000)?
     if rc != 0 { return Err(f"restoring cleanup vault {vault} failed: {rf_clip((out + err).trim(), 300)}") }
-    let script = r#"
-[ -d "$1" ] && [ ! -L "$1" ] || exit 0
-if [ -e "$2" ] || [ -L "$2" ]; then
-    [ -d "$2" ] && [ ! -L "$2" ] && chmod u+rx -- "$2" &&
-        find "$2" -type d -exec chmod u+w -- {} + && find "$2" -type f -exec chmod u+w -- {} + || exit 1
-    mv --no-copy --update=none-fail -T -- "$2" "$3" || exit 1
-fi
-rmdir -- "$1"
-"#
-    let (move_rc, _, move_err) = exec_run_ex("sh", ["-c", script, "sh", vault, item, dest], cwd, env_map, "", 1000)?
-    if move_rc != 0 { return Err(f"restoring cleanup vault {vault} failed: {rf_clip(move_err.trim(), 300)}") }
     return Ok()
 }
 
@@ -1584,9 +1635,15 @@ priv fn rf_cleanup_worktree(repo: str, wp: str, branch: str, q: str, budget: i64
         let path = if rf_path_present(q) { q } else if rf_path_present(wp) { wp } else { "" }
         return Ok((path, "hard_timeout during worktree cleanup"))
     }
+    let token = f"mage cleanup {rand_u64()}"
+    let vars: Map<str, str> = {}
+    let admin = match exec_run_ex("sh", ["-c", rf_worktree_owner_script(), "sh", wp, wp, branch, ""], repo, vars, "", min(budget, 500)) {
+        Ok(t) => { if t.0 != 0 { return Ok((wp, t.1)) }; t.1 }
+        Err(e) => return Ok((wp, e))
+    }
     let verify_batch = "expected=; n=$#; while [ \"$n\" -gt 0 ]; do [ \"$n\" -ge 3 ] || exit 1; mode=$1; oid=$2; p=./$3; shift 3; n=$((n - 3)); case $mode in 100644|100755) [ -f \"$p\" ] && [ ! -L \"$p\" ] || exit 1; set -- \"$@\" \"$p\"; expected=\"$expected\n$oid\";; 120000) [ -L \"$p\" ] || exit 1; actual=$(readlink -n -- \"$p\" | git hash-object --stdin) || exit 1; [ \"$actual\" = \"$oid\" ] || exit 1;; *) exit 1;; esac; done; [ \"$#\" -eq 0 ] && exit 0; actual=$(git hash-object --no-filters -- \"$@\") && [ \"$actual\" = \"${expected#?}\" ]"
     let script = r#"
-wp=$1; q=$2; branch=$3; verify=$4; open_scan=$5; vault=$6; item=$7; stage=$8; remove_in_vault=$9; verify_owner=${10}
+wp=$1; q=$2; branch=$3; verify=$4; open_scan=$5; vault=$6; item=$7; stage=$8; remove_in_vault=$9; verify_owner=${10}; admin=${11}; token=${12}
 present() { [ -e "$1" ] || [ -L "$1" ]; }
 restore() {
   reason=$1
@@ -1609,8 +1666,8 @@ check_status() {
 }
 if present "$q" || present "$vault"; then restore existing_quarantine; fi
 if [ -n "$wp" ] && present "$wp"; then
-  admin=$(sh -c "$verify_owner" sh "$wp" "$wp" "$branch" '') || restore "${admin:-worktree_ownership_check_failed}"
-  [ ! -e "$admin/locked" ] || restore worktree_already_locked
+  git worktree lock --reason "$token" -- "$wp" || restore worktree_already_locked
+  sh -c "$verify_owner" sh "$wp" "$wp" "$branch" "$admin" "$token" >/dev/null || restore worktree_ownership_changed
   mv --no-copy -nT -- "$wp" "$q" || restore quarantine_rename_failed
   present "$wp" && restore quarantine_rename_failed
   moved=yes
@@ -1626,10 +1683,11 @@ if [ -n "$wp" ] && present "$wp"; then
   (cd -- "$q" && { git ls-tree -r -z --format='%(objectmode)%x00%(objectname)%x00%(path)' HEAD || printf 'invalid\0invalid\0invalid\0'; } | xargs -0 -r -n 300 -x sh -c "$verify" sh) || restore modified_tracked_file_detected
   check_status
   problem=$(sh -c "$stage" sh "$q" "$vault" "$item") || restore "${problem:-quarantine_remove_rename_failed}"
-  problem=$(sh -c "$verify_owner" sh "$item" "$wp" "$branch" "$admin") || restore "${problem:-worktree_ownership_check_failed}"
-  problem=$(sh -c "$remove_in_vault" sh "$vault" "$item" "$open_scan") || restore "${problem:-quarantine_remove_failed}"
+  problem=$(sh -c "$remove_in_vault" sh "$vault" "$item" "$open_scan" remove "$verify_owner" "$wp" "$branch" "$admin" "$token") || restore "${problem:-quarantine_remove_failed}"
 fi
 if [ -n "$wp" ] && present "$wp"; then restore worktree_path_reappeared; fi
+[ -f "$admin/locked" ] && [ ! -L "$admin/locked" ] && printf '%s\n' "$token" | cmp -s -- "$admin/locked" - &&
+  git worktree unlock -- "$wp" || restore worktree_lock_changed
 git worktree remove -- "$wp" || restore worktree_registration_remove_failed
 if [ -n "$branch" ]; then
   git show-ref --exists "refs/heads/$branch"
@@ -1644,7 +1702,7 @@ exit 0
     let env_map: Map<str, str> = {}
     let vault = rf_cleanup_vault_path(q)
     let item = f"{vault}/item_{rand_u64()}"
-    let args = ["-c", script, "sh", wp, q, branch, verify_batch, rf_open_paths_script(), vault, item, rf_stage_cleanup_vault_script(), rf_remove_in_vault_script(), rf_worktree_owner_script()]
+    let args = ["-c", script, "sh", wp, q, branch, verify_batch, rf_open_paths_script(), vault, item, rf_stage_cleanup_vault_script(), rf_remove_in_vault_script(), rf_worktree_owner_script(), admin, token]
     let outcome = exec_run_ex("sh", args, repo, env_map, "", budget)
     let mut reason = ""
     match outcome {
@@ -1665,14 +1723,21 @@ exit 0
             Ok(_) {}
             Err(e) { reason = f"{reason}; {e}" }
         }
-        if rf_path_present(item) { return Ok((item, reason)) }
+        let recovery = rf_cleanup_recovery_notes(vault, item)
+        if recovery != "" { reason = f"{reason}; {recovery}" }
     }
     if rf_path_present(q) {
         match rf_restore_file_writes(repo, q) {
-            Ok(_) {}
+            Ok(_) {
+                let _ = exec_run_ex("mv", ["--no-copy", "--update=none-fail", "-T", "--", q, wp], repo, env_map, "", 1000)
+            }
             Err(e) { reason = f"{reason}; {e}" }
         }
-        return Ok((q, reason))
+        if rf_path_present(q) { reason += f" [preserved recovery_directory={q}]" }
+    }
+    match rf_unlock_cleanup_worktree(repo, wp, admin, token) {
+        Ok(_) {}
+        Err(e) { reason = f"{reason}; {e}" }
     }
     if rf_path_present(wp) { return Ok((wp, reason)) }
     return Err(f"cleanup_failed: {reason}")

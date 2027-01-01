@@ -425,7 +425,8 @@ priv fn gemini_contents_json(messages: [CanonicalMessage]) -> str {
                     Some(mapped) => mapped
                     None => if cid != "" { cid } else { "tool" }
                 }
-                resp_parts.push(f"{{\"functionResponse\":{{\"name\":{json_escape(nm)},\"response\":{{\"content\":{json_escape(tm.content)}}}}}}}")
+                let id_field = if cid == "" { "" } else { f",\"id\":{json_escape(tm.tool_call_id)}" }
+                resp_parts.push(f"{{\"functionResponse\":{{\"name\":{json_escape(nm)}{id_field},\"response\":{{\"content\":{json_escape(tm.content)}}}}}}}")
                 i += 1
             }
             parts.push(f"{{\"role\":\"user\",\"parts\":{join_json_arr(resp_parts)}}}")
@@ -445,7 +446,8 @@ priv fn gemini_contents_json(messages: [CanonicalMessage]) -> str {
                     sb.push(",")
                 }
                 let args = if json_valid(tc.input_json) and tc.input_json.trim() != "" { tc.input_json } else { "{}" }
-                sb.push(f"{{\"functionCall\":{{\"name\":{json_escape(tc.name)},\"args\":{args}}}}}")
+                let id_field = if tc.id.trim() == "" { "" } else { f",\"id\":{json_escape(tc.id)}" }
+                sb.push(f"{{\"functionCall\":{{\"name\":{json_escape(tc.name)}{id_field},\"args\":{args}}}}}")
                 first = false
             }
             if first {
@@ -722,8 +724,9 @@ priv fn validate_responses_status(body: str, required: bool) -> Result<void, str
 }
 
 priv fn completed_responses_payload(envelope: str, event_name: str) -> Result<str, str> {
-    validate_adapter_envelope(envelope, "responses_event")?
     let kind = j_str_or(envelope, "type", "")
+    let terminal = kind == "response.completed" or event_name == "response.completed"
+    validate_adapter_envelope(envelope, if terminal { "responses_terminal" } else { "responses_event" })?
     let response = j_raw_or(envelope, "response", "").trim()
     if responses_error_event(kind) or responses_error_event(event_name) or responses_error_event(j_str_or(response, "type", "")) {
         return Err("adapters: responses error event")
@@ -732,6 +735,11 @@ priv fn completed_responses_payload(envelope: str, event_name: str) -> Result<st
         return Err("adapters: conflicting responses event types")
     }
     let event_kind = if kind != "" { kind } else { event_name }
+    if event_kind == "response.function_call_arguments.done" {
+        let _ = json_get_str(envelope, "arguments")?
+    } else if event_kind == "response.output_text.done" {
+        let _ = json_get_str(envelope, "text")?
+    }
     if event_kind == "response.output_item.done" or event_kind == "response.output_item.added" {
         let item = j_raw_or(envelope, "item", "").trim()
         if not item.starts_with("{") {
@@ -860,7 +868,7 @@ priv fn responses_item_record(item: str, id: str, index: i64, done: bool, final_
     }
     let args = responses_value(item, "arguments")
     let prefix = not complete and kind == "function_call" and args.starts_with("s:")
-    return Ok(ResponsesItem(id: id, index: index, kind: kind, call_id: j_str_or(item, "call_id", ""), name: responses_value(item, "name"), arguments: if complete or (kind == "function_call" and not prefix) { args } else { "" }, initial_arguments: if prefix { args[2..] } else { "" }, parts: parts, parts_complete: complete and (kind == "message" or kind == "output_text"), done_seen: done and not final_output, finalized: final_output))
+    return Ok(ResponsesItem(id: id, index: index, kind: kind, call_id: j_str_or(item, "call_id", ""), name: responses_value(item, "name"), arguments: if complete or (kind == "function_call" and not prefix) { args } else { "" }, initial_arguments: if prefix { args } else { "" }, parts: parts, parts_complete: complete and (kind == "message" or kind == "output_text"), done_seen: done and not final_output, finalized: final_output))
 }
 
 priv fn responses_merge_value(a: str, b: str, require_b: bool) -> Result<str, str> {
@@ -918,7 +926,7 @@ priv fn responses_merge_item(a: ResponsesItem, b: ResponsesItem) -> Result<Respo
         return Err("adapters: conflicting responses argument prefixes")
     }
     let initial_arguments = if a.initial_arguments.len() >= b.initial_arguments.len() { a.initial_arguments } else { b.initial_arguments }
-    if initial_arguments != "" and (arguments != "" or b.finalized) and not arguments.starts_with("s:" + initial_arguments) {
+    if initial_arguments != "" and (arguments != "" or b.finalized) and not arguments.starts_with(initial_arguments) {
         return Err("adapters: conflicting responses argument prefix")
     }
     let parts = responses_merge_parts(a, b)?
@@ -1151,8 +1159,8 @@ priv fn responses_sse_payload(payload: str, event_name: str, completed: bool, mu
         return Err("adapters: responses stream contains a refusal")
     }
     if payload == "" {
-        if event_name == "response.completed" {
-            return Err("adapters: response.completed missing response payload")
+        if ["response.completed", "response.function_call_arguments.done", "response.output_text.done"].contains(event_name) {
+            return Err("adapters: responses terminal event missing payload")
         }
         return Ok("")
     }
@@ -1279,10 +1287,8 @@ priv fn parse_responses_output(provider_name: str, model: str, body: str, elapse
         } else if kind == "function_call" {
             let id = effective_tool_call_id(it, calls.len())
             let nm = j_str_or(it, "name", "")
-            let args = match json_get_str(it, "arguments") {
-                Ok(s) => s
-                Err(_) => j_raw_or(it, "arguments", "{}")
-            }
+            let raw = json_get_raw(it, "arguments")?
+            let args = if raw.starts_with("\"") { json_parse_str(raw)? } else { raw }
             calls.push(ToolCall(id: id, name: nm, input_json: args))
         } else if kind == "output_text" {
             let t = j_str_or(it, "text", "")
@@ -1348,19 +1354,14 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
                         let id = effective_tool_call_id(tc, i)
                         let fn_obj = j_raw_or(tc, "function", "{}")
                         let nm = j_str_or(fn_obj, "name", "")
-                        let args = match json_get_str(fn_obj, "arguments") {
-                            Ok(s) => s
-                            Err(_) => j_raw_or(fn_obj, "arguments", "{}")
+                        let raw = json_get_raw(fn_obj, "arguments")?
+                        let args = if raw.starts_with("\"") { json_parse_str(raw)? } else { raw }
+                        if args.trim().starts_with("{") and not json_valid(args) {
+                            truncated_tc = true
+                            truncated_nm = nm
+                            break
                         }
-                        if nm != "" {
-                            let eff_args = if args.trim() != "" { args } else { "{}" }
-                            if not json_valid(eff_args) {
-                                truncated_tc = true
-                                truncated_nm = nm
-                                break
-                            }
-                            calls.push(ToolCall(id: id, name: nm, input_json: eff_args))
-                        }
+                        calls.push(ToolCall(id: id, name: nm, input_json: args))
                         i += 1
                     }
                 }
@@ -1445,10 +1446,7 @@ priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapse
         } else if kind == "tool_use" {
             let id = effective_tool_call_id(blk, calls.len())
             let nm = j_str_or(blk, "name", "")
-            let input_json = match json_get_raw(blk, "input") {
-                Ok(r) => r
-                Err(_) => "{}"
-            }
+            let input_json = json_get_raw(blk, "input")?
             if nm != "" {
                 calls.push(ToolCall(id: id, name: nm, input_json: input_json))
             }
@@ -1477,15 +1475,29 @@ priv fn parse_anthropic_result(provider_name: str, model: str, body: str, elapse
     ))
 }
 
-priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
-    let feedback = j_raw_or(body, "promptFeedback", "{}")
+priv fn validate_gemini_feedback(feedback: str) -> Result<void, str> {
+    if feedback == "null" { return Ok() }
+    if not feedback.starts_with("{") { return Err("adapters: invalid gemini promptFeedback") }
     let block = j_raw_or(feedback, "blockReason", "null")
     if block != "null" {
         let reason = json_parse_str(block)?.trim().to_upper()
-        if reason != "" and reason != "BLOCK_REASON_UNSPECIFIED" {
-            return Err("adapters: gemini prompt blocked")
-        }
+        if reason != "" and reason != "BLOCK_REASON_UNSPECIFIED" { return Err("adapters: gemini prompt blocked") }
     }
+    return Ok()
+}
+
+priv fn gemini_finish_reason(candidate: str) -> Result<str, str> {
+    if not candidate.starts_with("{") { return Err("adapters: invalid gemini candidate") }
+    let raw = j_raw_or(candidate, "finishReason", "null")
+    if raw == "null" { return Ok("stop") }
+    let reason = json_parse_str(raw)?.trim().to_upper()
+    if reason == "STOP" { return Ok("stop") }
+    if reason == "MAX_TOKENS" { return Ok("length") }
+    return Err(f"adapters: invalid gemini finishReason: {reason}")
+}
+
+priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
+    validate_gemini_feedback(j_raw_or(body, "promptFeedback", "null"))?
     let cands = match json_array_items(j_raw_or(body, "candidates", "[]")) {
         Ok(v) => v
         Err(_) => return Err("adapters: gemini candidates is not an array")
@@ -1495,8 +1507,11 @@ priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_m
     let mut stop_reason = "stop"
     if cands.len() > 0 {
         let c0 = cands[0]
-        let fr = j_str_or(c0, "finishReason", "STOP")
-        stop_reason = if fr == "STOP" { "stop" } else if fr == "MAX_TOKENS" { "length" } else { fr.to_lower() }
+        for candidate in cands {
+            let reason = gemini_finish_reason(candidate)?
+            if cands.len() > 1 and reason == "length" { return Err("adapters: incomplete gemini candidate") }
+        }
+        stop_reason = gemini_finish_reason(c0)?
         let content = j_raw_or(c0, "content", "{}")
         match json_array_items(j_raw_or(content, "parts", "[]")) {
             Ok(parts) {
@@ -1513,7 +1528,7 @@ priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_m
                     match json_get_raw(p, "functionCall") {
                         Ok(fc) {
                             let nm = j_str_or(fc, "name", "")
-                            let args = j_raw_or(fc, "args", "{}")
+                            let args = json_get_raw(fc, "args")?
                             let id = j_str_or(fc, "id", "")
                             calls.push(ToolCall(id: if id == "" { f"call_{i}" } else { id }, name: nm, input_json: args))
                         }
@@ -1906,8 +1921,9 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
     let codex = policy == "codex" or policy == "codex_progress"
     let cli = policy == "cli"
     let responses_output = policy == "responses_output"
-    let responses_event = policy == "responses_event"
-    let allow_progress = (policy == "codex_progress" and wrapper and depth <= 1) or responses_event
+    let responses_terminal = policy == "responses_terminal"
+    let responses_event = policy == "responses_event" or responses_terminal
+    let allow_progress = (policy == "codex_progress" and wrapper and depth <= 1) or (responses_event and not responses_terminal)
     let mut seen: [str] = []
     let mut open_blocks: Map<i64, str> = {}
     let mut completed_blocks: Map<i64, bool> = {}
@@ -1978,13 +1994,18 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         if cli and key == "choices" {
             let choices = json_array_items(token)?
             validate_chat_choices(choices, false)?
-            for choice in choices {
-                if provider_failure_event(j_str_or(choice, "finish_reason", "")) { return Err("adapters: cli_bridge incomplete chat choice") }
-            }
         }
-        if cli and key == "stop_reason" {
-            let reason = provider_stop_reason(body[start..envelope_json_end(body, start)], key, "", true)?
-            if provider_failure_event(reason) { return Err("adapters: cli_bridge incomplete Anthropic message") }
+        if cli and (key == "stop_reason" or key == "finish_reason") {
+            let reason = provider_stop_reason(obj, key, "", key == "stop_reason")?
+            if provider_failure_event(reason) { return Err("adapters: cli_bridge incomplete provider response") }
+        }
+        if cli and key == "promptFeedback" { validate_gemini_feedback(token)? }
+        if cli and key == "finishReason" and context == "gemini_candidate" and gemini_finish_reason(obj)? == "length" {
+            return Err("adapters: cli_bridge incomplete Gemini candidate")
+        }
+        if cli and key == "arguments" and (kind == "function_call" or context == "chat_function") {
+            let args = if token.starts_with("\"") { json_parse_str(token)? } else { token }
+            if not tool_arguments_are_object(args) { return Err("adapters: cli_bridge tool arguments must be a JSON object") }
         }
         if cli and key == "response" { response_payload = token }
         if cli and (key == "text" or key == "result" or key == "summary") and json_parse_str(token).unwrap_or("").trim() != "" {
@@ -2024,7 +2045,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
                 if policy == "provider" and blocked_adapter_event(kind) {
                     return Err("adapters: json envelope contains an error")
                 }
-                if (responses_output or responses_event) and (adapter_failure_event(kind) or (responses_output and blocked_adapter_event(kind)) or (responses_refusal_event(kind) and not (responses_event and depth == 0 and raw_kind == kind))) {
+                if (responses_output or responses_event) and (adapter_failure_event(kind) or ((responses_output or responses_terminal) and blocked_adapter_event(kind)) or (responses_refusal_event(kind) and not (responses_event and depth == 0 and raw_kind == kind))) {
                     return Err("adapters: responses error or refusal record")
                 }
                 if codex and depth > 0 {

@@ -1764,3 +1764,17 @@ test "Legacy provider routes Responses JSON and SSE and rejects duplicate calls"
         }
     }
 }
+
+test "legacy stream accumulators do not release a valid sibling with bad tool input" {
+    let valid = r#"{"index":0,"id":"a","function":{"name":"write","arguments":"{}"}}"#
+    for bad in [r#", "#.trim() + r#""arguments":"[]""#, r#", "#.trim() + r#""arguments":"{""#, r#", "#.trim() + r#""arguments":null"#, ""] {
+        let second = r#"{"index":1,"id":"b","function":{"name":"write""# + bad + "}}"
+        let mut acc = openai_stream_acc_new()
+        let frame = r#"{"choices":[{"delta":{"tool_calls":["# + valid + "," + second + r#"]},"finish_reason":"tool_calls"}]}"#
+        let _ = openai_stream_acc_feed(mut acc, frame)?
+        match openai_stream_acc_finish(acc, 1, 1, 2) {
+            Ok(result) { assert result.stop_reason == "length" and result.tool_calls.len() == 0 }
+            Err(_) {}
+        }
+    }
+}
