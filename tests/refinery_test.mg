@@ -1011,13 +1011,20 @@ test "vault rmdir failure restores a late draft at its original path" with fs, e
     let name = "vault rmdir failure restores a late draft at its original path"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
         t_run_refinery_shim(name, "chmod", r#"
-case "$1:$3" in
-  u+w:/tmp/.mage_rm_*/item_*)
-    case ${3%/*} in */.mage_rm_*/item_*) exec "$MAGE_REFINERY_REAL_COMMAND" "$@";; esac
-    "$MAGE_REFINERY_REAL_COMMAND" "$@" || exit $?
-    printf 'saved from local editor\n' > "$3/draft.txt" || exit $?
-    exit 0;;
-esac
+if [ "$1" = u+w ]; then
+    root=
+    for arg do
+        case "$arg" in
+            /tmp/.mage_rm_*/item_*)
+                case ${arg%/*} in */.mage_rm_*/item_*) ;; *) root=$arg;; esac;;
+        esac
+    done
+    if [ -n "$root" ]; then
+        "$MAGE_REFINERY_REAL_COMMAND" "$@" || exit $?
+        printf 'saved from local editor\n' > "$root/draft.txt" || exit $?
+        exit 0
+    fi
+fi
 "#)?
     } else {
         let dir = f"/tmp/mage_test_rf_rmdir_late_{rand_u64()}"
