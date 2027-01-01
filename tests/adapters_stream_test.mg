@@ -885,3 +885,24 @@ test "Chat and Anthropic live streams reject incomplete records and contradictor
         assert call_provider_wire("anthropic_messages", anth + frame + response_data(anth_delta + "}}") + anth_end).is_err()
     }
 }
+
+test "Chat and Anthropic streams reject mixed Gemini markers and preserve named tool input" with net, fake_clock(4500), async {
+    let chat = response_data(r#"{"choices":[{"delta":{"tool_calls":[{"id":"c","function":{"name":"write","arguments":"{\"error\":\"tool data\",\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}"}}]}}]}"#)
+    let chat_end = response_data(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#) + response_data("[DONE]")
+    let anth = response_data(r#"{"type":"message_start","message":{"content":[]}}"#)
+    let input = r#"{"error":"tool data","candidates":[{"finishReason":"SAFETY","safetyRatings":[{"blocked":true}]}]}"#
+    let named = "event: content_block_start\n" + response_data(r#"{"index":0,"content_block":{"type":"tool_use","id":"c","name":"write","input":"# + input + "}}")
+    let typed = named.replace(r#"{"index":0"#, r#"{"type":"content_block_start","index":0"#)
+    let anth_end = response_data(r#"{"type":"content_block_stop","index":0}"#) + response_data(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#) + response_data(r#"{"type":"message_stop"}"#)
+    let clear = response_data(r#"{"records":[{"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"},"candidates":[{"finishReason":"STOP","safetyRatings":[{"blocked":false}]}]}]}"#)
+    assert call_provider_wire("openai_chat", chat + clear + chat_end)?.tool_calls[0].input_json.contains("tool data")
+    for start in [named, typed] {
+        assert call_provider_wire("anthropic_messages", anth + start + clear + anth_end)?.tool_calls[0].input_json == input
+        assert call_provider_wire("anthropic_messages", anth + start.replace(r#""name":"write""#, r#""name":"write","error":"provider failure""#) + anth_end).is_err()
+    }
+    for marker in [r#""promptFeedback":{"blockReason":"SAFETY"}"#, r#""safetyRatings":[{"blocked":true}]"#, r#""candidates":[{"finishReason":"MAX_TOKENS"}]"#, r#""candidates":[{"finishReason":"SAFETY"}]"#] {
+        let frame = response_data(r#"{"records":[{"response":{"# + marker + "}}]}")
+        assert call_provider_wire("openai_chat", chat + frame + chat_end).is_err()
+        assert call_provider_wire("anthropic_messages", anth + named + frame + anth_end).is_err()
+    }
+}

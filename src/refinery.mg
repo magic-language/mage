@@ -162,7 +162,7 @@ printf '%s' "$admin"
 
 fn rf_unlock_cleanup_worktree(repo: str, path: str, admin: str, token: str) -> Result<void, str> needs { exec } {
     let vars: Map<str, str> = {}
-    let script = "[ -f \"$2/locked\" ] && [ ! -L \"$2/locked\" ] && printf '%s\\n' \"$3\" | cmp -s -- \"$2/locked\" - || exit 0; [ ! -L \"$2/HEAD\" ] && chmod u+w -- \"$2\" \"$2/HEAD\" || exit 1; exec git worktree unlock -- \"$1\""
+    let script = "[ -f \"$2/locked\" ] && [ ! -L \"$2/locked\" ] && printf '%s\\n' \"$3\" | cmp -s -- \"$2/locked\" - || exit 0; exec git worktree unlock -- \"$1\""
     let (rc, _, err) = exec_run_ex("sh", ["-c", script, "sh", path, admin, token], repo, vars, "", 1000)?
     if rc != 0 { return Err(f"cleanup unlock failed: {err.trim()}") }
     return Ok()
@@ -925,7 +925,7 @@ priv fn rf_cleanup_parked_files(cwd: str, scratch: str, parked: str, paths: [str
         Ok(_) { return Ok() }
         Err(e) {
             if e != "quarantine_vault_create_failed" {
-                match rf_recover_cleanup_vault(cwd, vault, item, parked) {
+                match rf_recover_cleanup_vault(cwd, vault, item, parked, "") {
                     Ok(_) {}
                     Err(restore) { return Err(f"{e}; {restore}; check {item}") }
                 }
@@ -1466,6 +1466,17 @@ rollback_trash() {
 purge_trash() {
     chmod -R u+w -- "$1" && rm -rf -- "$1"
 }
+modes=$vault/.mage-admin-modes
+thaw_admin() {
+    local dir_mode head_mode
+    if ! present "$modes"; then return 0; fi
+    [[ -n $admin && -d $admin && ! -L $admin && -f $admin/HEAD && ! -L $admin/HEAD ]] || return 1
+    read -r dir_mode head_mode < "$modes" || return 1
+    [[ $dir_mode =~ ^[0-7]{1,4}$ && $head_mode =~ ^[0-7]{1,4}$ ]] || return 1
+    chmod "=$head_mode" -- "$admin/HEAD" &&
+        chmod "=$dir_mode" -- "$admin" &&
+        rm -f -- "$modes"
+}
 if [[ $action == recover ]]; then
     [[ -d $vault && ! -L $vault ]] || exit 0
     chmod 0700 -- "$vault" || fail quarantine_vault_unseal_failed
@@ -1483,7 +1494,6 @@ if [[ $action == recover ]]; then
             fi
         fi
     done
-    if [[ -d $vault/.mage-committed ]]; then rmdir -- "$vault/.mage-committed" || exit 1; fi
     if [[ -n $dest ]]; then
         if present "$item"; then
             [[ -d $item && ! -L $item ]] || fail quarantine_restore_mode_failed
@@ -1493,8 +1503,11 @@ if [[ $action == recover ]]; then
                 find "$dest" -type d ! -perm -u+w -exec chmod u+w -- {} + &&
                 find "$dest" -type f ! -perm -u+w -exec chmod u+w -- {} + || fail quarantine_restore_mode_failed
         fi
-        rmdir -- "$vault" || fail quarantine_vault_remove_failed
     fi
+    thaw_admin || fail worktree_admin_thaw_failed
+    rm -f -- "$modes.pending" || fail worktree_admin_modes_cleanup_failed
+    if [[ -d $vault/.mage-committed ]]; then rmdir -- "$vault/.mage-committed" || exit 1; fi
+    if [[ -n $dest ]]; then rmdir -- "$vault" || fail quarantine_vault_remove_failed; fi
     exit 0
 fi
 holder=$(bash -c "$scan" bash "$vault" "$$") || fail open_fd_check_failed
@@ -1533,14 +1546,13 @@ check_stat_batch() {
     done
 }
 trash=$(mktemp -d "${vault}/.mage-trash.XXXXXXXX") || fail quarantine_trash_create_failed
-admin_frozen=
-thaw_admin() {
-    [[ -z $admin_frozen ]] || chmod u+w -- "$admin" "$admin/HEAD"
-}
 abort() {
     local reason=$1
-    thaw_admin || reason="$reason; worktree_admin_thaw_failed"
-    rollback_trash "$trash" || reason="$reason; quarantine_rollback_incomplete: saved entries at $trash"
+    if rollback_trash "$trash"; then
+        thaw_admin || reason="$reason; worktree_admin_thaw_failed"
+    else
+        reason="$reason; quarantine_rollback_incomplete: saved entries at $trash"
+    fi
     fail "$reason"
 }
 dir_paths=(); dir_ids=(); trash_dirs=()
@@ -1589,14 +1601,17 @@ check_stat_batch dir_paths dir_ids || abort quarantine_directory_inode_mismatch
 problem=$(rmdir -- "${dir_paths[@]}" 2>&1) || abort "quarantine_rmdir_failed: $problem"
 if [[ -n $verify_owner && -n $admin ]]; then
     [[ -f $admin/HEAD && ! -L $admin/HEAD ]] || abort worktree_ownership_changed
-    admin_frozen=1
+    dir_mode=$(stat -c %a -- "$admin") || abort worktree_admin_mode_read_failed
+    head_mode=$(stat -c %a -- "$admin/HEAD") || abort worktree_admin_mode_read_failed
+    printf '%s %s\n' "$dir_mode" "$head_mode" > "$modes.pending" &&
+        mv --no-copy -T -- "$modes.pending" "$modes" || abort worktree_admin_mode_save_failed
     chmod a-w -- "$admin" "$admin/HEAD" || abort worktree_admin_freeze_failed
     ! present "$admin/HEAD.lock" || abort worktree_ownership_changed
 fi
 check_owner "$trash" || abort worktree_ownership_changed
 mkdir -- "$vault/.mage-committed" || abort quarantine_commit_failed
-thaw_admin || fail worktree_admin_thaw_failed
 purge_trash "$trash" || fail quarantine_trash_purge_failed
+thaw_admin || fail worktree_admin_thaw_failed
 rmdir -- "$vault/.mage-committed" "$vault" || fail quarantine_vault_remove_failed
 __MAGE_VAULT_RM__
 "#
@@ -1616,9 +1631,9 @@ fn rf_cleanup_recovery_notes(vault: str, item: str) -> str needs { fs } {
     return note.trim()
 }
 
-fn rf_recover_cleanup_vault(cwd: str, vault: str, item: str, dest: str) -> Result<void, str> needs { exec } {
+fn rf_recover_cleanup_vault(cwd: str, vault: str, item: str, dest: str, admin: str) -> Result<void, str> needs { exec } {
     let env_map: Map<str, str> = {}
-    let (rc, out, err) = exec_run_ex("sh", ["-c", rf_remove_in_vault_script(), "sh", vault, item, "", "recover", dest], cwd, env_map, "", 5000)?
+    let (rc, out, err) = exec_run_ex("sh", ["-c", rf_remove_in_vault_script(), "sh", vault, item, "", "recover", dest, "", "", admin], cwd, env_map, "", 5000)?
     if rc != 0 { return Err(f"restoring cleanup vault {vault} failed: {rf_clip((out + err).trim(), 300)}") }
     return Ok()
 }
@@ -1762,7 +1777,7 @@ exit 0
     }
     if reason != "quarantine_vault_create_failed" and rf_path_present(vault) {
         let dest = if rf_path_present(wp) { q } else { wp }
-        match rf_recover_cleanup_vault(repo, vault, item, dest) {
+        match rf_recover_cleanup_vault(repo, vault, item, dest, admin) {
             Ok(_) {}
             Err(e) { reason = f"{reason}; {e}" }
         }
@@ -1783,6 +1798,7 @@ exit 0
         Err(e) { reason = f"{reason}; {e}" }
     }
     if rf_path_present(wp) { return Ok((wp, reason)) }
+    if rf_path_present(admin) { reason += f" [stale worktree={wp}]" }
     return Err(f"cleanup_failed: {reason}")
 }
 
@@ -1791,7 +1807,7 @@ priv fn rf_cleanup_integration(iw: IntegrationWorktree, budget: i64) -> Result<s
     if not rf_path_present(wp) { return Ok("") }
     let registration = worktree_registration(iw.repo_dir, wp, iw.temp_branch)
     if registration == "inconclusive" { return Ok(unverified_worktree_note("integration_worktree", wp)) }
-    if registration != "match" { return Ok("cleanup skipped: worktree path and branch do not match registration") }
+    if registration != "match" { return Ok(f"[preserved integration_worktree={wp}] cleanup skipped: worktree path and branch do not match registration") }
     let parts = iw.temp_branch.split("/")
     let q = f"{wp}.cleanup_{parts[parts.len() - 1]}"
     let (path, reason) = rf_cleanup_worktree(iw.repo_dir, wp, iw.temp_branch, q, budget)?

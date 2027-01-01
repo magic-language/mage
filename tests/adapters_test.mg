@@ -1253,7 +1253,7 @@ test "provider JSON rejects invalid second tool inputs without releasing the fir
 }
 
 test "nested provider termination markers block native and wrapped output while tool arguments stay opaque" {
-    let opaque = r#"{"error":"tool data","incomplete_details":true,"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"finishReason":"MAX_TOKENS","safetyRatings":[{"blocked":true}]}]}"#
+    let opaque = r#"{"error":"tool data","status":"failed","ok":false,"type":"response.incomplete","incomplete_details":true,"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"finishReason":"MAX_TOKENS","safetyRatings":[{"blocked":true}]}]}"#
     let gemini = r#""candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"write","args":"# + opaque + "}}]}}]"
     let chat = r#""choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"c","function":{"name":"write","arguments":"# + opaque + "}}]}}]"
     let anth = r#""stop_reason":"tool_use","content":[{"type":"tool_use","call_id":"c","name":"write","input":"# + opaque + "}]"
@@ -1266,10 +1266,19 @@ test "nested provider termination markers block native and wrapped output while 
         }
     }
     let clean = r#""records":[{"incomplete_details":null,"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"},"candidates":[{"safetyRatings":[{"blocked":false}]}]}]"#
+    for protocol in ["openai_chat", "anthropic_messages"] {
+        let output = if protocol == "openai_chat" { chat } else { anth }
+        assert parse_adapter_response_body(protocol, "test", "model", "{" + output + "," + clean + "}", 100)?.tool_calls[0].input_json == opaque
+    }
     assert parse_adapter_response_body("gemini", "test", "model", "{" + gemini + "," + clean + "}", 100)?.tool_calls.len() == 1
     assert parse_adapter_response_body("cli_bridge", "codex", "model", codex_start + r#"{"type":"turn.completed","# + clean + "}", 100)?.assistant_text == "ok"
     for marker in [r#""incomplete_details":{}"#, r#""promptFeedback":{"blockReason":"SAFETY"}"#, r#""promptFeedback":{"blockReason":""}"#, r#""candidates":[{"finishReason":"STOP","safetyRatings":[{"blocked":true}]}]"#, r#""candidates":[{"finishReason":"MAX_TOKENS"}]"#, r#""candidates":[{"finishReason":"SAFETY"}]"#, r#""candidates":[{"finishReason":"RECITATION"}]"#, r#""candidates":[{"finishReason":"BLOCKLIST"}]"#, r#""candidates":[{"finishReason":"PROHIBITED_CONTENT"}]"#, r#""candidates":[{"finishReason":"SPII"}]"#] {
         let nested = r#""records":[{"response":{"# + marker + "}}]"
+        for protocol in ["openai_chat", "anthropic_messages"] {
+            let output = if protocol == "openai_chat" { chat } else { anth }
+            assert parse_adapter_response_body(protocol, "test", "model", "{" + output + "," + marker + "}", 100).is_err()
+            assert parse_adapter_response_body(protocol, "test", "model", "{" + output + "," + nested + "}", 100).is_err()
+        }
         assert parse_adapter_response_body("gemini", "test", "model", "{" + gemini + "," + nested + "}", 100).is_err()
         assert parse_adapter_response_body("cli_bridge", "codex", "model", codex_start + r#"{"type":"turn.completed","# + nested + "}", 100).is_err()
         for provider in ["generic", "agy", "claude", "gemini"] {
@@ -1277,4 +1286,16 @@ test "nested provider termination markers block native and wrapped output while 
             assert parse_adapter_response_body("cli_bridge", provider, "model", r#"{"output":{"# + chat + "}," + clean + "}", 100)?.tool_calls.len() == 1
         }
     }
+}
+
+test "native Gemini rejects contradictory failure signals at every envelope level" {
+    let call = r#""candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"write","args":{"status":"incomplete","type":"response.incomplete","success":false,"error":"tool data"}}}]}}]"#
+    for marker in [r#""status":"incomplete""#, r#""status":"failed""#, r#""type":"response.incomplete""#, r#""is_error":true"#, r#""ok":false"#, r#""success":false"#, r#""error":{}"#] {
+        assert parse_adapter_response_body("gemini", "test", "model", "{" + call + "," + marker + "}", 100).is_err()
+        assert parse_adapter_response_body("gemini", "test", "model", "{" + call + r#","records":[{"response":{"# + marker + "}}]}", 100).is_err()
+    }
+    let clean = r#","status":"completed","type":"response.completed","error":null,"ok":true,"success":true}"#
+    let result = parse_adapter_response_body("gemini", "test", "model", "{" + call + clean, 100)?
+    assert result.tool_calls.len() == 1
+    assert result.tool_calls[0].input_json.contains(r#""type":"response.incomplete""#)
 }

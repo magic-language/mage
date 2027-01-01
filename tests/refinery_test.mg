@@ -1389,7 +1389,7 @@ esac
         let (rc, out, _) = exec_run_ex("sh", ["-c", rf_remove_in_vault_script(), "sh", vault, item, rf_open_paths_script()], dir, vars, "", 3000)?
         assert rc != 0
         assert out == "open_fd_or_cwd"
-        rf_recover_cleanup_vault(dir, vault, item, f"{dir}/source")?
+        rf_recover_cleanup_vault(dir, vault, item, f"{dir}/source", "")?
         assert not fs_exists(vault)?
         assert fs_read_text(f"{dir}/source/data")? == "keep\n"
         let _ = t_shell("/tmp", "rm -rf -- \"$1\"", [dir])?
@@ -1679,4 +1679,75 @@ done
         let admin = tgit_ok(iw.worktree_path, ["rev-parse", "--absolute-git-dir"], 1000)?
         let _ = t_shell(iw.worktree_path, "test -w . && test -w \"$1\" && test -w \"$1/HEAD\" && test ! -e \"$1/locked\"", [admin])?
     }
+}
+
+test "worktree purge runs with frozen admin and abort restores exact modes" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "worktree purge runs with frozen admin and abort restores exact modes"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "chmod", r#"
+if [ -f .git/admin-probe ]; then
+    admin=$(cat .git/admin-probe)
+    case "$1" in
+        -R)
+            case "$(basename -- "$4")" in
+                .mage-trash.*)
+                    [ "$(stat -c %a -- "$admin")" = 555 ] || exit 1
+                    [ "$(stat -c %a -- "$admin/HEAD")" = 444 ] || exit 1
+                    printf '%s\n' "$4" > .git/purge-probe;;
+            esac;;
+        a-w)
+            if [ "$3" = "$admin" ] && [ -e .git/abort-freeze ]; then
+                "$MAGE_REFINERY_REAL_COMMAND" "$@" || exit 1
+                exit 1
+            fi;;
+        =775)
+            if [ "$3" = "$admin" ] && [ ! -e .git/abort-freeze ]; then
+                [ -s .git/purge-probe ] && [ ! -e "$(cat .git/purge-probe)" ] || exit 1
+                [ "$(stat -c %a -- "$admin/HEAD")" = 664 ] || exit 1
+                touch .git/thaw-probe
+            fi;;
+    esac
+fi
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_admin_modes_{rand_u64()}"
+        init_test_repo(dir)?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+        let iw = create_integration_worktree(dir, "master", "admin_modes")?
+        let path = iw.worktree_path
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [path])
+        let admin = tgit_ok(path, ["rev-parse", "--absolute-git-dir"], 1000)?
+        let _ = t_shell(dir, "chmod 0775 -- \"$1\" && chmod 0664 -- \"$1/HEAD\"", [admin])?
+        fs_write_text(f"{dir}/.git/admin-probe", admin)?
+        fs_write_text(f"{dir}/.git/abort-freeze", "yes")?
+        let note = cleanup_integration_worktree(iw)?
+        assert note.contains("worktree_admin_freeze_failed")
+        assert t_shell(dir, "stat -c %a -- \"$1\" \"$1/HEAD\"", [admin])? == "775\n664"
+        assert not fs_exists(f"{admin}/locked")?
+        assert fs_read_text(f"{path}/base.txt")? == "base\n"
+        let _ = t_shell(dir, "rm -- .git/abort-freeze", [])?
+        assert cleanup_integration_worktree(iw)? == ""
+        assert fs_exists(f"{dir}/.git/thaw-probe")?
+        assert not fs_exists(path)?
+    }
+}
+
+test "committed cleanup recovery purges trash and restores exact admin modes" with fs, exec, rand {
+    let dir = f"/tmp/mage_rf_recover_modes_{rand_u64()}"
+    let admin = f"{dir}/admin"
+    let vault = f"{dir}/vault"
+    let trash = f"{vault}/.mage-trash.fixture"
+    let dest = f"{dir}/checkout"
+    fs_mkdir_all(admin)?
+    defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+    fs_mkdir_all(trash)?
+    fs_mkdir_all(f"{vault}/.mage-committed")?
+    fs_write_text(f"{trash}/tracked.txt", "discard\n")?
+    fs_write_text(f"{admin}/HEAD", "ref: refs/heads/worker\n")?
+    fs_write_text(f"{vault}/.mage-admin-modes", "775 664\n")?
+    let _ = t_shell(dir, "chmod 0555 -- \"$1\" && chmod 0444 -- \"$1/HEAD\" && chmod 0300 -- \"$2\"", [admin, vault])?
+    rf_recover_cleanup_vault(dir, vault, f"{vault}/item_fixture", dest, admin)?
+    assert not fs_exists(vault)?
+    assert not fs_exists(dest)?
+    assert t_shell(dir, "stat -c %a -- \"$1\" \"$1/HEAD\"", [admin])? == "775\n664"
 }

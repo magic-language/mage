@@ -2622,8 +2622,12 @@ priv fn cleanup_deadline_hit(reason: str, deadline_ms: i64) -> bool needs { cloc
 priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> (str, str, bool) needs { fs, exec, clock, rand } {
     if not fs_exists(path).unwrap_or(false) { return ("", "", false) }
     let registration = worktree_registration(repo, path, branch)
-    if registration == "inconclusive" { return (unverified_worktree_note(if label == "integration_worktree" { label } else { "worktree" }, path), "", false) }
-    if registration != "match" { return ("cleanup skipped: worktree path and branch do not match registration", "", false) }
+    let path_label = if label == "integration_worktree" { label } else { "worktree" }
+    if registration == "inconclusive" { return (unverified_worktree_note(path_label, path), path, false) }
+    if registration != "match" {
+        let (note, preserved) = cleanup_preserved_result(path_label, path, "cleanup skipped: worktree path and branch do not match registration")
+        return (note, preserved, false)
+    }
     let timeout_note = "deadline expired during worktree cleanup"
     let admin = match worker_cleanup_command(repo, "sh", ["-c", rf_worktree_owner_script(), "sh", path, path, branch, ""], deadline_ms) {
         Ok(dir) => dir
@@ -2657,7 +2661,7 @@ priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: st
     }
     if reason != "" and reason != "quarantine_vault_create_failed" and fs_exists(vault).unwrap_or(false) {
         let dest = if fs_exists(path).unwrap_or(false) { q } else { path }
-        match rf_recover_cleanup_vault(repo, vault, item, dest) {
+        match rf_recover_cleanup_vault(repo, vault, item, dest, admin) {
             Ok(_) {}
             Err(e) { reason = append_report_note(reason, e) }
         }
@@ -2685,15 +2689,19 @@ priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: st
         Err(e) { reason = append_report_note(reason, e) }
     }
     if fs_exists(path).unwrap_or(false) {
-        let preserved_label = if worktree_registration(repo, path, branch) == "match" { label } else { "worktree" }
+        let preserved_label = if label == "integration_worktree" or worktree_registration(repo, path, branch) == "match" { label } else { "worktree" }
         return (cleanup_preserved_note(preserved_label, path, reason), path, timed_out)
     }
-    if reason != "" { return (reason, "", timed_out) }
+    if reason != "" {
+        let stale = if fs_exists(admin).unwrap_or(false) { f"[stale worktree={path}]" } else { "" }
+        return (append_report_note(reason, stale), "", timed_out)
+    }
     match worker_cleanup_command(repo, "git", ["worktree", "remove", "--", path], deadline_ms) {
         Err(e) {
             timed_out = cleanup_deadline_hit(e, deadline_ms)
             let detail = if timed_out { timeout_note } else { e }
-            return (f"cleanup retained branch={branch}: {detail}", "", timed_out)
+            let stale = if fs_exists(admin).unwrap_or(false) { f"[stale worktree={path}]" } else { "" }
+            return (append_report_note(f"cleanup retained branch={branch}: {detail}", stale), "", timed_out)
         }
         Ok(_) {}
     }
@@ -6133,11 +6141,20 @@ priv fn run_oracle_cmd(repo_dir: str, oracle_cmd: str, coord: Mutex<Coordinator>
     }
 }
 
-priv fn create_integration_worktree_before_deadline(repo_dir: str, base_branch: str, task_id: str, deadline_ms: i64) -> Result<IntegrationWorktree, str> needs { fs, exec, rand, clock } {
-    let (rc, out, err) = git_before_deadline(repo_dir, ["rev-parse", "--verify", f"refs/heads/{base_branch}"], 10000, deadline_ms)?
+struct IntegrationSetupFailure {
+    detail: str
+    recovery_note: str
+    preserved_worktree: str
+}
+
+priv fn create_integration_worktree_before_deadline(repo_dir: str, base_branch: str, task_id: str, deadline_ms: i64) -> Result<IntegrationWorktree, IntegrationSetupFailure> needs { fs, exec, rand, clock } {
+    let (rc, out, err) = match git_before_deadline(repo_dir, ["rev-parse", "--verify", f"refs/heads/{base_branch}"], 10000, deadline_ms) {
+        Ok(result) => result
+        Err(e) => return Err(IntegrationSetupFailure(detail: e, recovery_note: "", preserved_worktree: ""))
+    }
     let base_sha = out.trim()
     if rc != 0 or base_sha == "" {
-        return Err(f"refinery: cannot resolve base branch {base_branch}: {err.trim()}")
+        return Err(IntegrationSetupFailure(detail: f"refinery: cannot resolve base branch {base_branch}: {err.trim()}", recovery_note: "", preserved_worktree: ""))
     }
     let tag = rand_u64()
     let iw = IntegrationWorktree(
@@ -6147,13 +6164,19 @@ priv fn create_integration_worktree_before_deadline(repo_dir: str, base_branch: 
         base_branch: base_branch,
         base_sha: base_sha
     )
-    match rf_add_worktree(repo_dir, iw.worktree_path, iw.temp_branch, base_sha, deadline_ms) {
+    let detail = match rf_add_worktree(repo_dir, iw.worktree_path, iw.temp_branch, base_sha, deadline_ms) {
         Ok(added) {
             if added.0 == 0 { return Ok(iw) }
-            return Err(append_report_note(f"refinery: git worktree add failed: {added.2.trim()}", integration_setup_failure_note(repo_dir, iw.worktree_path, iw.temp_branch)))
+            f"refinery: git worktree add failed: {added.2.trim()}"
         }
-        Err(e) => return Err(append_report_note(e, integration_setup_failure_note(repo_dir, iw.worktree_path, iw.temp_branch)))
+        Err(e) => e
     }
+    let recovery_note = integration_setup_failure_note(repo_dir, iw.worktree_path, iw.temp_branch)
+    return Err(IntegrationSetupFailure(
+        detail: detail,
+        recovery_note: recovery_note,
+        preserved_worktree: if recovery_note != "" { iw.worktree_path } else { "" }
+    ))
 }
 
 priv fn promotion_marker_path(iw: IntegrationWorktree) -> Result<str, str> needs { fs } {
@@ -6178,6 +6201,7 @@ priv fn promotion_marker_path(iw: IntegrationWorktree) -> Result<str, str> needs
 
 struct PromotionFailure {
     detail: str
+    recovery_note: str
     timeout_phase: str
     completed: bool
     retain: bool
@@ -6185,7 +6209,7 @@ struct PromotionFailure {
 
 priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, deadline_ms: i64) -> Result<void, PromotionFailure> needs { fs, exec, clock, rand } {
     if deadline_expired(deadline_ms) {
-        return Err(PromotionFailure(detail: "hard_timeout before promotion", timeout_phase: "hard_timeout before promotion", completed: false, retain: false))
+        return Err(PromotionFailure(detail: "hard_timeout before promotion", timeout_phase: "hard_timeout before promotion", completed: false, retain: false, recovery_note: ""))
     }
     let mut e = ""
     let mut timed_out = false
@@ -6210,7 +6234,7 @@ priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, de
     }
     let uncertain = e.starts_with("promotion_uncertain:")
     if not (timed_out or uncertain) {
-        return Err(PromotionFailure(detail: e, timeout_phase: "", completed: false, retain: false))
+        return Err(PromotionFailure(detail: e, timeout_phase: "", completed: false, retain: false, recovery_note: ""))
     }
     let marker = promotion_marker_path(iw)
     let mut marker_state = "unknown"
@@ -6236,10 +6260,10 @@ priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, de
     let formatted = if phase != "" and not note.starts_with(phase) { append_report_note(phase, note) } else { note }
     let completed = checkout_verified and observed == "true" and marker_state == "absent"
     let retain = uncertain or marker_state != "absent" or (timed_out and observed == "true")
-    return Err(PromotionFailure(detail: formatted, timeout_phase: phase, completed: completed, retain: retain))
+    return Err(PromotionFailure(detail: formatted, timeout_phase: phase, completed: completed, retain: retain, recovery_note: f"[ref_advanced={observed} checkout_verified={checkout_verified}] [uncertain_marker={marker_state}]"))
 }
 
-priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> Result<(str, str, i64, str, bool), str> needs { fs, exec, clock, rand } {
+priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> Result<(str, str, i64, str, bool, str), str> needs { fs, exec, clock, rand } {
     let wp = iw.worktree_path
     let (m_rc, m_out, m_err) = git_before_deadline(wp, ["-c", "user.name=mage", "-c", "user.email=mage@local", "merge", "--no-ff", "--no-edit", branch], 30000, deadline_ms)?
     if m_rc != 0 {
@@ -6247,11 +6271,11 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
         let conflicts = if c_rc == 0 { max(1, c_out.trim().lines().len()) } else { 1 }
         let (a_rc, _, a_err) = git_before_deadline(wp, ["merge", "--abort"], 15000, deadline_ms)?
         let detail = if a_rc != 0 { f"; merge abort failed: {a_err.trim()}" } else { "" }
-        return Ok(("merge_conflict", f"merge_conflict: {m_out.trim()} {m_err.trim()}{detail}", conflicts, "", false))
+        return Ok(("merge_conflict", f"merge_conflict: {m_out.trim()} {m_err.trim()}{detail}", conflicts, "", false, ""))
     }
     let (h_rc, h_out, h_err) = git_before_deadline(wp, ["rev-parse", "HEAD"], 10000, deadline_ms)?
     let (t_rc, t_out, t_err) = git_before_deadline(wp, ["rev-parse", "HEAD^{tree}"], 10000, deadline_ms)?
-    if h_rc != 0 or t_rc != 0 { return Ok(("rev_parse", f"{h_err.trim()} {t_err.trim()}", 0, "", false)) }
+    if h_rc != 0 or t_rc != 0 { return Ok(("rev_parse", f"{h_err.trim()} {t_err.trim()}", 0, "", false, "")) }
     let sha = h_out.trim()
     let tree = t_out.trim()
     if verify_cmd.trim() != "" {
@@ -6264,30 +6288,30 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
                 if v.0 != 0 {
                     let detail = if v.2.trim() != "" { v.2.trim() } else { v.1.trim() }
                     let clipped = if detail.len() > 2000 { detail[..2000] } else { detail }
-                    return Ok(("verify_failed", f"verify_failed (rc={v.0}): {clipped}", 0, "", false))
+                    return Ok(("verify_failed", f"verify_failed (rc={v.0}): {clipped}", 0, "", false, ""))
                 }
             }
-            Err(e) => return Ok(("verify_failed", f"verify_failed: {e}", 0, "", false))
+            Err(e) => return Ok(("verify_failed", f"verify_failed: {e}", 0, "", false, ""))
         }
     }
     match check_integration_worktree_clean_deadline(wp, deadline_ms) {
         Ok(_) {}
-        Err(e) => return Ok(("dirty_after_verify", e, 0, "", false))
+        Err(e) => return Ok(("dirty_after_verify", e, 0, "", false, ""))
     }
     match verify_branch_owned_files_deadline(wp, iw.base_sha, sha, owned_files, deadline_ms) {
         Ok(_) {}
         Err(e) {
             if owned_files.len() != 0 or e.starts_with("hard_timeout") {
                 let phase = if e.starts_with("rename_ownership_violation") { "rename_ownership_violation" } else { "scope_violation" }
-                return Ok((phase, e, 0, "", false))
+                return Ok((phase, e, 0, "", false, ""))
             }
         }
     }
     match promote_before_deadline(iw, sha, tree, deadline_ms) {
-        Ok(_) => return Ok(("", "", 0, "", false))
+        Ok(_) => return Ok(("", "", 0, "", false, ""))
         Err(promotion) {
             let e = promotion.detail
-            if promotion.completed { return Ok(("", e, 0, promotion.timeout_phase, promotion.retain)) }
+            if promotion.completed { return Ok(("", e, 0, promotion.timeout_phase, promotion.retain, promotion.recovery_note)) }
             let phase = if promotion.timeout_phase != "" { "hard_timeout" } else if e.starts_with("dirty_after_verify") or e.starts_with("base_dirty") or e.starts_with("base_moved") or e.starts_with("symlink_escape") or e.starts_with("rename_ownership_violation") {
                 e.split(":")[0]
             } else if e.starts_with("promote_head_mismatch") or e.starts_with("promote_tree_mismatch") {
@@ -6295,33 +6319,67 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
             } else {
                 "base_advance"
             }
-            return Ok((phase, e, 0, promotion.timeout_phase, promotion.retain))
+            return Ok((phase, e, 0, promotion.timeout_phase, promotion.retain, promotion.recovery_note))
         }
     }
 }
 
-priv fn integration_finish(iw: IntegrationWorktree, retain: bool, deadline_ms: i64) -> (str, bool) needs { fs, exec, clock, rand } {
+priv fn integration_finish(iw: IntegrationWorktree, retain: bool, deadline_ms: i64) -> (str, str, bool) needs { fs, exec, clock, rand } {
     if retain {
-        return (if fs_exists(iw.worktree_path).unwrap_or(false) { cleanup_preserved_note("integration_worktree", iw.worktree_path, "") } else { "" }, false)
+        if fs_exists(iw.worktree_path).unwrap_or(false) {
+            return (cleanup_preserved_note("integration_worktree", iw.worktree_path, ""), iw.worktree_path, false)
+        }
+        return ("", "", false)
     }
-    let (note, _, timed_out) = cleanup_registered_worktree(iw.repo_dir, iw.worktree_path, iw.temp_branch, "integration_worktree", [], [], deadline_ms)
-    return (note, timed_out)
+    return cleanup_registered_worktree(iw.repo_dir, iw.worktree_path, iw.temp_branch, "integration_worktree", [], [], deadline_ms)
 }
 
-priv fn integrate_without_oracle_deadline(repo_dir: str, base_branch: str, branch: str, task_id: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> (str, str, i64, bool, bool, str) needs { fs, exec, clock, rand } {
+struct IsolatedIntegrationResult {
+    phase: str
+    detail: str
+    conflicts: i64
+    timed_out: bool
+    retain: bool
+    timeout_phase: str
+    recovery_notes: [str]
+    preserved_worktree: str
+}
+
+priv fn integrate_without_oracle_deadline(repo_dir: str, base_branch: str, branch: str, task_id: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> IsolatedIntegrationResult needs { fs, exec, clock, rand } {
     let iw = match create_integration_worktree_before_deadline(repo_dir, base_branch, sanitize_id(task_id), deadline_ms) {
         Ok(v) => v
-        Err(e) {
-            let timed_out = e.starts_with("hard_timeout") or deadline_expired(deadline_ms)
-            return (if timed_out { "hard_timeout" } else { "integration_worktree_error" }, e, 0, timed_out, false, "")
+        Err(failure) {
+            let timed_out = failure.detail.starts_with("hard_timeout") or deadline_expired(deadline_ms)
+            return IsolatedIntegrationResult(
+                phase: if timed_out { "hard_timeout" } else { "integration_worktree_error" },
+                detail: append_report_note(failure.detail, failure.recovery_note),
+                conflicts: 0,
+                timed_out: timed_out,
+                retain: false,
+                timeout_phase: "",
+                recovery_notes: if failure.recovery_note == "" { [] } else { [failure.recovery_note] },
+                preserved_worktree: failure.preserved_worktree
+            )
         }
     }
-    let (phase, detail, conflicts, timeout_phase, retain) = match integrate_before_deadline(iw, branch, verify_cmd, owned_files, deadline_ms) {
+    let (phase, detail, conflicts, timeout_phase, retain, promotion_note) = match integrate_before_deadline(iw, branch, verify_cmd, owned_files, deadline_ms) {
         Ok(v) => v
-        Err(e) => (if e.starts_with("hard_timeout") { "hard_timeout" } else { "isolated_refinery_error" }, e, 0, "", false)
+        Err(e) => (if e.starts_with("hard_timeout") { "hard_timeout" } else { "isolated_refinery_error" }, e, 0, "", false, "")
     }
-    let (cleanup_note, cleanup_timed_out) = integration_finish(iw, retain, deadline_ms)
-    return (phase, append_report_note(detail, cleanup_note), conflicts, cleanup_timed_out or phase == "hard_timeout" or timeout_phase != "", retain, timeout_phase)
+    let (cleanup_note, preserved_path, cleanup_timed_out) = integration_finish(iw, retain, deadline_ms)
+    let mut recovery_notes: [str] = []
+    if promotion_note != "" { recovery_notes.push(promotion_note) }
+    if cleanup_note != "" { recovery_notes.push(cleanup_note) }
+    return IsolatedIntegrationResult(
+        phase: phase,
+        detail: append_report_note(detail, cleanup_note),
+        conflicts: conflicts,
+        timed_out: cleanup_timed_out or phase == "hard_timeout" or timeout_phase != "",
+        retain: retain,
+        timeout_phase: timeout_phase,
+        recovery_notes: recovery_notes,
+        preserved_worktree: preserved_path
+    )
 }
 priv fn auto_detect_verify_cmd(repo_dir: str) -> str needs { fs, env } {
     let plan = discover_verify_plan(repo_dir, "")
@@ -6993,28 +7051,29 @@ priv fn team_worker_loop(
                     coord_release_build(coord)
                 }
                 merge_ms = iso_dur
-                let (iso_phase, iso_note, iso_conflicts, iso_timed_out, iso_retain, iso_timeout_phase) = iso_res
-                promotion_timeout_phase = iso_timeout_phase
-                merge_timed_out = merge_timed_out or iso_timed_out
-                retain_integration = retain_integration or iso_retain
-                if iso_phase == "" {
+                rep.preserved_worktree = iso_res.preserved_worktree
+                promotion_timeout_phase = iso_res.timeout_phase
+                merge_timed_out = merge_timed_out or iso_res.timed_out
+                retain_integration = retain_integration or iso_res.retain
+                if iso_res.phase == "" {
                     merge_ok = true
-                    rep.error_msg = append_report_note(rep.error_msg, iso_note)
+                    rep.error_msg = append_report_note(rep.error_msg, iso_res.detail)
                 } else {
-                    failure_phase = iso_phase
-                    rep.error_msg = iso_note
-                    conflicts = iso_conflicts
+                    failure_phase = iso_res.phase
+                    rep.error_msg = iso_res.detail
+                    conflicts = iso_res.conflicts
                 }
             } else {
                 let tm0 = now_ms()
                 let worktree_res = create_integration_worktree_before_deadline(repo_dir, base_branch, sanitize_id(task.id), merge_deadline_ms)
                 match worktree_res {
-                    Err(e) {
+                    Err(failure) {
                         merge_ms = max(now_ms() - tm0, 0)
-                        let timed_out = e.starts_with("hard_timeout") or deadline_expired(merge_deadline_ms)
+                        let timed_out = failure.detail.starts_with("hard_timeout") or deadline_expired(merge_deadline_ms)
                         merge_timed_out = merge_timed_out or timed_out
                         failure_phase = if timed_out { "hard_timeout" } else { "integration_worktree_error" }
-                        rep.error_msg = e
+                        rep.error_msg = append_report_note(failure.detail, failure.recovery_note)
+                        rep.preserved_worktree = failure.preserved_worktree
                     }
                     Ok(iw) {
                         let wp = iw.worktree_path
@@ -7209,7 +7268,8 @@ priv fn team_worker_loop(
                                 }
                             }
                         }
-                        let (fin_note, fin_timed_out) = integration_finish(iw, retain_integration, merge_deadline_ms)
+                        let (fin_note, integration_path, fin_timed_out) = integration_finish(iw, retain_integration, merge_deadline_ms)
+                        rep.preserved_worktree = integration_path
                         merge_timed_out = merge_timed_out or fin_timed_out
                         rep.error_msg = append_report_note(rep.error_msg, fin_note)
                     }
@@ -7218,7 +7278,7 @@ priv fn team_worker_loop(
         }
 
         let mut preserved_branch = ""
-        let mut preserved_worktree = ""
+        let mut preserved_worktree = rep.preserved_worktree
         if merge_ok {
             let cl_t0 = now_ms()
             let (cleanup_note, surviving_path, cleanup_timed_out) = if merge_timed_out or retain_integration {
@@ -7229,7 +7289,7 @@ priv fn team_worker_loop(
             merge_timed_out = merge_timed_out or cleanup_timed_out
             if cleanup_note != "" {
                 preserved_branch = branch
-                preserved_worktree = surviving_path
+                if surviving_path != "" { preserved_worktree = surviving_path }
                 rep.error_msg = append_report_note(rep.error_msg, cleanup_note)
             }
             let cl_t1 = now_ms()
@@ -8625,6 +8685,7 @@ struct DelegatePreparedTask {
 
 struct DelegateSubtaskOutcome {
     timed_out: bool
+    recovery_note: str
     task_id: str
     prepared: Option<DelegatePreparedTask>
     note: str
@@ -8633,24 +8694,8 @@ struct DelegateSubtaskOutcome {
     unknown_cost_turns: i64
 }
 
-priv fn append_recovery_notes(text: str, mut notes: [str]) {
-    for prefix in ["[ref_advanced=", "[uncertain_marker=", "[preserved ", "[unverified "] {
-        append_tagged_report_notes(text, prefix, mut notes)
-    }
-}
-
-priv fn append_tagged_report_notes(text: str, prefix: str, mut notes: [str]) {
-    let mut offset: i64 = 0
-    while offset < text.len() {
-        let start = text[offset..].find(prefix)
-        if start < 0 { break }
-        offset += start
-        let end = text[offset..].find("]")
-        if end < 0 { break }
-        let note = text[offset..offset + end + 1]
-        if not str_list_contains(notes, note) { notes.push(note) }
-        offset += end + 1
-    }
+priv fn add_recovery_note(note: str, mut notes: [str]) {
+    if note != "" and not str_list_contains(notes, note) { notes.push(note) }
 }
 
 struct DelegateExecSummary {
@@ -8705,7 +8750,7 @@ priv fn run_delegate_pool_worker(
         let held_permit = match permit {
             Ok(kind) => kind == 1
             Err(e) {
-                send(res_ch, DelegateSubtaskOutcome(timed_out: deadline_expired(parent_deadline_ms), task_id: spec_task_id, prepared: None, note: e, turns: 0, cost_micro_usd: 0, unknown_cost_turns: 0))
+                send(res_ch, DelegateSubtaskOutcome(recovery_note: "", timed_out: deadline_expired(parent_deadline_ms), task_id: spec_task_id, prepared: None, note: e, turns: 0, cost_micro_usd: 0, unknown_cost_turns: 0))
                 continue
             }
         }
@@ -8746,6 +8791,7 @@ priv fn run_delegate_pool_worker(
                 task_id: spec_task_id,
                 prepared: None,
                 note: append_report_note(failure, partial),
+                recovery_note: partial,
                 timed_out: add_timed_out or deadline_expired(parent_deadline_ms),
                 turns: 0,
                 cost_micro_usd: 0,
@@ -8862,13 +8908,15 @@ priv fn run_delegate_pool_worker(
                 }
             }
         }
-        if prepared.is_none() and fs_exists(wt_path).unwrap_or(false) {
-            note = append_report_note(note, cleanup_preserved_note(f"branch={branch} worktree", wt_path, ""))
-        }
+        let recovery_note = if prepared.is_none() and fs_exists(wt_path).unwrap_or(false) {
+            cleanup_preserved_note(f"branch={branch} worktree", wt_path, "")
+        } else { "" }
+        note = append_report_note(note, recovery_note)
         coord_release_worker_delegated(coord, held_permit)
         send(res_ch, DelegateSubtaskOutcome(
             task_id: spec_task_id,
             prepared: prepared,
+            recovery_note: recovery_note,
             note: note,
             timed_out: timed_out,
             turns: sub_turns,
@@ -8967,11 +9015,14 @@ fn execute_delegate_tool(
         let mut timeout_phase = ""
         let mut ok_merge = false
         let mut note = oc.note
+        add_recovery_note(oc.recovery_note, mut preserved_notes)
         match oc.prepared {
             None {}
             Some(prepared) {
                 let eff_deadline_ms = min_positive_deadline(prepared.deadline_ms, parent_deadline_ms)
-                let permit: Result<i64, str> = if deadline_expired(eff_deadline_ms) {
+                let permit: Result<i64, str> = if uncertain_promotion {
+                    Err("promotion_uncertain")
+                } else if deadline_expired(eff_deadline_ms) {
                     Err("hard_timeout")
                 } else {
                     coord_acquire_refinery_bounded(coord, deadline_timeout(300000, eff_deadline_ms))
@@ -8980,7 +9031,9 @@ fn execute_delegate_tool(
                 let mut retain_integration = false
                 match permit {
                     Err(e) {
-                        if deadline_expired(eff_deadline_ms) {
+                        if uncertain_promotion {
+                            note = "promotion_uncertain"
+                        } else if deadline_expired(eff_deadline_ms) {
                             note = "hard_timeout"
                             merge_timed_out = true
                         } else {
@@ -8992,17 +9045,18 @@ fn execute_delegate_tool(
                             note = "hard_timeout"
                             merge_timed_out = true
                         } else {
-                            let (iso_phase, iso_note, _, iso_timed_out, iso_retain, iso_timeout_phase) = integrate_without_oracle_deadline(repo_dir, base_branch, prepared.branch, oc.task_id, verify_cmd, prepared.owned_files, eff_deadline_ms)
-                            let expired = deadline_expired(eff_deadline_ms) or iso_timed_out
+                            let integration = integrate_without_oracle_deadline(repo_dir, base_branch, prepared.branch, oc.task_id, verify_cmd, prepared.owned_files, eff_deadline_ms)
+                            for recovery_note in integration.recovery_notes { add_recovery_note(recovery_note, mut preserved_notes) }
+                            let expired = deadline_expired(eff_deadline_ms) or integration.timed_out
                             merge_timed_out = expired
-                            retain_integration = iso_retain
-                            timeout_phase = iso_timeout_phase
-                            uncertain_promotion = uncertain_promotion or (iso_retain and iso_phase != "")
-                            ok_merge = iso_phase == ""
+                            retain_integration = integration.retain
+                            timeout_phase = integration.timeout_phase
+                            uncertain_promotion = uncertain_promotion or (integration.retain and integration.phase != "" and integration.timeout_phase == "")
+                            ok_merge = integration.phase == ""
                             if ok_merge {
-                                note = append_report_note(note, iso_note)
+                                note = append_report_note(note, integration.detail)
                             } else {
-                                note = iso_note
+                                note = integration.detail
                             }
                         }
                         coord_release_refinery(coord, ok_merge)
@@ -9012,8 +9066,11 @@ fn execute_delegate_tool(
                     let (cleanup_note, _, cleanup_timed_out) = cleanup_worker_worktree_result(repo_dir, prepared.worktree_path, prepared.branch, true, false, prepared.pre_existing_mage_files, prepared.runtime_files, eff_deadline_ms)
                     merge_timed_out = merge_timed_out or cleanup_timed_out
                     note = append_report_note(note, cleanup_note)
+                    add_recovery_note(cleanup_note, mut preserved_notes)
                 } else if fs_exists(prepared.worktree_path).unwrap_or(false) {
-                    note = append_report_note(note, cleanup_preserved_note(f"branch={prepared.branch} worktree", prepared.worktree_path, ""))
+                    let recovery_note = cleanup_preserved_note(f"branch={prepared.branch} worktree", prepared.worktree_path, "")
+                    note = append_report_note(note, recovery_note)
+                    add_recovery_note(recovery_note, mut preserved_notes)
                 }
                 if merge_timed_out or deadline_expired(eff_deadline_ms) {
                     if timeout_phase == "" {
@@ -9025,11 +9082,10 @@ fn execute_delegate_tool(
             }
         }
         if ok_merge { merged += 1 }
-        if timeout_phase != "" and not str_list_contains(preserved_notes, timeout_phase) { preserved_notes.push(timeout_phase) }
+        add_recovery_note(timeout_phase, mut preserved_notes)
         total_turns += oc.turns
         total_cost += oc.cost_micro_usd
         total_unk += oc.unknown_cost_turns
-        append_recovery_notes(note, mut preserved_notes)
         sb.push(f"\n- {oc.task_id}: merged={ok_merge} {note}")
     }
     remove_empty_worktree_root(wt_root, parent_deadline_ms)
@@ -10015,13 +10071,16 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                             check_ms: 0,
                             check_queue_wait_ms: 0
                         ))
-                        if ds.timed_out or ds.promotion_uncertain {
+                        if ds.promotion_uncertain {
+                            status = "promotion_uncertain"
+                            break
+                        }
+                        if ds.timed_out {
                             hard_expired_in_batch = true
                             break
                         }
                     }
                     Err(e) {
-                        append_recovery_notes(e, mut preserved_notes)
                         outcomes.push(ToolExecOutcome(
                         ok: false,
                         output: e,
@@ -10078,6 +10137,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
             }
             ci += 1
         }
+        if status == "promotion_uncertain" { break }
         if hard_expired_in_batch or deadline_expired(hard_deadline_ms) {
             let _ = trace_flush(trace_handle)
             status = "hard_timeout"
@@ -11000,12 +11060,20 @@ fn execute_session_prompt_ex(
     let trace_failed = final_flush_rc < 0
     let delegated_incomplete = rr.delegated_tasks_total > 0 and rr.delegated_tasks_merged < rr.delegated_tasks_total
     let outcome = map_run_status_to_outcome(rr.status, verify_blocked or review_rejected or delegated_incomplete or trace_failed)
-    let base_summary = if rr.submission.trim() != "" { rr.submission.trim() } else { rr.status }
+    let mut base_summary = if rr.submission.trim() != "" { rr.submission.trim() } else { rr.status }
+    if base_summary == "hard_timeout" {
+        for note in rr.preserved_notes {
+            if note.starts_with("hard_timeout ") {
+                base_summary = note
+                break
+            }
+        }
+    }
     let del_note = if delegated_incomplete { f" [delegated_tasks_failed: merged={rr.delegated_tasks_merged}/{rr.delegated_tasks_total}]" } else { "" }
     let tr_note = if trace_failed { " [trace_flush_failed]" } else { "" }
     let mut summary_text = f"{base_summary}{review_note}{del_note}{tr_note}"
     for note in rr.preserved_notes {
-        summary_text = append_report_note(summary_text, note)
+        if note != base_summary { summary_text = append_report_note(summary_text, note) }
     }
     let total_tasks = if rr.delegated_tasks_total > 0 { rr.delegated_tasks_total } else { 1 }
     let total_merged = if rr.delegated_tasks_total > 0 {
@@ -11327,7 +11395,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.22 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.23 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11440,7 +11508,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.22 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.23 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

@@ -1795,3 +1795,15 @@ test "legacy Anthropic history replays tool use and result with matching canonic
         assert json_get_raw(content[1], "input")? == response.tool_calls[0].input_json
     }
 }
+
+test "Codex JSONL keeps MCP arguments opaque and rejects item envelope failures" {
+    let start = "{\"type\":\"turn.started\"}\n"
+    let finish = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"id\":\"i\",\"text\":\"finished\"}}\n{\"type\":\"turn.completed\"}\n"
+    for key in ["arguments", "input"] {
+        let item = r#"{"type":"item.completed","item":{"type":"mcp_tool_call","id":"tool1","server":"local","tool":"log","status":"completed","error":null,"# + "\"" + key + r#"":{"error":"tool data","ok":false,"status":"failed","type":"response.incomplete"}}}"# + "\n"
+        let parsed = parse_codex_jsonl_result("codex", "model", start + item + finish, 100)?
+        assert parsed.assistant_text == "finished" and parsed.tool_calls.len() == 0
+        assert parse_codex_jsonl_result("codex", "model", start + item.replace(r#""error":null"#, r#""error":"MCP failed""#) + finish, 100).is_err()
+        assert parse_codex_jsonl_result("codex", "model", start + item.replace("mcp_tool_call", "command_execution") + finish, 100).is_err()
+    }
+}

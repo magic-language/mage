@@ -1499,6 +1499,17 @@ priv fn gemini_finish_reason(candidate: str) -> Result<str, str> {
     return Err(f"adapters: invalid gemini finishReason: {reason}")
 }
 
+fn validate_gemini_marker(obj: str, key: str, token: str, context: str, allow_length: bool) -> Result<void, str> {
+    if key == "promptFeedback" { validate_gemini_feedback(token)? }
+    if key == "blocked" and context == "gemini_safety_rating" and token == "true" {
+        return Err("adapters: blocked Gemini safety rating")
+    }
+    if key == "finishReason" and context == "gemini_candidate" and gemini_finish_reason(obj)? == "length" and not allow_length {
+        return Err("adapters: incomplete Gemini candidate")
+    }
+    return Ok()
+}
+
 priv fn parse_gemini_result(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
     validate_gemini_feedback(j_raw_or(body, "promptFeedback", "null"))?
     let cands = match json_array_items(j_raw_or(body, "candidates", "[]")) {
@@ -1952,7 +1963,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         let record_entry = context == "cli_record_entry"
         let tools = key == "tools" and body.byte_at(pos) == 91 and ((responses_output and depth == 0) or (responses_event and depth <= 1) or (cli and (wrapper or context == "schema_record" or record_entry)))
         let block_delta = cli and (context == "cli_array_entry" or record_entry) and key == "delta" and kind == "content_block_delta"
-        let child_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" { if body.byte_at(pos) == 123 { "tool_definition" } else { "" } } else if first == 91 and cli and context == "schema_record" { "cli_record_entry" } else if first == 91 and cli and context == "" { "cli_array_entry" } else if key == "safetyRatings" { "gemini_safety_rating" } else if block_delta { "cli_block_delta" } else { provider_child_context(context, key, kind) }
+        let child_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" { if body.byte_at(pos) == 123 { "tool_definition" } else { "" } } else if first == 91 and cli and context == "schema_record" { "cli_record_entry" } else if first == 91 and cli and context == "" { "cli_array_entry" } else if codex and depth == 0 and key == "item" and kind.starts_with("item.") { "codex_item" } else if block_delta { "cli_block_delta" } else { provider_child_context(context, key, kind) }
         let tool_data = ["arguments", "input", "partial_json", "args"].contains(key) and provider_tool_data(obj, key, context, false)?
         let schema_context = if record_entry { "schema_record" } else { context }
         let opaque = (provider_schema_field(schema_context, key) and body.byte_at(pos) == 123) or tool_data
@@ -2004,13 +2015,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
             if provider_failure_event(reason) { return Err("adapters: cli_bridge incomplete provider response") }
         }
         if cli or codex or gemini {
-            if key == "promptFeedback" { validate_gemini_feedback(token)? }
-            if key == "blocked" and context == "gemini_safety_rating" and token == "true" {
-                return Err("adapters: blocked Gemini safety rating")
-            }
-            if key == "finishReason" and context == "gemini_candidate" and gemini_finish_reason(obj)? == "length" and not (gemini and depth == 2) {
-                return Err("adapters: incomplete Gemini candidate")
-            }
+            validate_gemini_marker(obj, key, token, context, gemini and depth == 2)?
         }
         if cli and key == "arguments" and (kind == "function_call" or context == "chat_function") {
             let args = if token.starts_with("\"") { json_parse_str(token)? } else { token }
@@ -2026,7 +2031,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         if (cli or codex) and key == "exit_code" and token != "null" and token.parse_i64().unwrap_or(-1) != 0 {
             return Err("adapters: non-zero or invalid exit code")
         }
-        if policy != "gemini" and key == "status" {
+        if key == "status" {
             let status = json_parse_str(token)?.trim().to_lower()
             if blocked_adapter_status(status, allow_progress) {
                 return Err("adapters: json envelope status indicates failure or non-completion")
@@ -2034,36 +2039,34 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
             if not terminal_adapter_status(status) { nonterminal_status = true }
             if status != "completed" and not (allow_progress and adapter_progress_status(status)) { noncompleted_status = true }
         }
-        if policy != "gemini" {
-            if (key == "is_error" and token == "true") or ((key == "ok" or key == "success") and token == "false") {
-                return Err("adapters: json envelope contains a failure flag")
+        if provider_failure_field(key, token) {
+            return Err("adapters: json envelope contains a failure flag")
+        }
+        if key == "type" or (cli and key == "object") {
+            let raw_kind = json_parse_str(token).unwrap_or("")
+            let kind = raw_kind.trim().to_lower()
+            if cli {
+                if blocked_cli_event(kind) or kind == "item.completed" or (kind == "turn.completed" and depth > 0) or (key == "type" and kind.starts_with("response.") and raw_kind != "response.completed") {
+                    return Err("adapters: cli_bridge nested error or non-completion event type")
+                }
+                if (cli_block_event(kind) and ((context != "cli_array_entry" and not record_entry) or kind != raw_kind or key != "type")) or (kind == "input_json_delta" and context != "cli_block_delta") {
+                    return Err("adapters: cli_bridge standalone streaming record")
+                }
+                if key == "type" and raw_kind == "response.completed" { response_completion = true }
+                if cli_wrapper(kind) { strict_status = true }
             }
-            if key == "type" or (cli and key == "object") {
-                let raw_kind = json_parse_str(token).unwrap_or("")
-                let kind = raw_kind.trim().to_lower()
-                if cli {
-                    if blocked_cli_event(kind) or kind == "item.completed" or (kind == "turn.completed" and depth > 0) or (key == "type" and kind.starts_with("response.") and raw_kind != "response.completed") {
-                        return Err("adapters: cli_bridge nested error or non-completion event type")
-                    }
-                    if (cli_block_event(kind) and ((context != "cli_array_entry" and not record_entry) or kind != raw_kind or key != "type")) or (kind == "input_json_delta" and context != "cli_block_delta") {
-                        return Err("adapters: cli_bridge standalone streaming record")
-                    }
-                    if key == "type" and raw_kind == "response.completed" { response_completion = true }
-                    if cli_wrapper(kind) { strict_status = true }
+            if (policy == "provider" or gemini) and blocked_adapter_event(kind) {
+                return Err("adapters: json envelope contains an error")
+            }
+            if (responses_output or responses_event) and (adapter_failure_event(kind) or ((responses_output or responses_terminal) and blocked_adapter_event(kind)) or (responses_refusal_event(kind) and not (responses_event and depth == 0 and raw_kind == kind))) {
+                return Err("adapters: responses error or refusal record")
+            }
+            if codex and depth > 0 {
+                if error_item_type(kind) {
+                    return Err("adapters: codex jsonl error item")
                 }
-                if policy == "provider" and blocked_adapter_event(kind) {
-                    return Err("adapters: json envelope contains an error")
-                }
-                if (responses_output or responses_event) and (adapter_failure_event(kind) or ((responses_output or responses_terminal) and blocked_adapter_event(kind)) or (responses_refusal_event(kind) and not (responses_event and depth == 0 and raw_kind == kind))) {
-                    return Err("adapters: responses error or refusal record")
-                }
-                if codex and depth > 0 {
-                    if error_item_type(kind) {
-                        return Err("adapters: codex jsonl error item")
-                    }
-                    if blocked_cli_event(kind) and not (allow_progress and codex_progress_event(kind)) {
-                        return Err("adapters: codex jsonl nested error or non-completion event type")
-                    }
+                if blocked_cli_event(kind) and not (allow_progress and codex_progress_event(kind)) {
+                    return Err("adapters: codex jsonl nested error or non-completion event type")
                 }
             }
         }

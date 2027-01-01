@@ -703,13 +703,14 @@ fn provider_tool_data(obj: str, key: str, context: str, streaming: bool) -> Resu
     let responses = key == "arguments" and kind == "function_call"
     let chat = key == "arguments" and context == "chat_function"
     let gemini = key == "args" and context == "gemini_call"
-    if not (anth or responses or chat or gemini) { return Ok(false) }
+    let mcp = context == "codex_item" and kind == "mcp_tool_call" and (key == "arguments" or key == "input")
+    if not (anth or responses or chat or gemini or mcp) { return Ok(false) }
     if raw != "null" and not raw.starts_with("{") and not ((chat or responses) and raw.starts_with("\"")) {
         return Err("provider: invalid tool argument payload")
     }
     let placed = (anth and context == "anthropic_block") or (responses and context == "responses_item") or chat or gemini
     let named = json_get_str(obj, "name").unwrap_or("").trim() != ""
-    return Ok(placed and (named or (chat and streaming)))
+    return Ok(mcp or (placed and (named or (chat and streaming))))
 }
 
 fn provider_schema_field(context: str, key: str) -> bool {
@@ -731,6 +732,7 @@ fn provider_child_context(context: str, key: str, kind: str) -> str {
     if key == "delta" and kind == "content_block_delta" { return "anthropic_delta" }
     if key == "delta" and kind == "message_delta" { return "anthropic_message_delta" }
     if key == "candidates" { return "gemini_candidate" }
+    if key == "safetyRatings" { return "gemini_safety_rating" }
     if key == "parts" and context == "gemini_content" { return "gemini_part" }
     if key == "functionCall" and context == "gemini_part" { return "gemini_call" }
     if key == "records" { return "schema_record" }
@@ -946,7 +948,7 @@ priv fn provider_json_values_equal(left: str, right: str, depth: i64) -> bool {
     return a.starts_with("\"") and json_parse_str(a).unwrap_or("") == json_parse_str(b).unwrap_or(b)
 }
 
-priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bool, context: str) -> Result<i64, str> {
+priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bool, context: str, event_kind: str) -> Result<i64, str> {
     let first = body.byte_at(start)
     if first != 123 and first != 91 { return Ok(envelope_json_scalar_end(body, start)) }
     if depth >= 16 { return Err("provider: json envelope exceeds nesting limit") }
@@ -963,14 +965,15 @@ priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bo
             pos = envelope_json_ws(body, envelope_json_ws(body, key_end) + 1)
         }
         let obj = if first == 123 { body[start..envelope_json_end(body, start)] } else { "" }
-        let kind = json_get_str(obj, "type").unwrap_or("")
+        let kind = if event_kind == "" { json_get_str(obj, "type").unwrap_or("") } else { event_kind }
         let tools = key == "tools" and body.byte_at(pos) == 91 and (depth == 0 or context == "schema_record" or context == "wrapper" or context == "responses_item")
         let next_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" { if body.byte_at(pos) == 123 { "tool_definition" } else { "" } } else { provider_child_context(context, key, kind) }
         let tool_data = ["arguments", "input", "partial_json", "args"].contains(key) and provider_tool_data(obj, key, context, streaming)?
         let opaque = (provider_schema_field(context, key) and body.byte_at(pos) == 123) or tool_data
-        let end = if opaque { envelope_json_end(body, pos) } else { validate_provider_value(body, pos, depth + 1, streaming, next_context)? }
+        let end = if opaque { envelope_json_end(body, pos) } else { validate_provider_value(body, pos, depth + 1, streaming, next_context, "")? }
         let token = body[pos..end]
         if key == "incomplete_details" and token != "null" { return Err("provider: incomplete_details indicates non-completion") }
+        validate_gemini_marker(obj, key, token, context, false)?
         if provider_failure_field(key, token) { return Err("provider: json envelope contains a failure marker") }
         if key == "finish_reason" or key == "stop_reason" {
             let reason = provider_stop_reason(obj, key, "", key == "stop_reason")?
@@ -1001,11 +1004,15 @@ priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bo
 }
 
 fn validate_provider_envelope(body: str, streaming: bool) -> Result<void, str> {
+    return validate_provider_event_envelope(body, streaming, "")
+}
+
+priv fn validate_provider_event_envelope(body: str, streaming: bool, event_kind: str) -> Result<void, str> {
     let trimmed = body.trim()
     if not trimmed.starts_with("{") or not json_valid(trimmed) {
         return Err(if streaming { "sse_malformed_json" } else { "provider: invalid json envelope" })
     }
-    let _ = validate_provider_value(trimmed, 0, 0, streaming, "")?
+    let _ = validate_provider_value(trimmed, 0, 0, streaming, "", event_kind)?
     return Ok()
 }
 priv fn chat_stream_call_new() -> ChatStreamCall {
@@ -1379,13 +1386,13 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
     if trimmed == "" and event != "message_stop" { return Ok(false) }
     if acc.saw_message_stop { return Err("sse_activity_after_completion") }
     let body = if trimmed == "" { "{}" } else { trimmed }
-    validate_provider_envelope(body, true)?
     let raw_kind = json_get_raw(body, "type").unwrap_or("\"\"")
     let data_kind = json_parse_str(raw_kind)?
     if event != "" and event != "message" and data_kind != "" and event != data_kind {
         return Err("sse_conflicting_anthropic_event_type")
     }
     let kind = if data_kind == "" { event } else { data_kind }
+    validate_provider_event_envelope(body, true, kind)?
     if acc.saw_stop_reason and (kind == "content_block_start" or kind == "content_block_delta" or kind == "message_start") {
         return Err("sse_activity_after_stop_reason")
     }
