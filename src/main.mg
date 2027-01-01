@@ -2614,6 +2614,7 @@ priv fn cleanup_remove_worktree(repo: str, path: str, q: str, vault: str, item: 
 }
 priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> (str, str) needs { fs, exec, clock, rand } {
     if not fs_exists(path).unwrap_or(false) { return ("", "") }
+    if not worktree_registered_here(repo, path, branch) { return ("cleanup skipped: worktree path and branch do not match registration", "") }
     let locked = worker_cleanup_command(repo, "git", ["worktree", "lock", "--reason", "mage cleanup", "--", path], deadline_ms)
     match locked {
         Err(e) => return if fs_exists(path).unwrap_or(false) { cleanup_preserved_result(label, path, e) } else { (e, "") }
@@ -2628,7 +2629,8 @@ priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: st
         Err(e) => e
     }
     if reason != "" and reason != "quarantine_vault_create_failed" and fs_exists(vault).unwrap_or(false) {
-        match rf_recover_cleanup_vault(repo, vault, item, q) {
+        let dest = if fs_exists(path).unwrap_or(false) { q } else { path }
+        match rf_recover_cleanup_vault(repo, vault, item, dest) {
             Ok(_) {}
             Err(e) { reason = append_report_note(reason, e) }
         }
@@ -2665,12 +2667,18 @@ priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: st
 priv fn cleanup_worker_worktree_result(repo_dir: str, wt_path: str, branch: str, owned: bool, resumed: bool, pre_existing_files: Result<[str], str>, runtime_files: [str], deadline_ms: i64) -> (str, str) needs { fs, exec, clock, rand } {
     let label = f"branch={branch} worktree"
     if not fs_exists(wt_path).unwrap_or(false) { return ("", "") }
-    if deadline_expired(deadline_ms) { return cleanup_preserved_result(label, wt_path, "hard_timeout") }
-    if not owned or resumed { return cleanup_preserved_result(label, wt_path, "") }
-    return match pre_existing_files {
-        Ok(files) => cleanup_registered_worktree(repo_dir, wt_path, branch, label, files, runtime_files, deadline_ms)
-        Err(e) => cleanup_preserved_result(label, wt_path, e)
+    let expired = deadline_expired(deadline_ms)
+    if not expired and owned and not resumed {
+        match pre_existing_files {
+            Ok(files) => return cleanup_registered_worktree(repo_dir, wt_path, branch, label, files, runtime_files, deadline_ms)
+            Err(_) {}
+        }
     }
+    if not worktree_registered_here(repo_dir, wt_path, branch) { return ("", "") }
+    if expired { return cleanup_preserved_result(label, wt_path, "hard_timeout") }
+    if not owned or resumed { return cleanup_preserved_result(label, wt_path, "") }
+    let reason = match pre_existing_files { Err(e) => e; Ok(_) => "" }
+    return cleanup_preserved_result(label, wt_path, reason)
 }
 
 fn safe_cleanup_worker_worktree(repo_dir: str, wt_path: str, branch: str, owned: bool, resumed: bool, pre_existing_files: Result<[str], str>, runtime_files: [str], deadline_ms: i64) -> str needs { fs, exec, clock, rand } {
@@ -6096,12 +6104,12 @@ priv fn create_integration_worktree_before_deadline(repo_dir: str, base_branch: 
         base_branch: base_branch,
         base_sha: base_sha
     )
-    match git_before_deadline(repo_dir, ["worktree", "add", "-b", iw.temp_branch, iw.worktree_path, base_sha], 30000, deadline_ms) {
+    match rf_add_worktree(repo_dir, iw.worktree_path, iw.temp_branch, base_sha, deadline_ms) {
         Ok(added) {
             if added.0 == 0 { return Ok(iw) }
-            return Err(append_report_note(f"refinery: git worktree add failed: {added.2.trim()}", integration_cleanup_note(iw, deadline_ms)))
+            return Err(append_report_note(f"refinery: git worktree add failed: {added.2.trim()}", integration_setup_failure_note(repo_dir, iw.worktree_path, iw.temp_branch)))
         }
-        Err(e) => return Err(append_report_note(e, integration_cleanup_note(iw, deadline_ms)))
+        Err(e) => return Err(append_report_note(e, integration_setup_failure_note(repo_dir, iw.worktree_path, iw.temp_branch)))
     }
 }
 
@@ -6297,12 +6305,6 @@ priv fn resolve_route_api_key_override(route: ModelRoute, fallback_key: str) -> 
     return fallback_key
 }
 
-priv fn worktree_registered_here(repo: str, path: str, deadline_ms: i64) -> bool needs { clock, exec } {
-    match git_before_deadline(repo, ["worktree", "list", "--porcelain", "-z"], 1000, deadline_ms) {
-        Ok(t) { return t.0 == 0 and str_list_contains(t.1.split("\0"), f"worktree {path}") }
-        Err(_) { return false }
-    }
-}
 priv fn team_worker_loop(
     worker_num: i64,
     stamp: i64,
@@ -6412,7 +6414,7 @@ priv fn team_worker_loop(
             }
             let add_t0 = now_ms()
             let added: Result<(i64, str, str), str> = if got_setup {
-                git_before_deadline(repo_dir, ["worktree", "add", "-b", branch, wt_path, base_sha], 30000, parent_deadline_ms)
+                rf_add_worktree(repo_dir, wt_path, branch, base_sha, parent_deadline_ms)
             } else {
                 Err("hard_timeout")
             }
@@ -6475,10 +6477,9 @@ priv fn team_worker_loop(
 
         if not wt_ok {
             let timed_out = deadline_expired(parent_deadline_ms) or wt_err.contains("hard_timeout")
-            let partial = fs_is_dir(wt_path) and worktree_registered_here(repo_dir, wt_path, parent_deadline_ms)
-            if partial and resumed_from == "" {
-                wt_err = append_report_note(wt_err, f"[preserved branch={branch} worktree={wt_path}]")
-            }
+            let note = if resumed_from == "" { worktree_setup_failure_note(repo_dir, wt_path, branch) } else { "" }
+            let partial = note != ""
+            wt_err = append_report_note(wt_err, note)
             watchdog_record_task_finish(wd, worker_id, false, now_ms())
             coord_release_worker(coord)
             send(report_ch, WorkerTaskReport(
@@ -6944,7 +6945,7 @@ priv fn team_worker_loop(
                 match worktree_res {
                     Err(e) {
                         merge_ms = max(now_ms() - tm0, 0)
-                        failure_phase = "integration_worktree_error"
+                        failure_phase = if e.contains("hard_timeout") { "hard_timeout" } else { "integration_worktree_error" }
                         rep.error_msg = e
                     }
                     Ok(iw) {
@@ -8646,7 +8647,7 @@ priv fn run_delegate_pool_worker(
             }
         }
         let add_res: Result<(i64, str, str), str> = if got_setup {
-            git_before_deadline(repo_dir, ["worktree", "add", "-b", branch, wt_path, base_sha], 30000, parent_deadline_ms)
+            rf_add_worktree(repo_dir, wt_path, branch, base_sha, parent_deadline_ms)
         } else {
             Err("hard_timeout")
         }
@@ -8655,13 +8656,13 @@ priv fn run_delegate_pool_worker(
                 busy = 0
             }
         }
-        let wt_ok = match add_res {
-            Ok(t) => t.0 == 0
-            Err(_) => false
+        let add_failure = match add_res {
+            Ok(t) => if t.0 == 0 { "" } else { f"delegate worktree creation failed: {t.2.trim()}" }
+            Err(e) => e
         }
-        if not wt_ok {
-            let failure = if deadline_expired(parent_deadline_ms) { "hard_timeout" } else { "delegate worktree creation failed" }
-            let partial = if fs_is_dir(wt_path) and worktree_registered_here(repo_dir, wt_path, parent_deadline_ms) { f"[preserved branch={branch} worktree={wt_path}]" } else { "" }
+        if add_failure != "" {
+            let failure = if deadline_expired(parent_deadline_ms) { "hard_timeout" } else { add_failure }
+            let partial = if got_setup { worktree_setup_failure_note(repo_dir, wt_path, branch) } else { "" }
             coord_release_worker_delegated(coord, held_permit)
             send(res_ch, DelegateSubtaskOutcome(
                 task_id: spec_task_id,
@@ -11222,7 +11223,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.18 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.19 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11335,7 +11336,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.18 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.19 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

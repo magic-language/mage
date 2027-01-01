@@ -1683,3 +1683,84 @@ test "background job tools dispatch cleanly through execute_tool_batch_with_jobs
 
     assert job_cleanup_all(mut job_reg) == 0
 }
+
+test "Legacy Chat and Anthropic reject effective ID collisions and native failure reasons" {
+    let call = r#"{"id":"call_1","function":{"name":"write","arguments":{"path":"a"}}}"#
+    let chat = r#"{"choices":[{"finish_reason":"tool_calls","native_finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":["# + call + "]}}]}"
+    let accepted = parse_openai_response(chat)?
+    assert accepted.tool_calls[0].input_json == r#"{"path":"a"}"#
+    assert accepted.raw_content_json.contains(r#""arguments":"{\"path\":\"a\"}""#)
+    assert parse_openai_response(chat.replace(call, call + "," + call.replace(r#""id":"call_1","#, ""))).is_err()
+    let block = r#"{"type":"tool_use","id":"c","name":"write","input":{}}"#
+    let anth = r#"{"stop_reason":"tool_use","content":["# + block + "]}"
+    assert parse_anthropic_response(anth)?.tool_calls.len() == 1
+    assert parse_anthropic_response(anth.replace(block, block + "," + block)).is_err()
+    for reason in ["content_filter", "refusal", "max_output_tokens", "unrecognized"] {
+        assert parse_openai_response(chat.replace(r#""native_finish_reason":"tool_calls""#, r#""native_finish_reason":""# + reason + "\"")).is_err()
+    }
+    let stream_call = r#"{"index":0,"id":"c","function":{"name":"write","arguments":"{}"}}"#
+    let frame = r#"{"choices":[{"delta":{"tool_calls":["# + stream_call + r#"]},"finish_reason":"tool_calls"}]}"#
+    let mut cs = openai_stream_acc_new()
+    assert openai_stream_acc_feed(mut cs, frame.replace(stream_call, stream_call + "," + stream_call)).is_err()
+    let mut ids = openai_stream_acc_new()
+    let _ = openai_stream_acc_feed(mut ids, frame.replace(stream_call, stream_call + "," + stream_call.replace(r#""index":0"#, r#""index":1"#)))?
+    let _ = openai_stream_acc_feed(mut ids, "[DONE]")?
+    assert openai_stream_acc_finish(ids, 1, 1, 2).is_err()
+    for reason in ["refusal", "content_filter", "response.truncated", "custom.max_tokens", "response.canceled"] {
+        let mut chat_acc = openai_stream_acc_new()
+        let mut anth_acc = anthropic_stream_acc_new()
+        assert openai_stream_acc_feed_event(mut chat_acc, reason, "{}").is_err()
+        assert anthropic_stream_acc_feed(mut anth_acc, reason, "{}").is_err()
+    }
+}
+
+priv fn legacy_responses_test_server(srv: i64, body: str, streaming: bool, request: chan<str>) needs { net, async } {
+    match http_accept(srv) {
+        Ok(conn) {
+            send(request, http_req_path(conn) + "\n" + http_req_body(conn))
+            if streaming {
+                let _ = http_stream_start(conn, 200, "text/event-stream")
+                let _ = http_stream_write(conn, "event: response.completed\ndata: " + body + "\n\n")
+                http_stream_end(conn)
+            } else {
+                let _ = http_respond(conn, 200, "application/json", body)
+            }
+        }
+        Err(_) => send(request, "")
+    }
+}
+
+test "Legacy provider routes Responses JSON and SSE and rejects duplicate calls" with net, async, fake_clock(4200) {
+    let call = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{}"}"#
+    let complete = r#"{"status":"completed","output":["# + call + "]}"
+    for streaming in [false, true] {
+        for duplicate in [false, true] {
+            let srv = http_listen("127.0.0.1:0")?
+            let port = http_local_port(srv)?
+            let url = ["http:", "", f"127.0.0.1:{port}", "custom", "responses"].join("/")
+            let body = if duplicate { complete.replace(call, call + "," + call.replace(r#""id":"i""#, r#""id":"j""#)) } else { complete }
+            let wire = if streaming { r#"{"type":"response.completed","response":"# + body + "}" } else { body }
+            let ch: chan<str> = chan(1)
+            let history = [make_user_text_message("hello"), r#"{"role":"assistant","tool_calls":[{"id":"old","function":{"name":"read","arguments":"{}"}}]}"#, make_openai_tool_result_message("old", "done")]
+            scope {
+                spawn legacy_responses_test_server(srv, wire, streaming, ch)
+                match call_provider_ex(url, "", "model", history, 256, 15000) {
+                    Ok(result) {
+                        assert not duplicate
+                        assert result.was_streamed == streaming
+                        assert result.tool_calls.len() == 1 and result.tool_calls[0].id == "c"
+                    }
+                    Err(e) {
+                        assert duplicate
+                        assert e.message.contains("duplicate") or e.message.contains("conflicting")
+                    }
+                }
+            }
+            let request = recv(ch)
+            http_close(srv)
+            assert request.starts_with("/custom/responses\n")
+            assert request.contains(r#""max_output_tokens":256"#)
+            assert request.contains(r#""type":"function_call_output","call_id":"old","output":"done""#)
+        }
+    }
+}

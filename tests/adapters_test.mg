@@ -1144,3 +1144,36 @@ test "CLI propagates provider failures and only exempts schema parameters and ac
         }
     }
 }
+
+test "D1 JSON validates nested events, native reasons, and CLI stream and schema boundaries" {
+    let call = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{}"}"#
+    let completed = r#"{"status":"completed","output":["# + call + "]}"
+    assert parse_adapter_response_body("openai_responses", "openai", "model", completed, 100)?.tool_calls.len() == 1
+    for kind in ["response.failed", "response.incomplete", "response.cancelled", "response.refusal.done", "error"] {
+        let bad = r#"{"events":[{"type":""# + kind + r#""}],"# + completed[1..]
+        assert parse_adapter_response_body("openai_responses", "openai", "model", bad, 100).is_err()
+    }
+    let chat = r#"{"choices":[{"finish_reason":"tool_calls","native_finish_reason":"tool_use","message":{"tool_calls":[{"id":"c","function":{"name":"write","arguments":{"path":"a"}}}]}}]}"#
+    for proto in ["openai_chat", "openrouter"] {
+        assert parse_adapter_response_body(proto, proto, "model", chat, 100)?.tool_calls[0].input_json == r#"{"path":"a"}"#
+        for reason in ["content_filter", "refusal", "length", "max_tokens", "failed", "unrecognized"] {
+            assert parse_adapter_response_body(proto, proto, "model", chat.replace("tool_use", reason), 100).is_err()
+        }
+    }
+    let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c","name":"write","input":{}}}"#
+    let delta = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"exit_code\":1}"}}"#
+    let stop = r#"{"type":"content_block_stop","index":0}"#
+    let schema = r#"{"type":"object","properties":{"error":{"type":"string"},"status":{"type":"string"},"exit_code":{"type":"integer"}}}"#
+    for provider in ["generic", "agy"] {
+        let prefix = r#"{"summary":"ok","records":["#
+        assert parse_adapter_response_body("cli_bridge", provider, "model", prefix + str_join([start, delta, stop], ",") + "]}", 100)?.assistant_text == "ok"
+        for bad in [start, delta, str_join([start, delta.replace(r#""type":"input_json_delta""#, r#""type":"input_json_delta","exit_code":1""#), stop], ","), chat.replace(r#""finish_reason":"tool_calls""#, r#""finish_reason":"content_filter""#)] {
+            assert parse_adapter_response_body("cli_bridge", provider, "model", prefix + bad + "]}", 100).is_err()
+        }
+        for tool in [r#"{"function":{"parameters":"# + schema + "}}", r#"{"parameters":"# + schema + "}", r#"{"input_schema":"# + schema + "}"] {
+            let body = r#"{"summary":"ok","tools":["# + tool + "]}"
+            assert parse_adapter_response_body("cli_bridge", provider, "model", body, 100)?.assistant_text == "ok"
+            assert parse_adapter_response_body("cli_bridge", provider, "model", body.replace(r#""summary":"ok""#, r#""summary":"ok","extra":{"exit_code":2}""#), 100).is_err()
+        }
+    }
+}

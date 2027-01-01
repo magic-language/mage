@@ -103,6 +103,51 @@ priv fn rf_exec_deadline(cmd: str, args: [str], cwd: str, timeout_ms: i64, hard_
 priv fn rf_git_deadline(repo_dir: str, args: [str], timeout_ms: i64, hard_deadline_ms: i64) -> Result<(i64, str, str), str> needs { clock, exec } {
     return rf_exec_deadline("git", args, repo_dir, timeout_ms, hard_deadline_ms, false)
 }
+
+fn worktree_registered_here(repo: str, path: str, expected_branch: str) -> bool needs { exec } {
+    if path == "" or expected_branch == "" { return false }
+    let env_map: Map<str, str> = {}
+    let script = "realpath -ez -- \"$1\" && exec git worktree list --porcelain -z"
+    let (rc, out, _) = match exec_run_ex("sh", ["-c", script, "sh", path], repo, env_map, "", 500) {
+        Ok(t) => t
+        Err(_) => return false
+    }
+    let boundary = out.find("\0")
+    if rc != 0 or boundary <= 0 { return false }
+    let expected_path = f"worktree {out[..boundary]}"
+    let expected_ref = f"branch refs/heads/{expected_branch}"
+    let mut path_matches = false
+    for field in out[boundary + 1..].split("\0") {
+        if field == "" { path_matches = false }
+        if field.starts_with("worktree ") { path_matches = field == expected_path }
+        if path_matches and field == expected_ref { return true }
+    }
+    return false
+}
+
+fn worktree_setup_failure_note(repo: str, path: str, branch: str) -> str needs { exec } {
+    if not worktree_registered_here(repo, path, branch) { return "" }
+    return f"[preserved branch={branch} worktree={path}]"
+}
+
+fn integration_setup_failure_note(repo: str, path: str, branch: str) -> str needs { exec } {
+    if not worktree_registered_here(repo, path, branch) { return "" }
+    return f"[preserved integration_worktree={path}]"
+}
+
+fn rf_add_worktree(repo: str, path: str, branch: str, base_sha: str, deadline: i64) -> Result<(i64, str, str), str> needs { clock, exec } {
+    let mut add_deadline = deadline
+    if deadline > 0 {
+        let remaining = deadline - now_ms()
+        if remaining <= 1 { return Err("hard_timeout before promotion") }
+        add_deadline -= min(500, remaining / 4)
+    }
+    let added = rf_git_deadline(repo, ["worktree", "add", "-b", branch, path, base_sha], 30000, add_deadline)?
+    if added.0 == 0 and not worktree_registered_here(repo, path, branch) {
+        return Err("worktree add did not register the expected path and branch")
+    }
+    return Ok(added)
+}
 priv fn rf_clip(s: str, max_len: i64) -> str {
     let lim = if max_len < 0 {
         0
@@ -1185,17 +1230,12 @@ fn create_integration_worktree_deadline(
         base_sha: base_sha
     )
     rf_check_deadline(hard_deadline_ms)?
-    match rf_git_deadline(repo_dir, ["worktree", "add", "-b", temp_branch, worktree_path, base_sha], 30000, hard_deadline_ms) {
+    match rf_add_worktree(repo_dir, worktree_path, temp_branch, base_sha, hard_deadline_ms) {
         Ok(t) {
-            let (add_rc, _, add_err) = t
-            if add_rc != 0 {
-                return Err(rf_append_cleanup_note(f"refinery: git worktree add failed: {add_err.trim()}", cleanup_integration_worktree_deadline(iw, hard_deadline_ms)))
-            }
-            return Ok(iw)
+            if t.0 == 0 { return Ok(iw) }
+            return Err(rf_append_cleanup_note(f"refinery: git worktree add failed: {t.2.trim()}", Ok(integration_setup_failure_note(repo_dir, worktree_path, temp_branch))))
         }
-        Err(e) {
-            return Err(rf_append_cleanup_note(e, cleanup_integration_worktree_deadline(iw, hard_deadline_ms)))
-        }
+        Err(e) => return Err(rf_append_cleanup_note(e, Ok(integration_setup_failure_note(repo_dir, worktree_path, temp_branch))))
     }
 }
 
@@ -1293,14 +1333,70 @@ chmod 0300 -- "$vault" || fail quarantine_vault_seal_failed
 
 fn rf_remove_in_vault_script() -> str {
     return r#"
+exec bash -s -- "$@" <<'__MAGE_VAULT_RM__'
 vault=$1; item=$2; scan=$3
 fail() { printf '%s' "$1"; exit 1; }
 holder=$(bash -c "$scan" bash "$vault" "$$") || fail open_fd_check_failed
 [ -z "$holder" ] || fail open_fd_or_cwd
-find "$item" -type d -exec chmod u+w -- {} + || fail quarantine_remove_chmod_failed
-rm -rf --one-file-system -- "$item" || fail quarantine_remove_failed
-[ ! -e "$item" ] && [ ! -L "$item" ] || fail quarantine_remove_incomplete
+export LC_ALL=C
+mapfile -d '' -t manifest < <(find "$item" -xdev -depth -printf '%y\t%D:%i\t%p\0' && printf '\0') || fail quarantine_manifest_failed
+count=${#manifest[@]}
+(( count > 1 )) && [[ -z ${manifest[count-1]} ]] || fail quarantine_manifest_failed
+root=${manifest[count-2]}
+[[ $root == d$'\t'*$'\t'"$item" ]] || fail quarantine_manifest_failed
+root_id=${root#*$'\t'}; root_id=${root_id%%$'\t'*}
+declare -A first dir_index
+paths=(); ids=(); next=(); dirs=()
+for ((i=0; i<count-1; ++i)); do
+    rec=${manifest[i]}
+    kind=${rec%%$'\t'*}; rec=${rec#*$'\t'}
+    id=${rec%%$'\t'*}; path=${rec#*$'\t'}
+    [[ ${id%%:*} == "${root_id%%:*}" ]] || fail quarantine_manifest_device_changed
+    paths[i]=$path; ids[i]=$id
+    if [[ $kind == d ]]; then
+        dirs+=("$i"); dir_index[$path]=$i
+    else
+        parent=${path%/*}
+        next[i]=${first[$parent]:--1}; first[$parent]=$i
+    fi
+done
+unlink_batch() {
+    actual=$(stat -c '%d:%i' -- "${batch[@]}") || fail quarantine_entry_stat_failed
+    [[ $actual == "${expected%$'\n'}" ]] || fail quarantine_entry_inode_mismatch
+    rm -- "${batch[@]}" || fail quarantine_entry_unlink_failed
+}
+declare -A writable
+unlock_dir() {
+    local dir=$1 index=$2
+    [[ -d $dir && ! -L $dir ]] && [[ $(stat -c '%d:%i' -- "$dir") == "${ids[index]}" ]] || fail quarantine_directory_inode_mismatch
+    if [[ ${writable[$dir]:-} != yes ]]; then
+        chmod u+w -- "$dir" || fail quarantine_remove_chmod_failed
+        writable[$dir]=yes
+    fi
+}
+for i in "${dirs[@]}"; do
+    dir=${paths[i]}
+    unlock_dir "$dir" "$i"
+    batch=(); expected=
+    j=${first[$dir]:--1}
+    while (( j >= 0 )); do
+        path=${paths[j]}
+        [[ ! -d $path || -L $path ]] || fail quarantine_entry_became_directory
+        batch+=("$path"); expected+=${ids[j]}$'\n'
+        if (( ${#batch[@]} == 128 )); then unlink_batch; batch=(); expected=; fi
+        j=${next[j]}
+    done
+    if (( ${#batch[@]} )); then unlink_batch; fi
+    if [[ $dir != "$item" ]]; then
+        parent=${dir%/*}
+        index=${dir_index[$parent]:--1}
+        (( index >= 0 )) || fail quarantine_manifest_failed
+        unlock_dir "$parent" "$index"
+    fi
+    problem=$(rmdir -- "$dir" 2>&1) || fail "quarantine_rmdir_failed: $problem"
+done
 rmdir -- "$vault" || fail quarantine_vault_remove_failed
+__MAGE_VAULT_RM__
 "#
 }
 
@@ -1322,9 +1418,9 @@ rmdir -- "$1"
 }
 
 fn rf_cleanup_vault_step(cwd: str, script: str, params: [str], deadline: i64) -> Result<void, str> needs { clock, exec } {
-    let mut args = ["-c", script, "sh"]
+    let mut args = ["-c", script, "bash"]
     for param in params { args.push(param) }
-    let (rc, out, err) = rf_exec_deadline("sh", args, cwd, 10000, deadline, false)?
+    let (rc, out, err) = rf_exec_deadline("bash", args, cwd, 10000, deadline, false)?
     if rc != 0 { return Err(if out != "" { out } else { f"cleanup vault failed (rc={rc}): {rf_clip(err.trim(), 300)}" }) }
     return Ok()
 }
@@ -1417,7 +1513,7 @@ if [ -n "$wp" ] && present "$wp"; then
   (cd -- "$q" && { git ls-tree -r -z --format='%(objectmode)%x00%(objectname)%x00%(path)' HEAD || printf 'invalid\0invalid\0invalid\0'; } | xargs -0 -r -n 300 -x sh -c "$verify" sh) || restore modified_tracked_file_detected
   check_status
   problem=$(sh -c "$stage" sh "$q" "$vault" "$item") || restore "${problem:-quarantine_remove_rename_failed}"
-  problem=$(sh -c "$remove_in_vault" sh "$vault" "$item" "$open_scan") || restore "${problem:-quarantine_remove_failed}"
+  problem=$(bash -c "$remove_in_vault" bash "$vault" "$item" "$open_scan") || restore "${problem:-quarantine_remove_failed}"
 fi
 if [ -n "$wp" ] && present "$wp"; then restore worktree_path_reappeared; fi
 git worktree prune --expire now || restore worktree_prune_failed
@@ -1470,6 +1566,8 @@ exit 0
 
 priv fn rf_cleanup_integration(iw: IntegrationWorktree, budget: i64) -> Result<str, str> needs { fs, exec, rand } {
     let wp = iw.worktree_path
+    if not rf_path_present(wp) { return Ok("") }
+    if not worktree_registered_here(iw.repo_dir, wp, iw.temp_branch) { return Ok("cleanup skipped: worktree path and branch do not match registration") }
     let parts = iw.temp_branch.split("/")
     let q = f"{wp}.cleanup_{parts[parts.len() - 1]}"
     let (path, reason) = rf_cleanup_worktree(iw.repo_dir, wp, iw.temp_branch, q, budget)?

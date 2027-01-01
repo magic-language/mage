@@ -1007,23 +1007,85 @@ esac
     }
 }
 
-test "quarantine removal failure restores every surviving file and git pointer" with fs, exec, rand, env, fake_clock(2000) {
-    let name = "quarantine removal failure restores every surviving file and git pointer"
+test "vault rmdir failure restores a late draft at its original path" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "vault rmdir failure restores a late draft at its original path"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
-        t_run_refinery_shim(name, "rm", "case $4 in\n  /tmp/.mage_rm_*/item_*) printf 'late\\n' > \"$4/late.txt\"; exit 1;;\nesac")?
+        t_run_refinery_shim(name, "chmod", r#"
+case "$1:$3" in
+  u+w:/tmp/.mage_rm_*/item_*/nested/deep)
+    "$MAGE_REFINERY_REAL_COMMAND" "$@" || exit $?
+    printf 'saved from local editor\n' > "$3/draft.txt" || exit $?
+    exit 0;;
+esac
+"#)?
     } else {
         let dir = f"/tmp/mage_test_rf_rmdir_late_{rand_u64()}"
         init_test_repo(dir)?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
         t_commit_cleanup_files(dir)?
         let iw = create_integration_worktree(dir, "master", "rmdir_late")?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [iw.worktree_path])
         let note = cleanup_integration_worktree(iw)?
         assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
-        assert note.contains("quarantine_remove_failed")
-        assert fs_read_text(f"{iw.worktree_path}/late.txt")? == "late\n"
-        assert fs_read_text(f"{iw.worktree_path}/val.txt")? == "original\n"
-        assert fs_read_text(f"{iw.worktree_path}/base.txt")? == "base\n"
-        assert fs_read_text(f"{iw.worktree_path}/nested/deep/other.txt")? == "nested data\n"
+        assert note.contains("quarantine_rmdir_failed")
+        assert note.contains("Directory not empty")
+        let draft = "nested/deep/draft.txt"
+        assert fs_read_text(f"{iw.worktree_path}/{draft}")? == "saved from local editor\n"
+        let _ = t_shell(iw.worktree_path, "test \"$(stat -c %h -- \"$1\")\" = 1 && test -w \"$1\" && test -w nested/deep && test -w . && test -w .git", [draft])?
         assert tgit_ok(iw.worktree_path, ["rev-parse", "HEAD"], 10000)? == iw.base_sha
+    }
+}
+
+test "vault cleanup refuses a replaced manifest inode" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "vault cleanup refuses a replaced manifest inode"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "chmod", r#"
+case "$1:$3" in
+  u+w:/tmp/.mage_rm_*/item_*/nested/deep)
+    "$MAGE_REFINERY_REAL_COMMAND" "$@" || exit $?
+    mv -- "$3/other.txt" "$3/old.txt" && printf 'replacement\n' > "$3/other.txt"
+    exit $?;;
+esac
+"#)?
+    } else {
+        let dir = f"/tmp/mage_test_rf_inode_{rand_u64()}"
+        init_test_repo(dir)?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+        t_commit_cleanup_files(dir)?
+        let iw = create_integration_worktree(dir, "master", "inode_swap")?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [iw.worktree_path])
+        let note = cleanup_integration_worktree(iw)?
+        assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
+        assert note.contains("quarantine_entry_inode_mismatch")
+        assert fs_read_text(f"{iw.worktree_path}/nested/deep/other.txt")? == "replacement\n"
+        assert fs_read_text(f"{iw.worktree_path}/nested/deep/old.txt")? == "nested data\n"
+    }
+}
+
+test "integration add failure leaves a different registered branch untouched" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "integration add failure leaves a different registered branch untouched"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "git", r#"
+case "$1:$2:$4" in
+  worktree:add:mage/integrate/*)
+    "$MAGE_REFINERY_REAL_COMMAND" worktree add -b unrelated "$5" "$6" || exit $?
+    printf '%s\n' "$5" > .git/collision;;
+esac
+"#)?
+    } else {
+        let dir = f"/tmp/mage_test_rf_foreign_{rand_u64()}"
+        init_test_repo(dir)?
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [dir])
+        let result = create_integration_worktree(dir, "master", "foreign")
+        let path = fs_read_text(f"{dir}/.git/collision")?.trim()
+        defer t_shell("/tmp", "rm -rf -- \"$1\"", [path])
+        let detail = match result { Ok(_) => "unexpected success"; Err(e) => e }
+        assert detail.contains("git worktree add failed")
+        assert not detail.contains("[preserved")
+        assert worktree_registered_here(dir, path, "unrelated")
+        assert not worktree_registered_here(dir, path, "master")
+        assert tgit_ok(path, ["symbolic-ref", "--short", "HEAD"], 1000)? == "unrelated"
+        assert fs_read_text(f"{path}/base.txt")? == "base\n"
     }
 }
 

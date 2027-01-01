@@ -1,4 +1,5 @@
 import std/http as http
+import adapters
 
 struct ToolCall {
     id: str
@@ -664,7 +665,7 @@ fn parse_reported_cost_micro_usd(usage_json: str) -> i64 {
 
 fn provider_failure_event(event_name: str) -> bool {
     let kind = event_name.trim().to_lower()
-    for failure in ["failed", "failure", "error", "incomplete", "cancelled", "canceled", "aborted", "timed_out", "timeout", "expired", "denied", "refused", "rejected"] {
+    for failure in ["failed", "failure", "error", "incomplete", "cancelled", "canceled", "aborted", "timed_out", "timeout", "expired", "denied", "refused", "rejected", "refusal", "content_filter", "filtered", "truncated", "length", "max_tokens", "max_output_tokens"] {
         if kind == failure or kind.ends_with("." + failure) { return true }
     }
     return false
@@ -684,7 +685,7 @@ fn provider_failure_field(key: str, token: str) -> bool {
 
 fn provider_tool_data(obj: str, key: str, context: str) -> bool {
     let kind = json_get_str(obj, "type").unwrap_or("")
-    if key == "partial_json" { return kind == "input_json_delta" }
+    if key == "partial_json" { return kind == "input_json_delta" and json_get_str(obj, key).is_ok() }
     if key != "input" and key != "arguments" { return false }
     if json_get_str(obj, "name").unwrap_or("").trim() == "" { return false }
     return (key == "input" and kind == "tool_use") or (key == "arguments" and (kind == "function_call" or context == "chat_function"))
@@ -707,11 +708,41 @@ fn provider_index(obj: str, key: str, fallback: i64) -> Result<i64, str> {
     return Ok(index)
 }
 
-fn validate_chat_choices(choices: [str]) -> Result<void, str> {
+fn effective_tool_call_id(obj: str, index: i64) -> str {
+    let call_id = json_get_str(obj, "call_id").unwrap_or("")
+    if call_id != "" { return call_id }
+    let id = json_get_str(obj, "id").unwrap_or("")
+    return if id != "" { id } else { f"call_{index}" }
+}
+
+fn check_tool_call_ids(calls: [ToolCall]) -> Result<void, str> {
+    let mut seen: Map<str, bool> = {}
+    for call in calls {
+        if seen.get(call.id).unwrap_or(false) {
+            return Err("provider: duplicate effective tool call id")
+        }
+        seen.set(call.id, true)
+    }
+    return Ok()
+}
+
+priv fn validate_native_finish_reason(choice: str) -> Result<void, str> {
+    let raw = json_get_raw(choice, "native_finish_reason").unwrap_or("null")
+    if raw == "null" { return Ok() }
+    let reason = json_parse_str(raw)?.trim().to_lower()
+    if not ["stop", "end_turn", "stop_sequence", "tool_calls", "tool_use", "function_call"].contains(reason) {
+        return Err(f"provider: invalid native_finish_reason: {reason}")
+    }
+    return Ok()
+}
+
+fn validate_chat_choices(choices: [str], streaming: bool) -> Result<void, str> {
     for choice in choices {
         if not choice.starts_with("{") { return Err("provider: invalid chat choice") }
         let _ = provider_index(choice, "index", 0)?
         let _ = provider_stop_reason(choice, "finish_reason", "", false)?
+        validate_native_finish_reason(choice)?
+        let mut indices: Map<i64, bool> = {}
         for key in ["message", "delta"] {
             let msg = json_get_raw(choice, key).unwrap_or("{}")
             let refusal = json_get_raw(msg, "refusal").unwrap_or("null")
@@ -722,7 +753,11 @@ fn validate_chat_choices(choices: [str]) -> Result<void, str> {
             if calls != "null" {
                 for call in json_array_items(calls)? {
                     if not call.starts_with("{") { return Err("provider: invalid chat tool call") }
-                    let _ = provider_index(call, "index", 0)?
+                    let index = provider_index(call, "index", 0)?
+                    if streaming {
+                        if indices.get(index).unwrap_or(false) { return Err("sse_duplicate_tool_call_index") }
+                        indices.set(index, true)
+                    }
                 }
             }
         }
@@ -787,6 +822,50 @@ fn envelope_json_end(body: str, start: i64) -> i64 {
         }
     }
     return pos
+}
+
+priv fn provider_json_values_equal(left: str, right: str, depth: i64) -> bool {
+    let a = left.trim()
+    let b = right.trim()
+    if a == b { return true }
+    if depth >= 32 or a.byte_at(0) != b.byte_at(0) { return false }
+    if a.starts_with("{") {
+        if not json_valid(b) { return false }
+        let mut seen: Map<str, bool> = {}
+        let mut pos = envelope_json_ws(a, 1)
+        while a.byte_at(pos) != 125 {
+            let key_end = envelope_json_scalar_end(a, pos)
+            let key = json_parse_str(a[pos..key_end]).unwrap_or("")
+            if seen.get(key).unwrap_or(false) { return false }
+            seen.set(key, true)
+            pos = envelope_json_ws(a, envelope_json_ws(a, key_end) + 1)
+            let end = envelope_json_end(a, pos)
+            let other = json_get_raw(b, key).unwrap_or("")
+            if not provider_json_values_equal(a[pos..end], other, depth + 1) { return false }
+            pos = envelope_json_ws(a, end)
+            if a.byte_at(pos) == 44 { pos = envelope_json_ws(a, pos + 1) }
+        }
+        pos = envelope_json_ws(b, 1)
+        let mut count = 0
+        while b.byte_at(pos) != 125 {
+            let key_end = envelope_json_scalar_end(b, pos)
+            pos = envelope_json_ws(b, envelope_json_ws(b, key_end) + 1)
+            pos = envelope_json_ws(b, envelope_json_end(b, pos))
+            if b.byte_at(pos) == 44 { pos = envelope_json_ws(b, pos + 1) }
+            count += 1
+        }
+        return count == seen.len()
+    }
+    if a.starts_with("[") {
+        let aa = json_array_items(a).unwrap_or([])
+        let bb = match json_array_items(b) { Ok(items) => items, Err(_) => return false }
+        if aa.len() != bb.len() { return false }
+        for i in range(0, aa.len()) {
+            if not provider_json_values_equal(aa[i], bb[i], depth + 1) { return false }
+        }
+        return true
+    }
+    return a.starts_with("\"") and json_parse_str(a).unwrap_or("") == json_parse_str(b).unwrap_or(b)
 }
 
 priv fn validate_provider_value(body: str, start: i64, depth: i64, streaming: bool, context: str) -> Result<i64, str> {
@@ -895,7 +974,7 @@ fn openai_stream_acc_feed_event(mut acc: OpenAiStreamAcc, event_name: str, data_
         Ok(choices_raw) {
             match json_array_items(choices_raw) {
                 Ok(choices) {
-                    validate_chat_choices(choices)?
+                    validate_chat_choices(choices, true)?
                     if choices.len() > 1 { return Err("sse_multiple_chat_choices") }
                     if choices.len() > 0 {
                         let c0 = choices[0]
@@ -1109,6 +1188,7 @@ fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, 
         }
         i += 1
     }
+    check_tool_call_ids(calls)?
     let mut eff_stop = if acc.stop_reason == "max_tokens" { "length" } else { acc.stop_reason }
     let mut eff_text = text
     if truncated_tc {
@@ -1257,14 +1337,14 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
                 }
                 acc.block_types[idx] = btype
                 if btype == "tool_use" {
-                    let call_id = json_get_str(cb, "call_id").unwrap_or("")
-                    acc.block_ids[idx] = if call_id != "" { call_id } else { json_get_str(cb, "id").unwrap_or(f"tu_{idx}") }
+                    acc.block_ids[idx] = effective_tool_call_id(cb, idx)
                     acc.block_names[idx] = match json_get_str(cb, "name") { Ok(s) => s, Err(_) => "" }
                     match json_get_raw(cb, "input") {
                         Ok(ini) {
                             let it = ini.trim()
-                            if it != "" and it != "null" and it != "{}" and json_valid(it) {
-                                acc.block_inputs[idx] = it
+                            if it != "null" {
+                                if not it.starts_with("{") { return Err("sse_invalid_initial_tool_input") }
+                                if it.byte_at(envelope_json_ws(it, 1)) != 125 { acc.block_inputs[idx] = it }
                             }
                         }
                         Err(_) {}
@@ -1325,12 +1405,10 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
                         return Ok(true)
                     }
                 } else if dtype == "input_json_delta" {
-                    let pj = match json_get_str(d, "partial_json") { Ok(s) => s, Err(_) => "" }
-                    if pj != "" {
-                        acc.chunk_blocks.push(idx)
-                        acc.chunk_texts.push(pj)
-                        return Ok(true)
-                    }
+                    let pj = json_get_str(d, "partial_json")?
+                    acc.chunk_blocks.push(idx)
+                    acc.chunk_texts.push(pj)
+                    return Ok(pj != "")
                 } else if dtype == "thinking_delta" {
                     let th = match json_get_str(d, "thinking") { Ok(s) => s, Err(_) => "" }
                     if th != "" {
@@ -1452,7 +1530,11 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
         } else if bt == "tool_use" {
             let cid = acc.block_ids[i]
             let cname = acc.block_names[i]
-            let raw_in = if assembled[i] != "" { assembled[i] } else if acc.block_inputs[i] != "" { acc.block_inputs[i] } else { "{}" }
+            let initial = acc.block_inputs[i]
+            if initial != "" and grouped.get(i).is_some() and not provider_json_values_equal(initial, assembled[i], 0) {
+                return Err("sse_conflicting_initial_tool_input")
+            }
+            let raw_in = if initial != "" { initial } else if assembled[i] != "" { assembled[i] } else { "{}" }
             if not json_valid(raw_in) {
                 truncated_tc = true
                 truncated_name = cname
@@ -1474,6 +1556,7 @@ fn anthropic_stream_acc_finish(acc: AnthropicStreamAcc, ttft_ms: i64, decode_ms:
         i += 1
     }
     raw_buf.push("]")
+    check_tool_call_ids(calls)?
     let mut eff_stop = if acc.stop_reason != "" { acc.stop_reason } else if calls.len() > 0 { "tool_use" } else { "end_turn" }
     if eff_stop == "max_tokens" {
         eff_stop = "length"
@@ -1566,7 +1649,7 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
                 thinking_blocks.push(f"{{\"type\":\"redacted_thinking\",\"data\":{json_escape(data)}}}")
             }
         } else if kind == "tool_use" {
-            let id = json_get_str(blk, "id")?
+            let id = effective_tool_call_id(blk, calls.len())
             let name = json_get_str(blk, "name")?
             let input_json = match json_get_raw(blk, "input") {
                 Ok(r) => r
@@ -1575,6 +1658,7 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
             calls.push(ToolCall(id: id, name: name, input_json: input_json))
         }
     }
+    check_tool_call_ids(calls)?
     let eff_stop = if stop_reason == "max_tokens" { "length" } else { stop_reason }
 
     let mut inp: i64 = 0
@@ -1637,7 +1721,7 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
     if choices.len() == 0 {
         return Err("provider: empty choices")
     }
-    validate_chat_choices(choices)?
+    validate_chat_choices(choices, false)?
     let choice0 = choices[0]
     let stop_reason = provider_stop_reason(choice0, "finish_reason", "stop", false)?
     let msg = json_get_raw(choice0, "message")?
@@ -1652,13 +1736,14 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
             match json_array_items(tcs_raw) {
                 Ok(tcs) {
                     for tc in tcs {
-                        let id = match json_get_str(tc, "id") { Ok(s) => s, Err(_) => "call_0" }
+                        let id = effective_tool_call_id(tc, calls.len())
                         let fn_obj = json_get_raw(tc, "function")?
                         let name = json_get_str(fn_obj, "name")?
-                        let args_str = match json_get_str(fn_obj, "arguments") {
+                        let args = match json_get_str(fn_obj, "arguments") {
                             Ok(s) => s
-                            Err(_) => "{}"
+                            Err(_) => json_get_raw(fn_obj, "arguments").unwrap_or("{}")
                         }
+                        let args_str = if args.trim() == "" { "{}" } else { args }
                         if not json_valid(args_str) {
                             truncated_tc = true
                             break
@@ -1671,7 +1756,8 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
         }
         Err(_) {}
     }
-    let mut eff_stop = stop_reason
+    check_tool_call_ids(calls)?
+    let mut eff_stop = if stop_reason == "max_tokens" { "length" } else { stop_reason }
     if truncated_tc {
         calls = []
         eff_stop = "length"
@@ -1705,7 +1791,7 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
         stop_reason: eff_stop,
         assistant_text: assistant_text,
         tool_calls: calls,
-        raw_content_json: msg,
+        raw_content_json: build_openai_assistant_raw(assistant_text, calls),
         continuation: [],
         usage: TokenUsage(
             input_tokens: safe_in,
@@ -1730,8 +1816,43 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
     ))
 }
 
+priv fn is_responses_endpoint(api_url: str) -> bool {
+    return api_url.contains("/responses")
+}
+
 fn is_openai_endpoint(api_url: str) -> bool {
-    return api_url.contains("/chat/completions")
+    return api_url.contains("/chat/completions") or is_responses_endpoint(api_url)
+}
+
+priv fn call_legacy_responses(api_url: str, api_key: str, model: str, messages: [str], system_prompt: str, max_tokens: i64, timeout_ms: i64, with_tools: bool) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
+    let t0 = now_ms()
+    let timeout = if timeout_ms > 0 { timeout_ms } else { 90000 }
+    let (turn, request_bytes) = call_responses_from_legacy(api_url, api_key, model, messages, system_prompt, max_tokens, timeout, with_tools, t0)?
+    let end = now_ms()
+    let raw = build_openai_assistant_raw(turn.assistant_text, turn.tool_calls)
+    let history = if turn.continuation.len() == 0 { raw } else { raw[0..raw.len() - 1] + ",\"continuation\":[" + str_join(turn.continuation, ",") + "]}" }
+    return Ok(ProviderResponse(
+        stop_reason: turn.stop_reason,
+        assistant_text: turn.assistant_text,
+        tool_calls: turn.tool_calls,
+        raw_content_json: history,
+        continuation: turn.continuation,
+        usage: turn.usage,
+        http_status: turn.http_status,
+        request_bytes: request_bytes,
+        start_ms: t0,
+        end_ms: end,
+        ttft_ms: turn.ttft_ms,
+        decode_ms: max(turn.total_ms - turn.ttft_ms, 1),
+        total_ms: turn.total_ms,
+        decode_tps: turn.decode_tps,
+        cache_hit_pct: turn.cache_hit_pct,
+        provider_name: turn.provider_name,
+        was_streamed: turn.was_streamed,
+        reasoning_chunks: 0,
+        reasoning_chars: 0,
+        reported_cost_micro_usd: turn.reported_cost_micro_usd
+    ))
 }
 
 priv fn read_stream_all_text_deadline(stream: http.StreamResponse, deadline_ms: i64) -> Result<str, str> needs { net, clock } {
@@ -2030,6 +2151,9 @@ fn call_provider_with_ignore(
     provider_ignore: [str]
 ) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
     let eff_max_tokens = if max_tokens <= 0 { 16384 } else { max_tokens }
+    if is_responses_endpoint(api_url) {
+        return call_legacy_responses(api_url, api_key, model, messages_json, canonical_system_prompt(), eff_max_tokens, timeout_ms, true)
+    }
     let use_openai = is_openai_endpoint(api_url)
     let payload = if use_openai {
         build_openai_request_for_url(api_url, model, eff_max_tokens, messages_json, true, provider_ignore, "")
@@ -2050,6 +2174,9 @@ fn call_provider_raw_chat(
     provider_ignore: [str]
 ) -> Result<ProviderResponse, ProviderError> needs { net, clock } {
     let eff_max_tokens = if max_tokens <= 0 { 1024 } else { max_tokens }
+    if is_responses_endpoint(api_url) {
+        return call_legacy_responses(api_url, api_key, model, [make_user_text_message(user_prompt)], system_prompt, eff_max_tokens, timeout_ms, false)
+    }
     let use_openai = is_openai_endpoint(api_url)
     let payload = if use_openai {
         build_openai_raw_chat_request_for_url(api_url, model, system_prompt, user_prompt, eff_max_tokens, provider_ignore, "low")

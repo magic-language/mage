@@ -699,6 +699,10 @@ priv fn has_response_error(body: str) -> bool {
 }
 
 
+priv fn responses_refusal_event(kind: str) -> bool {
+    return kind == "response.refusal.delta" or kind == "response.refusal.done"
+}
+
 priv fn responses_error_event(kind: str) -> bool {
     return adapter_failure_event(kind.trim().to_lower())
 }
@@ -789,11 +793,12 @@ struct ResponsesItems {
     call_ids: Map<str, i64>,
     deltas: [ResponsesDelta],
     response_id: str,
-    saw_done_marker: bool
+    saw_done_marker: bool,
+    saw_refusal: bool
 }
 
 priv fn responses_items_new() -> ResponsesItems {
-    return ResponsesItems(items: [], anonymous_items: [], ids: {}, indices: {}, call_ids: {}, deltas: [], response_id: "", saw_done_marker: false)
+    return ResponsesItems(items: [], anonymous_items: [], ids: {}, indices: {}, call_ids: {}, deltas: [], response_id: "", saw_done_marker: false, saw_refusal: false)
 }
 
 priv fn responses_index(obj: str, key: str, fallback: i64) -> Result<i64, str> {
@@ -995,7 +1000,7 @@ priv fn responses_check_deltas(state: ResponsesItems) -> Result<void, str> {
                 Some(fragments) {
                     let streamed = str_join(fragments, "")
                     let text = responses_text_part(item, part.index)
-                    if not text.starts_with("s:" + streamed) and not text.starts_with("s:" + part.initial_text + streamed) {
+                    if not text.starts_with("s:" + part.initial_text + streamed) {
                         return Err("adapters: conflicting responses streamed text")
                     }
                     grouped.remove(f"{slot}:{part.index}")
@@ -1072,6 +1077,7 @@ priv fn responses_reconcile_event(mut state: ResponsesItems, envelope: str, even
                 return Err("adapters: responses output item missing from completion")
             }
         }
+        if state.saw_refusal { return Err("adapters: responses stream contains a refusal") }
         responses_reconcile_anonymous_items(mut state)?
         return responses_check_deltas(state)
     }
@@ -1094,6 +1100,16 @@ priv fn responses_reconcile_event(mut state: ResponsesItems, envelope: str, even
         let mut record = responses_item_record(item, id, item_index, kind == "response.output_item.done", false)?
         record.call_id = responses_merge_value(j_str_or(envelope, "call_id", ""), record.call_id, false)?
         return responses_track_item(mut state, record)
+    }
+    if responses_refusal_event(kind) {
+        let id = j_str_or(envelope, "item_id", "")
+        let index = responses_index(envelope, "output_index", -1)?
+        if id == "" and index < 0 { return Err("adapters: responses refusal has no item identity") }
+        let part = ResponsesPart(index: responses_index(envelope, "content_index", 0)?, kind: "refusal", text: "", initial_text: "", partial: kind == "response.refusal.delta")
+        let record = ResponsesItem(id: id, index: index, kind: "message", call_id: "", name: "", arguments: "", initial_arguments: "", parts: [part], parts_complete: false, done_seen: false, finalized: false)
+        responses_track_item(mut state, record)?
+        state.saw_refusal = true
+        return Ok()
     }
     let is_function = kind == "response.function_call_arguments.done" or kind == "response.function_call_arguments.delta"
     let added_part = kind == "response.content_part.added"
@@ -1201,24 +1217,6 @@ priv fn parse_responses_result(provider_name: str, model: str, body: str, elapse
     return parse_responses_output(provider_name, model, body, elapsed_ms)
 }
 
-priv fn effective_tool_call_id(obj: str, index: i64) -> str {
-    let call_id = j_str_or(obj, "call_id", "")
-    if call_id != "" { return call_id }
-    let id = j_str_or(obj, "id", "")
-    return if id != "" { id } else { f"call_{index}" }
-}
-
-priv fn check_tool_call_ids(calls: [ToolCall]) -> Result<void, str> {
-    let mut seen: Map<str, bool> = {}
-    for call in calls {
-        if seen.get(call.id).unwrap_or(false) {
-            return Err("adapters: duplicate effective tool call id")
-        }
-        seen.set(call.id, true)
-    }
-    return Ok()
-}
-
 priv fn parse_responses_output(provider_name: str, model: str, body: str, elapsed_ms: i64) -> Result<TurnResult, str> {
     validate_adapter_envelope(body, "responses_output")?
     let output_raw = j_raw_or(body, "output", "[]")
@@ -1322,7 +1320,7 @@ priv fn parse_chat_result(protocol: str, provider_name: str, model: str, body: s
     if choices.len() == 0 {
         return Err("adapters: chat response has empty choices")
     }
-    validate_chat_choices(choices)?
+    validate_chat_choices(choices, false)?
     let c0 = choices[0]
     let reason = provider_stop_reason(c0, "finish_reason", "stop", false)?
     let mut stop_reason = if reason == "max_tokens" { "length" } else { reason }
@@ -1814,12 +1812,7 @@ priv fn cli_wrapper(kind: str) -> bool {
 }
 
 priv fn adapter_failure_event(kind: str) -> bool {
-    for failure in ["failed", "failure", "error", "incomplete", "cancelled", "canceled", "aborted", "timed_out", "timeout", "expired", "denied", "refused", "rejected"] {
-        if kind == failure or kind.ends_with("." + failure) {
-            return true
-        }
-    }
-    return false
+    return provider_failure_event(kind)
 }
 
 priv fn blocked_adapter_event(kind: str) -> bool {
@@ -1872,6 +1865,10 @@ priv fn adapter_opaque_end(body: str, start: i64) -> i64 {
     return pos
 }
 
+priv fn cli_block_event(kind: str) -> bool {
+    return kind == "content_block_start" or kind == "content_block_delta" or kind == "content_block_stop"
+}
+
 priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, wrapper: bool, turn_object: bool, context: str, mut active_turn_id: str) -> Result<i64, str> {
     let first = body.byte_at(start)
     if first != 123 and first != 91 {
@@ -1894,6 +1891,8 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
     let responses_event = policy == "responses_event"
     let allow_progress = (policy == "codex_progress" and wrapper and depth <= 1) or responses_event
     let mut seen: [str] = []
+    let mut open_blocks: Map<i64, str> = {}
+    let mut completed_blocks: Map<i64, bool> = {}
     while body.byte_at(pos) != close {
         let mut key = ""
         let mut codex_id = false
@@ -1911,9 +1910,11 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
         let child_wrapper = if first == 91 { wrapper } else if codex { key == "item" or key == "turn" or key == "response" } else if responses_output { wrapper and (key == "content" or (depth == 0 and key == "output")) } else { cli_wrapper(key) }
         let child_turn = key == "turn" or (first == 91 and turn_object)
         let tools = key == "tools" and body.byte_at(pos) == 91 and ((responses_output and depth == 0) or (responses_event and depth <= 1) or (cli and wrapper))
-        let child_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" { "tool_schema" } else if first == 91 and context != "tool_schema" { context } else { provider_child_context(context, key) }
-        let tool_data = key == "arguments" or key == "input" or key == "partial_json"
-        let opaque = (context == "tool_schema" and key == "parameters") or (not codex and tool_data and provider_tool_data(body[start..envelope_json_end(body, start)], key, context))
+        let block_delta = cli and context == "cli_array_entry" and key == "delta" and j_str_or(body[start..envelope_json_end(body, start)], "type", "") == "content_block_delta"
+        let child_context = if tools { "tools_array" } else if first == 91 and context == "tools_array" and body.byte_at(pos) == 123 { "tool_definition" } else if first == 91 and context != "tool_definition" and context != "tool_function" and context != "tools_array" { if cli and (context == "" or context == "cli_array_entry") { "cli_array_entry" } else { context } } else if context == "tool_definition" and key == "function" and body.byte_at(pos) == 123 { "tool_function" } else if block_delta { "cli_block_delta" } else { provider_child_context(context, key) }
+        let schema = (context == "tool_definition" and key == "input_schema") or ((context == "tool_definition" or context == "tool_function") and key == "parameters")
+        let tool_data = key == "arguments" or key == "input" or (key == "partial_json" and (not cli or context == "cli_block_delta"))
+        let opaque = (schema and body.byte_at(pos) == 123) or (not codex and tool_data and provider_tool_data(body[start..envelope_json_end(body, start)], key, context))
         let end = if opaque { envelope_json_end(body, pos) } else { validate_adapter_value(body, pos, depth + 1, policy, child_wrapper, child_turn, child_context, mut active_turn_id)? }
         let token = body[pos..end]
         if codex_id {
@@ -1922,6 +1923,44 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
                 return Err("adapters: codex jsonl turn_id mismatch")
             }
             active_turn_id = id
+        }
+        if cli and first == 91 and child_context == "cli_array_entry" {
+            let kind = j_str_or(token, "type", "")
+            if cli_block_event(kind) {
+                let index = provider_index(token, "index", -1)?
+                if index < 0 { return Err("adapters: cli_bridge stream block has no index") }
+                let active = open_blocks.get(index).unwrap_or("")
+                if kind == "content_block_start" {
+                    let block = j_raw_or(token, "content_block", "{}")
+                    let block_type = j_str_or(block, "type", "")
+                    if active != "" or completed_blocks.get(index).unwrap_or(false) or not ["tool_use", "text", "thinking", "redacted_thinking"].contains(block_type) {
+                        return Err("adapters: cli_bridge invalid content block start")
+                    }
+                    open_blocks.set(index, block_type)
+                } else {
+                    if active == "" { return Err("adapters: cli_bridge inactive content block") }
+                    if kind == "content_block_stop" {
+                        open_blocks.remove(index)
+                        completed_blocks.set(index, true)
+                    } else {
+                        let delta = j_raw_or(token, "delta", "{}")
+                        let delta_type = j_str_or(delta, "type", "")
+                        let compatible = (active == "tool_use" and delta_type == "input_json_delta" and json_get_str(delta, "partial_json").is_ok()) or (active == "text" and delta_type == "text_delta") or (active == "thinking" and ["thinking_delta", "signature_delta"].contains(delta_type))
+                        if not compatible { return Err("adapters: cli_bridge invalid content block delta") }
+                    }
+                }
+            }
+        }
+        if cli and key == "choices" {
+            let choices = json_array_items(token)?
+            validate_chat_choices(choices, false)?
+            for choice in choices {
+                if provider_failure_event(j_str_or(choice, "finish_reason", "")) { return Err("adapters: cli_bridge incomplete chat choice") }
+            }
+        }
+        if cli and key == "stop_reason" {
+            let reason = provider_stop_reason(body[start..envelope_json_end(body, start)], key, "", true)?
+            if provider_failure_event(reason) { return Err("adapters: cli_bridge incomplete Anthropic message") }
         }
         if cli and key == "response" { response_payload = token }
         if cli and (key == "text" or key == "result" or key == "summary") and json_parse_str(token).unwrap_or("").trim() != "" {
@@ -1941,7 +1980,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
             if not terminal_adapter_status(status) { nonterminal_status = true }
             if status != "completed" and not (allow_progress and adapter_progress_status(status)) { noncompleted_status = true }
         }
-        if policy != "error_only" and (not responses_output or wrapper) {
+        if policy != "error_only" {
             if (key == "is_error" and token == "true") or ((key == "ok" or key == "success") and token == "false") {
                 return Err("adapters: json envelope contains a failure flag")
             }
@@ -1949,8 +1988,11 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
                 let raw_kind = json_parse_str(token).unwrap_or("")
                 let kind = raw_kind.trim().to_lower()
                 if cli {
-                    if blocked_cli_event(kind) or kind == "item.completed" or (key == "type" and kind.starts_with("response.") and raw_kind != "response.completed") {
+                    if blocked_cli_event(kind) or kind == "item.completed" or (kind == "turn.completed" and depth > 0) or (key == "type" and kind.starts_with("response.") and raw_kind != "response.completed") {
                         return Err("adapters: cli_bridge nested error or non-completion event type")
+                    }
+                    if (cli_block_event(kind) and (context != "cli_array_entry" or kind != raw_kind or key != "type")) or (kind == "input_json_delta" and context != "cli_block_delta") {
+                        return Err("adapters: cli_bridge standalone streaming record")
                     }
                     if key == "type" and raw_kind == "response.completed" { response_completion = true }
                     if cli_wrapper(kind) { strict_status = true }
@@ -1958,8 +2000,8 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
                 if policy == "provider" and blocked_adapter_event(kind) {
                     return Err("adapters: json envelope contains an error")
                 }
-                if responses_output and blocked_adapter_event(kind) {
-                    return Err("adapters: responses error output item")
+                if (responses_output or responses_event) and (adapter_failure_event(kind) or (responses_output and blocked_adapter_event(kind)) or (responses_refusal_event(kind) and not (responses_event and depth == 0 and raw_kind == kind))) {
+                    return Err("adapters: responses error or refusal record")
                 }
                 if codex and depth > 0 {
                     if error_item_type(kind) {
@@ -1976,6 +2018,7 @@ priv fn validate_adapter_value(body: str, start: i64, depth: i64, policy: str, w
             pos = adapter_json_ws(body, pos + 1)
         }
     }
+    if open_blocks.len() > 0 { return Err("adapters: cli_bridge unclosed content block") }
     if response_completion {
         if response_payload.starts_with("{") {
             validate_responses_status(response_payload, true)?
@@ -2410,6 +2453,40 @@ fn call_http_adapter_with_account(
 ) -> Result<TurnResult, ProviderError> needs { net, clock } {
     let proto = normalize_protocol(route.protocol, route.base_url)
     let url = adapter_endpoint(proto, route.base_url, route.model)
+    return call_http_adapter_at_url(route, req, api_key, account_id, payload, eff_timeout, t0, url)
+}
+
+fn call_responses_from_legacy(api_url: str, api_key: str, model: str, messages: [str], system_prompt: str, max_tokens: i64, timeout: i64, with_tools: bool, t0: i64) -> Result<(TurnResult, i64), ProviderError> needs { net, clock } {
+    let route = ModelRoute(name: "legacy", protocol: "openai_responses", provider: "openai", model: model, base_url: api_url, api_key_env: "", billing_mode: "api_metered", cli_bin: "", max_tokens: max_tokens, timeout_ms: timeout)
+    let mut history: [CanonicalMessage] = []
+    for msg in messages {
+        let role = j_str_or(msg, "role", "user")
+        let mut calls: [ToolCall] = []
+        for call in json_array_items(j_raw_or(msg, "tool_calls", "[]")).unwrap_or([]) {
+            let fobj = j_raw_or(call, "function", "{}")
+            calls.push(ToolCall(id: effective_tool_call_id(call, calls.len()), name: j_str_or(fobj, "name", ""), input_json: j_str_or(fobj, "arguments", j_raw_or(fobj, "arguments", "{}"))))
+        }
+        let continuation = json_array_items(j_raw_or(msg, "continuation", "[]")).unwrap_or([])
+        history.push(CanonicalMessage(role: role, content: j_str_or(msg, "content", ""), tool_call_id: j_str_or(msg, "tool_call_id", ""), tool_calls: calls, continuation: continuation))
+    }
+    let tools = if with_tools { canonical_tool_specs() } else { [] }
+    let req = TurnRequest(system_prompt: system_prompt, messages: history, tools: tools, max_tokens: max_tokens, timeout_ms: timeout, stream: true, provider_ignore: [], workdir: ".")
+    let payload = build_responses_body(route, req, "", false)
+    let turn = call_http_adapter_at_url(route, req, api_key, "", payload, timeout, t0, api_url)?
+    return Ok((turn, payload.len()))
+}
+
+priv fn call_http_adapter_at_url(
+    route: ModelRoute,
+    req: TurnRequest,
+    api_key: str,
+    account_id: str,
+    payload: str,
+    eff_timeout: i64,
+    t0: i64,
+    url: str
+) -> Result<TurnResult, ProviderError> needs { net, clock } {
+    let proto = normalize_protocol(route.protocol, route.base_url)
     let req_bytes = payload.len()
     let deadline_ms = t0 + eff_timeout
     let want_sse = proto == "openai_codex" or (req.stream and (proto == "openrouter" or proto == "openai_chat" or proto == "anthropic_messages" or proto == "openai_responses" or proto == "github_copilot"))

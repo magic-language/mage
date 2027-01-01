@@ -154,10 +154,10 @@ priv fn deadline_delegate_probe(dir: str, url: str, timeout_ms: i64) -> str {
 }
 
 test "v058 P1 delegation stops a slow child at the one second parent deadline" with fs, exec, net, env, async, rand {
-    let _ = check_deadline_delegate(false)?
+    let _ = check_deadline_delegate(false, false)?
 }
 
-priv fn check_deadline_delegate(preserve: bool) -> Result<i64, str> needs { fs, exec, net, env, async, rand } {
+priv fn check_deadline_delegate(preserve: bool, setup_timeout: bool) -> Result<i64, str> needs { fs, exec, net, env, async, rand } {
     let scratch = f"/tmp/mage_deadline_delegate.1{rand_u64()}"
     let dir = f"{scratch}/repo"
     let base = deadline_test_repo(dir)?
@@ -165,6 +165,8 @@ priv fn check_deadline_delegate(preserve: bool) -> Result<i64, str> needs { fs, 
     let worker = f"{scratch}/worker"
     if preserve {
         install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_delegate_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user; echo checkout-owned > .mage/worktree_owner.json;; esac")?
+    } else if setup_timeout {
+        install_deadline_hook(dir, f"pwd > {worker}; exec sleep 8")?
     }
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
@@ -185,10 +187,9 @@ priv fn check_deadline_delegate(preserve: bool) -> Result<i64, str> needs { fs, 
         let _ = http_get(f"{host}:{port}/shutdown")
     }
     let (rc, out, err) = result?
-    let checked: Result<i64, str> = if rc == 0 { Ok(rc) } else { Err(f"delegation probe failed: {out} {err}") }
-    let _ = checked?
-    assert fs_exists(marker)?
+    if rc != 0 { return Err(f"delegation probe failed: {out} {err}") }
     if preserve {
+        assert fs_exists(marker)?
         assert out.contains("tasks_merged=1")
         assert out.contains("merged=true")
         assert_preservation_note(dir, marker, out)?
@@ -196,11 +197,31 @@ priv fn check_deadline_delegate(preserve: bool) -> Result<i64, str> needs { fs, 
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
     } else {
         assert out.contains("tasks_merged=0")
-        assert out.contains("hard_timeout")
+        if not out.contains("hard_timeout") { return Err(f"missing delegate timeout: {out} {err}") }
         assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
+        if setup_timeout {
+            assert not fs_exists(marker)?
+            assert_setup_preservation(dir, worker, out)?
+        } else {
+            assert fs_exists(marker)?
+        }
     }
     let _ = exec_run("rm", ["-r", "--", scratch], "/tmp", 5000)
     return Ok(0)
+}
+
+priv fn assert_setup_preservation(repo: str, marker: str, out: str) -> Result<void, str> needs { fs, exec } {
+    let path = fs_read_text(marker)?.trim()
+    let branch = deadline_test_git(path, ["symbolic-ref", "--short", "HEAD"])?
+    assert worktree_registered_here(repo, path, branch)
+    let note = f"[preserved branch={branch} worktree={path}]"
+    if not out.contains(note) { return Err(f"missing {note}: {out}") }
+    let _ = exec_run("rm", ["-r", "--", path], "/tmp", 5000)?
+    return Ok()
+}
+
+test "v0519 delegate reports the exact registered worktree after checkout timeout" with fs, exec, net, env, async, rand {
+    let _ = check_deadline_delegate(false, true)?
 }
 
 priv fn install_deadline_hook(dir: str, cmd: str) -> Result<void, str> needs { fs, exec } {
@@ -294,7 +315,7 @@ priv fn assert_preservation_note(dir: str, marker: str, out: str) -> Result<void
 }
 
 test "v058 P0 delegation reports the preserved integration worktree on merge success" with fs, exec, net, env, async, rand {
-    let _ = check_deadline_delegate(true)?
+    let _ = check_deadline_delegate(true, false)?
 }
 
 priv fn install_uncertain_promotion_hook(dir: str, marker: str, undo: bool) -> Result<void, str> needs { fs, exec } {

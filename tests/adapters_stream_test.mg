@@ -728,3 +728,43 @@ test "adapters call_http_adapter returns Err with http status for non 200 sse re
         }
     }
 }
+
+test "D1 Responses streams reject nested failures, refusal identities, and repeated text deltas" with net, fake_clock(4100), async {
+    let call = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{}"}"#
+    let message = r#"{"type":"message","id":"m","content":[{"type":"output_text","text":"ok"}]}"#
+    let done = response_completion_data(call + "," + message)
+    let initial = response_data(r#"{"type":"response.content_part.added","output_index":1,"item_id":"m","content_index":0,"part":{"type":"output_text","text":"o"}}"#)
+    let delta = response_data(r#"{"type":"response.output_text.delta","output_index":1,"item_id":"m","content_index":0,"delta":"k"}"#)
+    assert call_responses_wire(initial + delta + done)?.assistant_text == "ok"
+    assert parse_adapter_response_body("openai_responses", "openai", "model", initial + delta + done, 100)?.tool_calls.len() == 1
+    let repeated = delta.replace(r#""delta":"k""#, r#""delta":"o""#)
+    let refusal = r#"{"type":"response.refusal.done","output_index":0,"item_id":"i","content_index":0,"refusal":"no"}"#
+    for wire in [initial + repeated + done, repeated + repeated + done, response_data(refusal) + done, response_data(refusal.replace("refusal.done", "refusal.delta")) + done, response_data(refusal.replace(r#""item_id":"i""#, r#""item_id":"other""#)) + done, done.replace(r#""status":"completed""#, r#""status":"completed","events":[{"type":"response.failed"}]"#)] {
+        assert parse_adapter_response_body("openai_responses", "openai", "model", wire, 100).is_err()
+        assert call_responses_wire(wire).is_err()
+    }
+}
+
+test "D1 Chat and Anthropic live streams reject index, ID, reason, and input conflicts" with net, fake_clock(4200), async {
+    let call = r#"{"index":0,"id":"c","function":{"name":"write","arguments":"{}"}}"#
+    let chat = r#"{"choices":[{"delta":{"tool_calls":["# + call + r#"]},"finish_reason":"tool_calls","native_finish_reason":"tool_calls"}]}"#
+    let done = response_data("[DONE]")
+    for proto in ["openai_chat", "openrouter"] {
+        assert call_provider_wire(proto, response_data(chat) + done)?.tool_calls.len() == 1
+        for body in [chat.replace(call, call + "," + call), chat.replace(call, call + "," + call.replace("index\":0", "index\":1")), chat.replace(r#""native_finish_reason":"tool_calls""#, r#""native_finish_reason":"content_filter""#)] {
+            assert call_provider_wire(proto, response_data(body) + done).is_err()
+        }
+        for kind in ["refusal", "content_filter", "response.truncated", "command.length", "max_tokens", "response.cancelled"] {
+            assert call_provider_wire(proto, responses_wire_event(kind, "{}") + response_data(chat) + done).is_err()
+        }
+    }
+    let begin = response_data(r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c","name":"write","input":{"path":"a"}}}"#)
+    let close = response_data(r#"{"type":"content_block_stop","index":0}"#)
+    let chunk = response_data(r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"b\"}"}}"#)
+    let finish = response_data(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#) + response_data(r#"{"type":"message_stop"}"#)
+    let proto = "anthropic_messages"
+    assert call_provider_wire(proto, begin + close + finish)?.tool_calls[0].input_json == r#"{"path":"a"}"#
+    assert call_provider_wire(proto, begin.replace(r#"{"path":"a"}"#, "{}") + chunk + close + finish)?.tool_calls[0].input_json == r#"{"path":"b"}"#
+    assert call_provider_wire(proto, begin + chunk + close + finish).is_err()
+    assert call_provider_wire(proto, begin + close + (begin + close).replace(r#""index":0"#, r#""index":1"#) + finish).is_err()
+}
