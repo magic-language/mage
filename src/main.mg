@@ -4578,6 +4578,7 @@ priv fn run_agent_worker_wd_deadline(
 
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
     let mut pending_batch_rejection = false
+    let mut unresolved_check_files: Map<str, bool> = {}
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
@@ -5232,8 +5233,21 @@ priv fn run_agent_worker_wd_deadline(
         let mut batch_has_error = false
         let mut be_i: i64 = 0
         while be_i < resp.tool_calls.len() {
-            if resp.tool_calls[be_i].name != "submit" and (not outcomes[be_i].ok or (outcomes[be_i].ran_check and not outcomes[be_i].check_ok)) {
+            let be_name = resp.tool_calls[be_i].name
+            if be_name != "submit" and (not outcomes[be_i].ok or (outcomes[be_i].ran_check and not outcomes[be_i].check_ok)) {
                 batch_has_error = true
+            }
+            if outcomes[be_i].ran_check {
+                let cp = json_get_str(resp.tool_calls[be_i].input_json, "path").unwrap_or("").trim()
+                if cp != "" {
+                    if outcomes[be_i].check_ok {
+                        unresolved_check_files.remove(cp)
+                    } else {
+                        unresolved_check_files.set(cp, true)
+                    }
+                }
+            } else if be_name == "run" and outcomes[be_i].ok and command_counts_as_verification(outcomes[be_i].output, outcomes[be_i].exit_code) {
+                unresolved_check_files = {}
             }
             be_i += 1
         }
@@ -5246,11 +5260,12 @@ priv fn run_agent_worker_wd_deadline(
             let tc = resp.tool_calls[ti]
             let mut oc = outcomes[ti]
 
-            if oc.ok and oc.is_submit and batch_has_error {
+            if oc.ok and oc.is_submit and (batch_has_error or has_unresolved_inline_checks(workdir, mut unresolved_check_files, hard_deadline_ms)) {
                 oc.ok = false
                 oc.is_submit = false
                 oc.exit_code = 1
-                oc.output = "submit_rejected: earlier tool call or inline check failed in this batch; inspect the error, fix it, and submit in a subsequent turn"
+                pending_batch_rejection = true
+                oc.output = "submit_rejected: earlier tool call or inline check failed; fix the error before submitting"
             }
 
             if oc.ok and oc.is_submit and is_team_mode {
@@ -6571,6 +6586,47 @@ priv fn empty_oracle_report() -> OracleReport {
     )
 }
 
+priv fn has_unresolved_inline_checks(workdir: str, mut unresolved: Map<str, bool>, deadline_ms: i64) -> bool needs { fs, exec, env, clock } {
+    if unresolved.len() == 0 {
+        return false
+    }
+    let keys = unresolved.keys()
+    let env_map: Map<str, str> = {}
+    let magic_bin = resolve_magic_bin()
+    let mut still_failing = false
+    for rel in keys {
+        let full = match safe_resolve_path(workdir, rel) {
+            Ok(p) => p
+            Err(_) {
+                unresolved.remove(rel)
+                continue
+            }
+        }
+        let exists = match fs_exists(full) {
+            Ok(b) => b
+            Err(_) => false
+        }
+        if not exists {
+            unresolved.remove(rel)
+            continue
+        }
+        let cap = deadline_timeout(15000, deadline_ms)
+        match exec_run_ex(magic_bin, ["check", rel], workdir, env_map, "", cap) {
+            Ok(t) {
+                if t.0 == 0 {
+                    unresolved.remove(rel)
+                } else {
+                    still_failing = true
+                }
+            }
+            Err(_) {
+                still_failing = true
+            }
+        }
+    }
+    return still_failing
+}
+
 priv fn resolve_route_api_key_override(route: ModelRoute, fallback_key: str) -> str needs { env } {
     let env_name = route.api_key_env.trim()
     if env_name != "" {
@@ -7704,6 +7760,7 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     let run_id = f"team_{stamp}"
     let wt_root = f"/tmp/mage_wt_{stamp}_{rand_u64()}"
     fs_mkdir_all(wt_root)?
+    let _ = fs_chmod(wt_root, 448)
 
     let total_tasks = recipe.tasks.len()
     let num_workers = min(max_workers, total_tasks)
@@ -9514,6 +9571,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
     let mut next_soft_check_ms = soft_timeout_ms
     watchdog_update_worker(wd, worker_id, task_id, "llm", 0, 0, 0, worker_t0)
     let mut pending_batch_rejection = false
+    let mut unresolved_check_files: Map<str, bool> = {}
 
     while max_turns <= 0 or turns_done < max_turns {
         if should_run_supervisor_checkin(max_turns, turns_done, sup_interval) {
@@ -10394,8 +10452,21 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         let mut batch_has_error = false
         let mut be_i: i64 = 0
         while be_i < resp.tool_calls.len() {
-            if resp.tool_calls[be_i].name != "submit" and (not outcomes[be_i].ok or (outcomes[be_i].ran_check and not outcomes[be_i].check_ok)) {
+            let be_name = resp.tool_calls[be_i].name
+            if be_name != "submit" and (not outcomes[be_i].ok or (outcomes[be_i].ran_check and not outcomes[be_i].check_ok)) {
                 batch_has_error = true
+            }
+            if outcomes[be_i].ran_check {
+                let cp = json_get_str(resp.tool_calls[be_i].input_json, "path").unwrap_or("").trim()
+                if cp != "" {
+                    if outcomes[be_i].check_ok {
+                        unresolved_check_files.remove(cp)
+                    } else {
+                        unresolved_check_files.set(cp, true)
+                    }
+                }
+            } else if be_name == "run" and outcomes[be_i].ok and command_counts_as_verification(outcomes[be_i].output, outcomes[be_i].exit_code) {
+                unresolved_check_files = {}
             }
             be_i += 1
         }
@@ -10406,11 +10477,12 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         while ti < resp.tool_calls.len() {
             let tc = resp.tool_calls[ti]
             let mut oc = outcomes[ti]
-            if oc.ok and oc.is_submit and batch_has_error {
+            if oc.ok and oc.is_submit and (batch_has_error or has_unresolved_inline_checks(workdir, mut unresolved_check_files, hard_deadline_ms)) {
                 oc.ok = false
                 oc.is_submit = false
                 oc.exit_code = 1
-                oc.output = "submit_rejected: earlier tool call or inline check failed in this batch; inspect the error, fix it, and submit in a subsequent turn"
+                pending_batch_rejection = true
+                oc.output = "submit_rejected: earlier tool call or inline check failed; fix the error before submitting"
             }
             let rej_reason = classify_tool_rejection_reason(tc.name, oc.ok, oc.output)
             let (oc_h, oc_t) = capture_worktree_rev_before_deadline(workdir, has_git_repo, hard_deadline_ms)
@@ -11735,7 +11807,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.30 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.31 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11854,7 +11926,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.30 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.31 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

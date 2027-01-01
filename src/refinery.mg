@@ -327,7 +327,20 @@ fn rf_add_worktree(repo: str, path: str, branch: str, base_sha: str, deadline: i
         if remaining < 1500 { return Err(rf_setup_failure("hard_timeout before promotion")) }
         add_deadline -= min(500, remaining / 4)
     }
-    let detail = match rf_git_deadline(repo, ["worktree", "add", "-b", branch, path, base_sha], 30000, add_deadline) {
+    let wt_script = r#"
+umask 0077
+git worktree add -b "$1" "$2" "$3" || exit $?
+chmod 0700 -- "$2" || exit $?
+git -C "$2" ls-files -z | while IFS= read -r -d '' f; do
+    [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$2/$f" ] && [ ! -L "$2/$f" ] || continue
+    m=$(stat -c '%a' -- "$f" 2>/dev/null || true)
+    [ -n "$m" ] || continue
+    if [ "$m" != "600" ] && [ "$m" != "700" ]; then
+        chmod "$m" -- "$2/$f" 2>/dev/null || true
+    fi
+done
+"#
+    let detail = match rf_exec_deadline("bash", ["-c", wt_script, "bash", branch, path, base_sha], repo, 30000, add_deadline, false) {
         Ok(added) {
             let mut message = f"git worktree add failed: {added.2.trim()}"
             if added.0 == 0 {
@@ -1203,12 +1216,20 @@ while IFS= read -r -d '' entry; do
     [ -n "$cur" ] || continue
     orig=$((8#$m))
     now=$((8#$cur))
-    if [ $((orig & 63)) -lt $((now & 63)) ] || [ $((orig & 7)) -lt $((now & 7)) ]; then
-        ux=$((now & 64))
-        target=$(( (orig & ~64) | ux ))
-        if [ $((orig & 64)) -ne 0 ]; then
-            target=$((orig | ux))
-        fi
+    orig_x=$((orig & 64))
+    now_x=$((now & 64))
+    if [ "$orig_x" -eq "$now_x" ]; then
+        target=$orig
+    elif [ "$now_x" -ne 0 ]; then
+        gx=0
+        ox=0
+        [ $((orig & 32)) -ne 0 ] && gx=8
+        [ $((orig & 4)) -ne 0 ] && ox=1
+        target=$((orig | 64 | gx | ox))
+    else
+        target=$((orig & ~73))
+    fi
+    if [ "$target" -ne "$now" ]; then
         chmod "$(printf '%04o' "$target")" -- "$p" || exit 1
     fi
 done
