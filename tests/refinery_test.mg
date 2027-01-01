@@ -897,32 +897,33 @@ test "promotion preserves preexisting locks and honors the uncertain marker" wit
     }
 }
 
-test "cleanup preserves an ignored write made after quarantine rename" with fs, exec, rand, env, fake_clock(2000) {
-    let name = "cleanup preserves an ignored write made after quarantine rename"
+test "cleanup blocks new ignored writes in quarantine and preserves pre-existing ignored writes" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "cleanup blocks new ignored writes in quarantine and preserves pre-existing ignored writes"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
-        t_run_refinery_shim(name, "git", "case $PWD in\n  *.cleanup_*) case \" $* \" in *' status '*) mkdir -p .mage/spill && printf 'late\\n' > .mage/spill/user.txt;; esac;;\nesac")?
+        t_run_refinery_shim(name, "git", "case $PWD in\n  *.cleanup_*) case \" $* \" in *' status '*) if mkdir .mage_late_dir 2>/dev/null; then exit 99; fi;; esac;;\nesac")?
     } else {
         let dir = f"/tmp/mage_test_rf_quarantined_write_{rand_u64()}"
         init_test_repo(dir)?
         fs_write_text(f"{dir}/.git/info/exclude", "/.mage/spill/\n")?
         let iw = create_integration_worktree_deadline(dir, "master", "late_write", now_ms() + 10000)?
+        fs_mkdir_all(f"{iw.worktree_path}/.mage/spill")?
+        fs_write_text(f"{iw.worktree_path}/.mage/spill/user.txt", "late\n")?
         let note = cleanup_integration_worktree(iw)?
         assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
         assert fs_read_text(f"{iw.worktree_path}/.mage/spill/user.txt")? == "late\n"
+        let _ = t_shell(iw.worktree_path, "test -w . && test -w .mage/spill && printf 'ok\\n' >> .mage/spill/user.txt", [])?
         assert tgit_ok(dir, ["rev-parse", iw.temp_branch], 10000)? == iw.base_sha
     }
 }
 
-test "cleanup rechecks status after a writer closes in quarantine" with fs, exec, rand, env, fake_clock(2000) {
-    let name = "cleanup rechecks status after a writer closes in quarantine"
+test "cleanup blocks new file creation during quarantine status check" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "cleanup blocks new file creation during quarantine status check"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
         t_run_refinery_shim(name, "git", r#"
 case $PWD in
   *.cleanup_*) case " $* " in *' status '*)
     status=$("$MAGE_REFINERY_REAL_COMMAND" "$@") || exit $?
-    if [ ! -e late.txt ]; then
-      sh -c 'exec 9>late.txt; printf "late write\n" >&9; exec 9>&-' || exit 1
-    fi
+    perl -MFcntl=O_WRONLY,O_CREAT -MErrno=EACCES -e 'exit(sysopen(my $fd, $ARGV[0], O_WRONLY|O_CREAT, 0644) ? 1 : ($! == EACCES ? 0 : 2))' late.txt || exit 1
     [ -z "$status" ] || printf '%s\n' "$status"
     exit 0;;
   esac;;
@@ -935,11 +936,9 @@ esac
         let parts = iw.temp_branch.split("/")
         let q = f"{iw.worktree_path}.cleanup_{parts[parts.len() - 1]}"
         let note = cleanup_integration_worktree(iw)?
-        assert note == f"[preserved integration_worktree={iw.worktree_path}] integration_worktree_dirty"
+        assert note == ""
         assert not fs_exists(q)?
-        assert fs_read_text(f"{iw.worktree_path}/late.txt")? == "late write\n"
-        assert tgit_ok(iw.worktree_path, ["rev-parse", "HEAD"], 10000)? == iw.base_sha
-        let _ = t_shell(dir, "rm -rf -- \"$1\"", [iw.worktree_path])?
+        assert not fs_exists(iw.worktree_path)?
         let _ = t_shell("/tmp", "rm -rf -- \"$1\"", [dir])?
     }
 }
@@ -978,22 +977,33 @@ priv fn t_commit_cleanup_files(dir: str) -> Result<void, str> needs { fs, exec }
     return Ok()
 }
 
-test "quarantine inventories preserve a tracked write and all parked files" with fs, exec, rand, env, fake_clock(2000) {
-    let name = "quarantine inventories preserve a tracked write and all parked files"
+test "quarantine blocks append and create opens during hash verification and restores owner writes" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "quarantine blocks append and create opens during hash verification and restores owner writes"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
-        t_run_refinery_shim(name, "git", "case $PWD in\n  *.cleanup_*) if [ \"$1\" = ls-files ] && [ \"$2\" = -v ]; then printf 'concurrent\\n' > val.txt || exit 1; fi;;\nesac")?
+        t_run_refinery_shim(name, "git", r#"
+case $PWD:$1 in
+  *.cleanup_*:hash-object)
+    "$MAGE_REFINERY_REAL_COMMAND" "$@" || exit $?
+    perl -MFcntl=O_WRONLY,O_APPEND,O_CREAT -MErrno=EACCES -e '
+      my $a = !sysopen(my $f1, $ARGV[0], O_WRONLY|O_APPEND) && $! == EACCES;
+      my $b = !sysopen(my $f2, $ARGV[1], O_WRONLY|O_CREAT, 0644) && $! == EACCES;
+      exit(($a && $b) ? 0 : 2);
+    ' val.txt late-create.txt || exit 1
+    exit 42;;
+esac
+"#)?
     } else {
         let dir = f"/tmp/mage_test_rf_tracked_late_{rand_u64()}"
         init_test_repo(dir)?
         t_commit_cleanup_files(dir)?
         let iw = create_integration_worktree(dir, "master", "tracked_late")?
         let note = cleanup_integration_worktree(iw)?
-        assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
-        assert note.contains("modified_tracked_file_detected")
-        assert fs_read_text(f"{iw.worktree_path}/val.txt")? == "concurrent\n"
-        assert fs_read_text(f"{iw.worktree_path}/base.txt")? == "base\n"
-        assert fs_read_text(f"{iw.worktree_path}/nested/deep/other.txt")? == "nested data\n"
-        assert tgit_ok(iw.worktree_path, ["rev-parse", "HEAD"], 10000)? == iw.base_sha
+        assert note == f"[preserved integration_worktree={iw.worktree_path}] modified_tracked_file_detected"
+        assert not fs_exists(f"{iw.worktree_path}/late-create.txt")?
+        assert fs_read_text(f"{iw.worktree_path}/val.txt")? == "original\n"
+        let _ = t_shell(iw.worktree_path, "printf 'editable\\n' >> val.txt && printf 'new\\n' > created.txt && test -w nested/deep/other.txt && test -w nested/deep && test -w .git", [])?
+        assert fs_read_text(f"{iw.worktree_path}/val.txt")? == "original\neditable\n"
+        let _ = t_shell("/tmp", "rm -rf -- \"$@\"", [iw.worktree_path, dir])?
     }
 }
 
@@ -1140,18 +1150,21 @@ test "timeout recovery preserves an externally held parked file" with fs, exec, 
     assert fs_read_text(f"{dir}/{parked}")? == "promoted\nheld edit\n"
 }
 
-test "timeout recovery rehashes a parked file after a writer closes" with fs, exec, rand, env, fake_clock(2000) {
-    let name = "timeout recovery rehashes a parked file after a writer closes"
+test "final parked hash blocks append opens and an abort restores owner writes" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "final parked hash blocks append opens and an abort restores owner writes"
     if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
         t_run_refinery_shim(name, "git", r#"
 case "$3:$5:$6" in hash-object:--:*.mage-promotion-recovery_*/parked/base.txt)
-    if [ -e "$2/.git/seen-parked" ] && [ ! -e "$2/.git/wrote-parked" ]; then
+    count=0
+    if [ -f "$2/.git/parked-count" ]; then read -r count < "$2/.git/parked-count"; fi
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$2/.git/parked-count"
+    if [ "$count" -eq 3 ]; then
         "$MAGE_REFINERY_REAL_COMMAND" "$@" || exit $?
-        sh -c 'exec 9>>"$1"; printf "late write\n" >&9; exec 9>&-' sh "$6" || exit 1
-        touch "$2/.git/wrote-parked"
-        exit $?
-    fi
-    touch "$2/.git/seen-parked";;
+        perl -MFcntl=O_WRONLY,O_APPEND -MErrno=EACCES -e 'exit(sysopen(my $fd, $ARGV[0], O_WRONLY|O_APPEND) ? 1 : ($! == EACCES ? 0 : 2))' "$6" || exit 1
+        printf 'EACCES\n' > "$2/.git/parked-append-denied"
+        exit 1
+    fi;;
 esac
 "#)?
     } else {
@@ -1162,10 +1175,13 @@ esac
         let _ = t_shell(dir, "chmod +x \"$1\"", [hook])?
         let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "parked_writer", "true", 10000, [], true, now_ms() + 2000)?
         assert not res.ok
-        assert fs_exists(f"{dir}/.git/wrote-parked")?
+        assert fs_read_text(f"{dir}/.git/parked-append-denied")? == "EACCES\n"
         let parked = t_shell(dir, "for p in .mage-promotion-recovery_*/parked/base.txt; do [ -f \"$p\" ] || exit 1; printf '%s' \"$p\"; done", [])?
-        assert res.error_msg.contains(f"{dir}/{parked}")
-        assert fs_read_text(f"{dir}/{parked}")? == "promoted\nlate write\n"
+        assert res.error_msg.contains("marker retained:")
+        assert fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+        assert fs_read_text(f"{dir}/{parked}")? == "promoted\n"
+        let _ = t_shell(dir, "printf 'editable\\n' >> \"$1\"", [parked])?
+        assert fs_read_text(f"{dir}/{parked}")? == "promoted\neditable\n"
         assert fs_read_text(f"{dir}/base.txt")? == "base\n"
         let _ = t_shell("/tmp", "rm -rf -- \"$1\"", [dir])?
     }

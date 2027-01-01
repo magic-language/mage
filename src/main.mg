@@ -184,6 +184,7 @@ struct RepairRunSummary {
     max_waves: i64
     initial_score: i64
     final_score: i64
+    final_score_verified: bool
     total: i64
     initial_holdout_score: i64
     final_holdout_score: i64
@@ -2596,6 +2597,7 @@ printf '%s\0' /proc/[0-9]*/cwd /proc/[0-9]*/fd/[0-9]* |
 }
 
 priv fn cleanup_check_quarantine(repo: str, q: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
+    let _ = worker_cleanup_command(repo, "find", [q, "-depth", "(", "-type", "f", "-o", "-type", "d", ")", "-exec", "chmod", "a-w", "--", "{}", "+"], deadline_ms)?
     cleanup_check_open_paths(repo, q, deadline_ms)?
     let index = worker_cleanup_command(q, "git", ["ls-files", "-v", "-z"], deadline_ms)?
     for entry in worker_cleanup_nul_fields(index)? {
@@ -2631,10 +2633,17 @@ priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: st
         Ok(_) {}
     }
     let q = f"{path}.cleanup_{rand_u64()}"
+    let qrm = f"{q}.rm"
     let renamed = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", path, q], deadline_ms)
     let outcome = match renamed {
         Ok(_) => match cleanup_check_quarantine(repo, q, pre_existing, runtime_files, deadline_ms) {
-            Ok(_) => worker_cleanup_command(repo, "rm", ["-rf", "--one-file-system", "--", q], deadline_ms)
+            Ok(_) => match worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", q, qrm], deadline_ms) {
+                Ok(_) => match worker_cleanup_command(repo, "find", [qrm, "-type", "d", "-exec", "chmod", "u+w", "--", "{}", "+"], deadline_ms) {
+                    Ok(_) => worker_cleanup_command(repo, "rm", ["-rf", "--one-file-system", "--", qrm], deadline_ms)
+                    Err(e) => Err(e)
+                }
+                Err(e) => Err(e)
+            }
             Err(e) => Err(e)
         }
         Err(e) => Err(e)
@@ -2643,16 +2652,23 @@ priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: st
         Ok(_) => ""
         Err(e) => e
     }
-    if fs_exists(q).unwrap_or(false) {
+    let live_q = if fs_exists(qrm).unwrap_or(false) { qrm } else if fs_exists(q).unwrap_or(false) { q } else { "" }
+    if live_q != "" {
         if reason == "" { reason = "quarantine removal incomplete" }
-        let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", q, path], deadline_ms)
-    }
-    if fs_exists(q).unwrap_or(false) {
-        if fs_is_dir(q) {
-            let _ = worker_cleanup_command(repo, "git", ["worktree", "repair", q], deadline_ms)
-            let _ = worker_cleanup_command(repo, "git", ["worktree", "unlock", "--", q], deadline_ms)
+        match rf_restore_file_writes(repo, live_q) {
+            Ok(_) {
+                let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", live_q, path], deadline_ms)
+            }
+            Err(e) { reason = append_report_note(reason, e) }
         }
-        if fs_exists(q).unwrap_or(false) { return cleanup_preserved_result(label, q, reason) }
+    }
+    let rem_q = if fs_exists(qrm).unwrap_or(false) { qrm } else if fs_exists(q).unwrap_or(false) { q } else { "" }
+    if rem_q != "" {
+        if fs_is_dir(rem_q) {
+            let _ = worker_cleanup_command(repo, "git", ["worktree", "repair", rem_q], deadline_ms)
+            let _ = worker_cleanup_command(repo, "git", ["worktree", "unlock", "--", rem_q], deadline_ms)
+        }
+        if fs_exists(rem_q).unwrap_or(false) { return cleanup_preserved_result(label, rem_q, reason) }
     }
     let _ = worker_cleanup_command(repo, "git", ["worktree", "unlock", "--", path], deadline_ms)
     if fs_exists(path).unwrap_or(false) { return cleanup_preserved_result(label, path, reason) }
@@ -6105,6 +6121,16 @@ priv fn promotion_marker_path(iw: IntegrationWorktree) -> Result<str, str> needs
     let gitdir = pointer[8..]
     let common = fs_read_text(f"{gitdir}/commondir")?.trim()
     if common == "" { return Err("invalid common git directory") }
+    if common == "../.." or common == "../../" {
+        let mut split: i64 = -1
+        let mut pos: i64 = 0
+        let prefix = "/worktrees/"
+        while pos + prefix.len() <= gitdir.len() {
+            if gitdir[pos..pos + prefix.len()] == prefix { split = pos }
+            pos += 1
+        }
+        if split > 0 { return Ok(f"{gitdir[..split]}/mage-promotion-uncertain") }
+    }
     let dir = if common.starts_with("/") { common } else { f"{gitdir}/{common}" }
     return Ok(f"{dir}/mage-promotion-uncertain")
 }
@@ -6114,11 +6140,20 @@ priv fn post_promotion_timeout(note: str) -> bool {
 }
 
 priv fn promotion_uncertain(note: str) -> bool {
-    return note.starts_with("promotion_uncertain:") or note.contains("uncertain_marker=present") or note.contains("uncertain_marker=unknown")
+    return note.contains("promotion_uncertain:") or note.contains("[uncertain_marker=present") or note.contains("[uncertain_marker=unknown")
+}
+
+priv fn promotion_completed_after_timeout(note: str) -> bool {
+    return post_promotion_timeout(note) and note.contains("[ref_advanced=true checkout_verified=true]") and not promotion_uncertain(note)
+}
+
+priv fn has_promotion_timeout(note: str) -> bool {
+    return post_promotion_timeout(note) or note.contains("hard_timeout before promotion") or note.contains("hard_timeout during promotion")
 }
 
 priv fn merge_timeout_note(merged: bool, detail: str) -> str {
-    let phase = if merged { "after promotion" } else if promotion_uncertain(detail) { "during promotion (outcome uncertain)" } else { "before promotion" }
+    if has_promotion_timeout(detail) { return detail }
+    let phase = if merged or detail.contains("[ref_advanced=true ") { "after promotion" } else if promotion_uncertain(detail) { "during promotion (outcome uncertain)" } else { "before promotion" }
     return append_report_note(f"hard_timeout {phase}", detail)
 }
 
@@ -6127,31 +6162,28 @@ priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, de
     match promote_integration_commit_deadline(iw, sha, tree, deadline_ms) {
         Ok(_) => return Ok()
         Err(e) {
-            let timed_out = e.starts_with("hard_timeout") or e.contains("hard_timeout during promotion") or deadline_expired(deadline_ms)
+            let timed_out = e.starts_with("hard_timeout") or has_promotion_timeout(e) or deadline_expired(deadline_ms)
             if not (timed_out or promotion_uncertain(e)) { return Err(e) }
             let marker = promotion_marker_path(iw)
             let mut state = "unknown"
+            let mut observed = "unknown"
             if marker.is_ok() {
                 let path = marker.unwrap_or("")
                 let present = fs_exists(path)
-                if present.is_ok() {
-                    state = if present.unwrap_or(false) { f"present marker={path}" } else { "absent" }
-                }
-            }
-            let mut advanced = false
-            if timed_out and marker.is_ok() {
-                let path = marker.unwrap_or("")
+                state = if present.is_err() { f"unknown marker={path}" } else if present.unwrap_or(false) { f"present marker={path}" } else { "absent" }
                 let suffix = "/mage-promotion-uncertain"
                 let common = path[..path.len() - suffix.len()]
-                let actual = fs_read_text(f"{common}/refs/heads/{iw.base_branch}")
-                advanced = actual.is_ok() and actual.unwrap_or("").trim() == sha
+                let actual = fs_read_text(f"{common}/refs/heads/{iw.base_branch}").unwrap_or("").trim()
+                observed = if actual == sha { "true" } else if actual == iw.base_sha { "false" } else { "unknown" }
             }
-            let detail = if advanced and not post_promotion_timeout(e) {
-                if e == "hard_timeout before promotion" { "hard_timeout after promotion" } else { f"hard_timeout after promotion: {e}" }
-            } else {
-                e
-            }
-            return Err(f"{detail} [uncertain_marker={state}]")
+            let timing = if observed == "true" { "hard_timeout after promotion (base branch already advanced)" } else { "hard_timeout before promotion" }
+            let detail = if not e.contains("[ref_advanced=") {
+                f"{e} [ref_advanced={observed} checkout_verified=false]"
+            } else if observed != "unknown" and e.contains("[ref_advanced=unknown ") {
+                e.replace("[ref_advanced=unknown ", f"[ref_advanced={observed} ").replace("hard_timeout during promotion (base branch state unverified)", timing)
+            } else { e }
+            let note = f"{detail} [uncertain_marker={state}]"
+            return Err(if timed_out { merge_timeout_note(false, note) } else { note })
         }
     }
 }
@@ -6203,7 +6235,7 @@ priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_c
     match promote_before_deadline(iw, sha, tree, deadline_ms) {
         Ok(_) => return Ok(("", "", 0))
         Err(e) {
-            if post_promotion_timeout(e) and not promotion_uncertain(e) { return Ok(("", e, 0)) }
+            if promotion_completed_after_timeout(e) { return Ok(("", e, 0)) }
             let phase = if e.starts_with("hard_timeout") { "hard_timeout" } else if e.starts_with("dirty_after_verify") or e.starts_with("base_dirty") or e.starts_with("base_moved") or e.starts_with("symlink_escape") or e.starts_with("rename_ownership_violation") {
                 e.split(":")[0]
             } else if e.starts_with("promote_head_mismatch") or e.starts_with("promote_tree_mismatch") {
@@ -7057,7 +7089,7 @@ priv fn team_worker_loop(
                                                                 merge_ok = true
                                                             }
                                                             Err(pe) {
-                                                                if post_promotion_timeout(pe) {
+                                                                if promotion_completed_after_timeout(pe) {
                                                                     merge_ok = true
                                                                     lock oracle_mu as mut cur_or {
                                                                         cur_or = new_or
@@ -7566,6 +7598,7 @@ priv fn run_repair_core_with_routes_deadline(
     let oracle_mu = Mutex.new(init_oracle)
     let mut current_oracle = init_oracle
     let mut waves_summaries: [RepairWaveSummary] = []
+    let mut final_score_verified = true
     let mut waves_run: i64 = 0
     let mut stop_reason = "max_waves_reached"
     let mut total_preserved: i64 = 0
@@ -7714,6 +7747,9 @@ priv fn run_repair_core_with_routes_deadline(
         while ri < n_clusters {
             let rep = recv(report_ch)
             if rep.failure_phase == "hard_timeout" { wave_timed_out = true }
+            if promotion_uncertain(rep.error_msg) or rep.error_msg.contains(" checkout_verified=false]") {
+                final_score_verified = false
+            }
             if not rep.pricing_known {
                 all_pricing_known = false
             }
@@ -7738,10 +7774,10 @@ priv fn run_repair_core_with_routes_deadline(
         waves_summaries.push(RepairWaveSummary(
             wave: wave,
             start_score: start_score,
-            end_score: current_oracle.score,
+            end_score: if final_score_verified { current_oracle.score } else { -1 },
             total: current_oracle.total,
             start_holdout_score: start_holdout,
-            end_holdout_score: current_oracle.holdout_score,
+            end_holdout_score: if final_score_verified { current_oracle.holdout_score } else { -1 },
             holdout_total: current_oracle.holdout_total,
             clusters_attempted: n_clusters,
             merges_ok: wave_merged,
@@ -7751,6 +7787,10 @@ priv fn run_repair_core_with_routes_deadline(
 
         if wave_timed_out or deadline_expired(run_deadline_ms) {
             stop_reason = "hard_timeout"
+            break
+        }
+        if not final_score_verified {
+            stop_reason = "promotion_uncertain"
             break
         }
         if oracle_is_complete(max(current_oracle.score, 0), max(current_oracle.total, 0), max(current_oracle.holdout_score, 0), max(current_oracle.holdout_total, 0)) {
@@ -7789,17 +7829,18 @@ priv fn run_repair_core_with_routes_deadline(
 
     if deadline_expired(run_deadline_ms) { stop_reason = "hard_timeout" }
     return Ok(RepairRunSummary(
-        ok: is_complete and stop_reason != "hard_timeout" and not snap.refinery_poisoned,
+        ok: is_complete and final_score_verified and stop_reason != "hard_timeout" and not snap.refinery_poisoned,
         run_id: run_id,
         repo_dir: repo_dir,
         base_branch: base_branch,
         waves_run: waves_run,
         max_waves: max_waves,
         initial_score: init_oracle.score,
-        final_score: current_oracle.score,
+        final_score: if final_score_verified { current_oracle.score } else { -1 },
+        final_score_verified: final_score_verified,
         total: current_oracle.total,
         initial_holdout_score: init_oracle.holdout_score,
-        final_holdout_score: current_oracle.holdout_score,
+        final_holdout_score: if final_score_verified { current_oracle.holdout_score } else { -1 },
         holdout_total: current_oracle.holdout_total,
         stop_reason: stop_reason,
         total_cost_micro_usd: run_sum.total_cost_micro_usd,
@@ -8002,6 +8043,7 @@ priv fn cmd_repair(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, e
     )?
     print(json_encode(summary))
     if not summary.ok {
+        if not summary.final_score_verified { return Err(f"repair finished with unverified checkout score stop_reason={summary.stop_reason}") }
         return Err(f"repair finished with score={summary.final_score}/{summary.total} holdout={summary.final_holdout_score}/{summary.holdout_total} stop_reason={summary.stop_reason}")
     }
     return Ok(0)
@@ -8514,10 +8556,20 @@ struct DelegateSubtaskOutcome {
     unknown_cost_turns: i64
 }
 
-priv fn append_preserved_notes(text: str, mut notes: [str]) {
+priv fn append_recovery_notes(text: str, mut notes: [str]) {
+    if text.contains("[ref_advanced=") {
+        let phase = if post_promotion_timeout(text) { "hard_timeout after promotion" } else if text.contains("hard_timeout before promotion") { "hard_timeout before promotion" } else if text.contains("hard_timeout during promotion") { "hard_timeout during promotion" } else { "" }
+        if phase != "" and not str_list_contains(notes, phase) { notes.push(phase) }
+    }
+    for prefix in ["[ref_advanced=", "[uncertain_marker=", "[preserved "] {
+        append_tagged_report_notes(text, prefix, mut notes)
+    }
+}
+
+priv fn append_tagged_report_notes(text: str, prefix: str, mut notes: [str]) {
     let mut offset: i64 = 0
     while offset < text.len() {
-        let start = text[offset..].find("[preserved ")
+        let start = text[offset..].find(prefix)
         if start < 0 { break }
         offset += start
         let end = text[offset..].find("]")
@@ -8878,7 +8930,7 @@ fn execute_delegate_tool(
         total_turns += oc.turns
         total_cost += oc.cost_micro_usd
         total_unk += oc.unknown_cost_turns
-        append_preserved_notes(note, mut preserved_notes)
+        append_recovery_notes(note, mut preserved_notes)
         sb.push(f"\n- {oc.task_id}: merged={ok_merge} {note}")
     }
     remove_empty_worktree_root(wt_root, parent_deadline_ms)
@@ -9880,7 +9932,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                         }
                     }
                     Err(e) {
-                        append_preserved_notes(e, mut preserved_notes)
+                        append_recovery_notes(e, mut preserved_notes)
                         outcomes.push(ToolExecOutcome(
                         ok: false,
                         output: e,
@@ -10957,12 +11009,12 @@ priv fn cmd_session(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, 
             outcome: out_enum,
             turns_used: rsum.waves_run,
             tasks_total: rsum.total,
-            tasks_merged: rsum.final_score,
+            tasks_merged: max(0, rsum.final_score),
             cost_micro_usd: rsum.total_cost_micro_usd,
             pricing_known: rsum.pricing_known,
             unknown_cost_turns: rsum.unknown_cost_turns,
             verify_status: rsum.stop_reason,
-            summary: f"repair score={rsum.final_score}/{rsum.total} holdout={rsum.final_holdout_score}/{rsum.holdout_total}"
+            summary: if rsum.final_score_verified { f"repair score={rsum.final_score}/{rsum.total} holdout={rsum.final_holdout_score}/{rsum.holdout_total}" } else { "repair checkout score unverified" }
         )
         if intent.json_output {
             print(json_encode(rsum))
@@ -11186,7 +11238,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.15 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.16 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11299,7 +11351,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.15 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.16 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

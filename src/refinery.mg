@@ -773,7 +773,13 @@ priv fn rf_recover_checkout(cwd: str, sha: str, cur_sha: str, merged_sha: str, a
     let scratch = raw[..raw.len() - 1]
     match rf_recover_staged_paths(cwd, scratch, paths, before, after, was_added, materialize.to_str(), deadline) {
         Ok(_) {}
-        Err(e) { return Err(f"{e} [preserved recovery_files={scratch}]") }
+        Err(e) {
+            let reason = match rf_restore_file_writes(cwd, f"{scratch}/parked") {
+                Ok(_) => e
+                Err(thaw) => f"{e}; {thaw}"
+            }
+            return Err(f"{reason} [preserved recovery_files={scratch}]")
+        }
     }
     let _ = rf_command_deadline("find", [scratch, "-depth", "-type", "d", "-exec", "rmdir", "--", "{}", ";"], cwd, "", deadline)?
     if new_dirs != "" {
@@ -798,9 +804,12 @@ priv fn rf_recover_staged_paths(cwd: str, scratch: str, paths: [str], before: [s
             return Err(rf_promotion_concurrent_error(was_added[i]))
         }
         if before[i] != "" {
-            let moved = rf_move_quarantine_file(cwd, parked, p, deadline)
+            rf_move_quarantine_file(cwd, parked, p, deadline)?
+            let parked_file = f"{parked}/{p}"
+            let _ = rf_command_deadline("find", [parked_file, "-type", "f", "-exec", "chmod", "a-w", "--", "{}", "+"], cwd, "", deadline)?
             let staged = rf_file_identity(parked, cwd, p, deadline)
-            if moved.is_err() or staged.is_err() or staged.unwrap_or("") != before[i] {
+            if staged.is_err() or staged.unwrap_or("") != before[i] {
+                rf_restore_file_writes(cwd, parked_file)?
                 let _ = rf_move_quarantine_file(parked, cwd, p, deadline)
                 return Err(rf_promotion_concurrent_error(was_added[i]))
             }
@@ -812,11 +821,54 @@ priv fn rf_recover_staged_paths(cwd: str, scratch: str, paths: [str], before: [s
             }
         }
     }
-    rf_check_open_paths(scratch, deadline)?
-    rf_verify_parked_files(cwd, parked, paths, before, was_added, deadline)?
-    rf_check_open_paths(scratch, deadline)?
-    rf_verify_parked_files(cwd, parked, paths, before, was_added, deadline)?
-    let _ = rf_command_deadline("rm", ["-rf", "--", parked], cwd, "", deadline)?
+    return rf_cleanup_parked_files(cwd, scratch, parked, paths, before, was_added, deadline)
+}
+
+priv fn rf_cleanup_parked_files(cwd: str, scratch: str, parked: str, paths: [str], before: [str], was_added: [bool], deadline: i64) -> Result<void, str> needs { clock, exec } {
+    match rf_command_deadline("find", [parked, "-depth", "(", "-type", "f", "-o", "-type", "d", ")", "-exec", "chmod", "a-w", "--", "{}", "+"], cwd, "", deadline) {
+        Ok(_) {}
+        Err(e) {
+            let _ = rf_restore_file_writes(cwd, parked)
+            return Err(e)
+        }
+    }
+    match rf_check_open_paths(scratch, deadline) {
+        Ok(_) {}
+        Err(e) {
+            let _ = rf_restore_file_writes(cwd, parked)
+            return Err(e)
+        }
+    }
+    match rf_verify_parked_files(cwd, parked, paths, before, was_added, deadline) {
+        Ok(_) {}
+        Err(e) {
+            let _ = rf_restore_file_writes(cwd, parked)
+            return Err(e)
+        }
+    }
+    match rf_check_open_paths(scratch, deadline) {
+        Ok(_) {}
+        Err(e) {
+            let _ = rf_restore_file_writes(cwd, parked)
+            return Err(e)
+        }
+    }
+    match rf_verify_parked_files(cwd, parked, paths, before, was_added, deadline) {
+        Ok(_) {}
+        Err(e) {
+            let _ = rf_restore_file_writes(cwd, parked)
+            return Err(e)
+        }
+    }
+    match rf_command_deadline("sh", ["-c", "p=$1; r=\"${p}.rm\"; mv --no-copy -nT -- \"$p\" \"$r\" && [ ! -e \"$p\" ] && [ ! -L \"$p\" ] || exit 1; find \"$r\" -type d -exec chmod u+w -- {} + && rm -rf -- \"$r\" && [ ! -e \"$r\" ] && [ ! -L \"$r\" ]", "sh", parked], cwd, "", deadline) {
+        Ok(_) {}
+        Err(e) {
+            let parked_rm = f"{parked}.rm"
+            let _ = rf_restore_file_writes(cwd, parked_rm)
+            let _ = rf_restore_file_writes(cwd, parked)
+            return Err(e)
+        }
+    }
     return Ok()
 }
 
@@ -947,20 +999,22 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
     if timed_out {
         let (state, recovery_error) = rf_recover_promotion(cwd, branch_ref, cur_sha, merged_sha, checked_out, locks, added, modified, new_dirs, hard_deadline_ms)
         let timing = if state == "advanced" { "hard_timeout after promotion (base branch already advanced)" } else if state == "unchanged" { "hard_timeout before promotion" } else { "hard_timeout during promotion (base branch state unverified)" }
+        let advanced = if state == "advanced" { "true" } else if state == "unchanged" { "false" } else { "unknown" }
+        let status = f"[ref_advanced={advanced} checkout_verified={recovery_error == ""}]"
         if recovery_error != "" {
             if state == "advanced" {
-                return Err(f"{timing}; promotion_uncertain: {recovery_error}; marker retained: {marker}")
+                return Err(f"{timing}; promotion_uncertain: {recovery_error}; marker retained: {marker} {status}")
             }
-            return Err(f"promotion_uncertain: {recovery_error}; {timing}; marker retained: {marker}")
+            return Err(f"promotion_uncertain: {recovery_error}; {timing}; marker retained: {marker} {status}")
         }
         match rf_clear_promotion_marker(cwd, marker, hard_deadline_ms) {
             Ok(_) {}
-            Err(e) { return Err(f"{timing}; {e}; marker not verified cleared") }
+            Err(e) { return Err(f"{timing}; {e}; marker not verified cleared {status}") }
         }
         if state == "advanced" {
-            return Err(f"{timing}; uncertain marker cleared")
+            return Err(f"{timing}; uncertain marker cleared {status}")
         }
-        return Err(timing)
+        return Err(f"{timing} {status}")
     }
     if rc != 0 {
         let blocked = err.contains(".lock") or err.contains("File exists") or err.contains("Unable to create")
@@ -986,10 +1040,11 @@ priv fn rf_promote_base(iw: IntegrationWorktree, cwd: str, checked_out: bool, me
             match rf_clear_promotion_marker(cwd, marker, hard_deadline_ms) {
                 Ok(_) { return Ok() }
                 Err(e) {
+                    let status = "[ref_advanced=true checkout_verified=true]"
                     if rf_check_deadline(hard_deadline_ms).is_err() {
-                        return Err(f"hard_timeout after promotion (base branch already advanced); {e}; marker not verified cleared")
+                        return Err(f"hard_timeout after promotion (base branch already advanced); {e}; marker not verified cleared {status}")
                     }
-                    return Err(e)
+                    return Err(f"{e} {status}")
                 }
             }
         }
@@ -1154,6 +1209,19 @@ priv fn rf_command_deadline(cmd: str, args: [str], cwd: str, input: str, deadlin
     return Ok(out)
 }
 
+fn rf_restore_file_writes(cwd: str, path: str) -> Result<void, str> needs { exec } {
+    let vars: Map<str, str> = {}
+    let script = "if [ -e \"$1\" ]; then find \"$1\" -type d -exec chmod u+w -- {} + && find \"$1\" -type f -exec chmod u+w -- {} +; fi"
+    match exec_run_ex("sh", ["-c", script, "sh", path], cwd, vars, "", 1000) {
+        Ok(result) {
+            let (rc, _, err) = result
+            if rc == 0 { return Ok() }
+            return Err(f"restoring writable files failed: {rf_clip(err.trim(), 300)}")
+        }
+        Err(e) { return Err(f"restoring writable files failed: {e}") }
+    }
+}
+
 priv fn rf_open_paths_script() -> str {
     return "[ -d /proc/$$/fd ] && [ -L /proc/$$/cwd ] || exit 2; export LC_ALL=C; root=$(readlink -f -- \"$1\") || exit 2; skip=$2; links() { for p in /proc/[0-9]*; do case $p in /proc/$$|/proc/$PPID|/proc/$skip) continue;; esac; [ -r \"$p/fd\" ] && [ -x \"$p/fd\" ] || continue; for link in \"$p\"/cwd \"$p\"/fd/[0-9]*; do [ -L \"$link\" ] && printf '%s\\0' \"$link\"; done; done; }; reader=readlink; if command -v gnureadlink >/dev/null 2>&1; then reader=gnureadlink; fi; pattern=$(printf '%s' \"$root\" | sed 's/[][\\.^$*]/\\\\&/g') || exit 2; case $pattern in *'\n'*) exit 2;; esac; if ! \"$reader\" -z -- /proc/$$/fd/not-a-descriptor /proc/$$/cwd | grep -z -q .; then exit 2; fi; links | xargs -0 -r \"$reader\" -z -- 2>/dev/null | grep -z -q -e \"^$pattern/\" -e \"^$pattern$\" -e \"^$pattern (deleted)$\"; case $? in 0) printf '%s' \"$root\";; 1) exit 0;; *) exit 2;; esac"
 }
@@ -1215,9 +1283,23 @@ priv fn rf_cleanup_worktree(repo: str, wp: str, branch: str, q: str, budget: i64
     }
     let verify_batch = "expected=; n=$#; while [ \"$n\" -gt 0 ]; do [ \"$n\" -ge 3 ] || exit 1; mode=$1; oid=$2; p=./$3; shift 3; n=$((n - 3)); case $mode in 100644|100755) [ -f \"$p\" ] && [ ! -L \"$p\" ] || exit 1; set -- \"$@\" \"$p\"; expected=\"$expected\n$oid\";; 120000) [ -L \"$p\" ] || exit 1; actual=$(readlink -n -- \"$p\" | git hash-object --stdin) || exit 1; [ \"$actual\" = \"$oid\" ] || exit 1;; *) exit 1;; esac; done; [ \"$#\" -eq 0 ] && exit 0; actual=$(git hash-object --no-filters -- \"$@\") && [ \"$actual\" = \"${expected#?}\" ]"
     let script = r#"
-wp=$1; q=$2; branch=$3; verify=$4; open_scan=$5
+wp=$1; q=$2; branch=$3; verify=$4; open_scan=$5; qrm="${q}.rm"
 present() { [ -e "$1" ] || [ -L "$1" ]; }
-restore() { reason=$1; if [ "$moved" = yes ] && present "$q"; then mv --no-copy -nT -- "$q" "$wp"; fi; printf '%s' "$reason"; exit 1; }
+restore() {
+  reason=$1
+  src=""
+  if [ "$moved" = yes ]; then
+    if present "$qrm"; then src="$qrm"; elif present "$q"; then src="$q"; fi
+  fi
+  if [ -n "$src" ]; then
+    if find "$src" -type d -exec chmod u+w -- {} + && find "$src" -type f -exec chmod u+w -- {} +; then
+      mv --no-copy -nT -- "$src" "$wp"
+    else
+      reason="$reason; restoring writable files failed"
+    fi
+  fi
+  printf '%s' "$reason"; exit 1
+}
 check_open() {
   holder=$(sh -c "$open_scan" sh "$q" "$$") || restore open_fd_check_failed
   [ -z "$holder" ] || restore open_fd_or_cwd
@@ -1226,12 +1308,13 @@ check_status() {
   status=$(cd -- "$q" && git --no-optional-locks -c core.fileMode=true -c core.fsmonitor=false -c core.untrackedCache=false status --porcelain --ignored=matching --untracked-files=all --ignore-submodules=none) || restore worktree_status_failed
   [ -z "$status" ] || restore integration_worktree_dirty
 }
-if present "$q"; then restore existing_quarantine; fi
+if present "$q" || present "$qrm"; then restore existing_quarantine; fi
 if [ -n "$wp" ] && present "$wp"; then
   [ -d "$wp" ] && [ ! -L "$wp" ] || restore quarantine_path_invalid
   mv --no-copy -nT -- "$wp" "$q" || restore quarantine_rename_failed
   present "$wp" && restore quarantine_rename_failed
   moved=yes
+  find "$q" -depth \( -type f -o -type d \) -exec chmod a-w -- {} + || restore quarantine_read_only_failed
   check_open
   [ -f "$q/.git" ] && [ ! -L "$q/.git" ] || restore invalid_worktree_pointer
   check_status
@@ -1243,8 +1326,11 @@ if [ -n "$wp" ] && present "$wp"; then
   (cd -- "$q" && { git ls-tree -r -z --format='%(objectmode)%x00%(objectname)%x00%(path)' HEAD || printf 'invalid\0invalid\0invalid\0'; } | xargs -0 -r -n 300 -x sh -c "$verify" sh) || restore modified_tracked_file_detected
   check_open
   check_status
-  rm -rf -- "$q" || restore quarantine_remove_failed
-  if present "$q"; then restore quarantine_remove_incomplete; fi
+  mv --no-copy -nT -- "$q" "$qrm" || restore quarantine_remove_rename_failed
+  present "$q" && restore quarantine_remove_rename_failed
+  find "$qrm" -type d -exec chmod u+w -- {} + || restore quarantine_remove_chmod_failed
+  rm -rf -- "$qrm" || restore quarantine_remove_failed
+  if present "$qrm"; then restore quarantine_remove_incomplete; fi
 fi
 if [ -n "$wp" ] && present "$wp"; then restore worktree_path_reappeared; fi
 git worktree prune --expire now || restore worktree_prune_failed
@@ -1270,7 +1356,21 @@ exit 0
         }
         Err(e) { reason = if e == "timeout" { "hard_timeout during worktree cleanup" } else { e } }
     }
-    if rf_path_present(q) { return Ok((q, reason)) }
+    let qrm = f"{q}.rm"
+    if rf_path_present(qrm) {
+        match rf_restore_file_writes(repo, qrm) {
+            Ok(_) {}
+            Err(e) { reason = f"{reason}; {e}" }
+        }
+        return Ok((qrm, reason))
+    }
+    if rf_path_present(q) {
+        match rf_restore_file_writes(repo, q) {
+            Ok(_) {}
+            Err(e) { reason = f"{reason}; {e}" }
+        }
+        return Ok((q, reason))
+    }
     if rf_path_present(wp) { return Ok((wp, reason)) }
     return Err(f"cleanup_failed: {reason}")
 }

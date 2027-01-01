@@ -297,6 +297,27 @@ test "v058 P0 delegation reports the preserved integration worktree on merge suc
     let _ = check_deadline_delegate(true)?
 }
 
+priv fn install_uncertain_promotion_hook(dir: str, marker: str, undo: bool) -> Result<void, str> needs { fs, exec } {
+    let hook = f"{dir}/.git/hooks/post-merge"
+    let action = if undo { "printf 'broken\\n' > val.txt" } else { "true" }
+    fs_write_text(hook, f"#!/bin/sh\nif [ \"$PWD\" = {dir} ]; then git rev-parse HEAD > {marker}; {action}; exec sleep 12; fi\n")?
+    let (rc, _, err) = exec_run("chmod", ["+x", hook], dir, 2000)?
+    if rc != 0 { return Err(err) }
+    return Ok()
+}
+
+priv fn assert_uncertain_promotion(dir: str, base: str, marker: str, out: str) -> Result<void, str> needs { fs, exec } {
+    let path = f"{dir}/.git/mage-promotion-uncertain"
+    assert out.contains("[ref_advanced=true checkout_verified=false]")
+    assert out.contains(f"[uncertain_marker=present marker={path}]")
+    assert fs_exists(path)?
+    let current = deadline_test_git(dir, ["rev-parse", "HEAD"])?
+    assert current != base
+    assert current == fs_read_text(marker)?.trim()
+    assert fs_read_text(f"{dir}/val.txt")? == "broken\n"
+    return Ok()
+}
+
 priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exec, net, env, async, rand } {
     let scratch = f"/tmp/mage_deadline_repair_{rand_u64()}"
     let dir = f"{scratch}/repo"
@@ -319,12 +340,9 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
     if scenario == "preserve" {
         install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_repair_*|/tmp/mage_wt_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user; echo checkout-owned > .mage/worktree_owner.json;; esac")?
     }
-    if scenario == "posthook" {
-        let hook = f"{dir}/.git/hooks/post-merge"
-        fs_write_text(hook, f"#!/bin/sh\nif [ \"$PWD\" = {dir} ]; then git rev-parse HEAD > {marker}; exec sleep 8; fi\n")?
-        let (chmod_rc, _, chmod_err) = exec_run("chmod", ["+x", hook], dir, 2000)?
-        if chmod_rc != 0 { return Err(chmod_err) }
-    }
+    let uncertain = scenario == "uncertain"
+    let posthook = scenario == "posthook" or uncertain
+    if posthook { install_uncertain_promotion_hook(dir, marker, uncertain)? }
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
     let port = http_local_port(srv)?
@@ -332,7 +350,7 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
     let url = f"{host}:{port}/v1/chat/completions"
     let root = deadline_test_root()?
     let magic = resolve_magic_bin()
-    let timeout = if scenario == "preserve" { "10" } else if scenario == "baseline" { "7" } else if scenario == "posthook" { "3" } else { "2" }
+    let timeout = if scenario == "preserve" { "10" } else if scenario == "baseline" { "7" } else if posthook { "4" } else { "2" }
     let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": timeout}
     let mut result: Result<(i64, str, str), str> = Err("not run")
     scope {
@@ -347,6 +365,12 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
         assert_preservation_note(dir, marker, out)?
         assert_worker_spill(worker, out)?
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    } else if uncertain {
+        assert rc != 0
+        assert out.contains("\"merges_ok\":0")
+        assert out.contains("\"final_score_verified\":false")
+        assert out.contains("\"final_score\":-1")
+        assert_uncertain_promotion(dir, base, marker, out)?
     } else if scenario == "posthook" {
         if not out.contains("hard_timeout after promotion") { return Err(f"missing post-promotion timeout: {out} {err}") }
         assert rc != 0
@@ -377,6 +401,10 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
 
 test "v0514 repair reports a post-promotion timeout without masking the advanced ref" with fs, exec, net, env, async, rand {
     let _ = check_repair_deadline("posthook")?
+}
+
+test "v0516 repair withholds the checkout score after uncertain promotion" with fs, exec, net, env, async, rand {
+    let _ = check_repair_deadline("uncertain")?
 }
 
 test "v058 P1 repair never promotes after a slow verifier exceeds the hard deadline" with fs, exec, net, env, async, rand {
@@ -410,9 +438,12 @@ priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec
     let cleanup_timeout = scenario == "cleanup_timeout"
     let cleanup_failure = scenario == "cleanup_failure" or scenario == "cleanup_stranded"
     let status_writer = scenario == "status_writer"
-    let timeout = if cleanup_timeout { "6" } else if preserve or cleanup_failure or status_writer { "10" } else { "2" }
+    let uncertain = scenario == "uncertain"
+    let timeout = if cleanup_timeout { "6" } else if uncertain { "4" } else if preserve or cleanup_failure or status_writer { "10" } else { "2" }
     let mut vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": timeout}
-    if preserve {
+    if uncertain {
+        install_uncertain_promotion_hook(dir, marker, true)?
+    } else if preserve {
         install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_repair_*|/tmp/mage_wt_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user; echo checkout-owned > .mage/worktree_owner.json;; esac")?
     } else if cleanup_timeout or cleanup_failure or status_writer {
         let cmd = if cleanup_failure { "rm" } else { "git" }
@@ -420,15 +451,21 @@ priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec
         let script = if cleanup_timeout {
             f"case \"$PWD:$*\" in /tmp/mage_wt_*.cleanup_*:'ls-files -v -z') pwd > {marker}; sleep 20; touch {finished};; esac\nexec /usr/bin/git \"$@\"\n"
         } else if status_writer {
-            f"export marker={marker} stale={scratch}/status" + r#"
+            f"export marker={marker} stale={scratch}/status count={scratch}/status-count denied={finished}" + r#"
 case "$PWD:$*" in /tmp/mage_wt_*.cleanup_*:*' status '*)
-    if [ ! -e "$marker" ]; then
+    if [ -e "$count" ]; then
         /usr/bin/git "$@" > "$stale" || exit $?
         pwd > "$marker"
-        sh -c 'exec 9>>val.txt; printf "late write\n" >&9; exec 9>&-' || exit 1
+        perl -MFcntl=O_WRONLY,O_APPEND,O_CREAT -MErrno=EACCES -e '
+            my $a = !sysopen(my $f1, $ARGV[0], O_WRONLY|O_APPEND) && $! == EACCES;
+            my $b = !sysopen(my $f2, $ARGV[1], O_WRONLY|O_CREAT, 0644) && $! == EACCES;
+            exit(($a && $b) ? 0 : 2);
+        ' val.txt late.txt || exit 1
+        printf 'EACCES_BOTH\n' > "$denied"
         cat "$stale"
         exit $?
-    fi;;
+    fi
+    touch "$count";;
 esac
 exec /usr/bin/git "$@"
 "#
@@ -467,13 +504,25 @@ exec /usr/bin/rm "$@"
         let _ = http_get(f"{host}:{port}/shutdown")
     }
     let (rc, out, err) = result?
-    if preserve {
+    if uncertain {
+        assert rc != 0
+        assert out.contains("\"merge_ok\":false")
+        assert out.contains("hard_timeout after promotion")
+        assert not out.contains("hard_timeout during promotion")
+        assert_uncertain_promotion(dir, base, marker, out)?
+    } else if preserve {
         if rc != 0 { return Err(f"team did not merge: {out} {err}") }
         assert out.contains("\"merge_ok\":true")
         assert_preservation_note(dir, marker, out)?
         assert_worker_spill(worker, out)?
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
-    } else if cleanup_timeout or cleanup_failure or status_writer {
+    } else if status_writer {
+        if not fs_exists(marker)? { return Err(f"worker cleanup shim did not run: {out} {err}") }
+        assert rc == 0
+        assert out.contains("\"merge_ok\":true")
+        assert fs_read_text(finished)? == "EACCES_BOTH\n"
+        assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    } else if cleanup_timeout or cleanup_failure {
         if not fs_exists(marker)? { return Err(f"worker cleanup shim did not run: {out} {err}") }
         let quarantine = fs_read_text(marker)?.trim()
         let suffix = quarantine.find(".cleanup_")
@@ -486,11 +535,9 @@ exec /usr/bin/rm "$@"
         assert out.contains(f"\"preserved_worktree\":{json_escape(path)}")
         assert not out.contains(f"worktree={other}]")
         assert not fs_exists(f"{other}/val.txt")?
-        let expected = if status_writer { "fixed\nlate write\n" } else { "fixed\n" }
-        assert fs_read_text(f"{path}/val.txt")? == expected
+        assert fs_read_text(f"{path}/val.txt")? == "fixed\n"
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
         assert out.contains("\"merge_ok\":true")
-        if status_writer { assert out.contains("worktree status changed during cleanup") }
         if cleanup_timeout {
             assert rc != 0
             assert out.contains("hard_timeout after promotion")
@@ -519,6 +566,10 @@ exec /usr/bin/rm "$@"
 
 test "v058 P1 team spends its two second deadline on worker checkout without promoting" with fs, exec, net, env, async, rand {
     check_team_checkout("checkout_timeout")?
+}
+
+test "v0516 team reports one timeout phase after uncertain promotion" with fs, exec, net, env, async, rand {
+    check_team_checkout("uncertain")?
 }
 
 test "v058 P0 team reports the preserved integration worktree on merge success" with fs, exec, net, env, async, rand {
@@ -576,6 +627,9 @@ priv fn check_astra_session(scenario: str, json: bool) -> Result<void, str> need
     let marker = f"{scratch}/integration"
     let worker = f"{scratch}/worker"
     let delay = if scenario == "timeout" { "; sleep 8" } else { "" }
+    let uncertain = scenario == "uncertain"
+    let promoted = f"{scratch}/promoted"
+    if uncertain { install_uncertain_promotion_hook(dir, promoted, true)? }
     install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret{delay};; /tmp/mage_delegate_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user;; esac")?
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
@@ -583,7 +637,7 @@ priv fn check_astra_session(scenario: str, json: bool) -> Result<void, str> need
     let host = "http:" + "/" + "/127.0.0.1"
     let url = f"{host}:{port}/v1/chat/completions"
     let root = deadline_test_root()?
-    let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": if scenario == "timeout" { "3" } else { "15" }}
+    let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": if scenario == "timeout" { "3" } else if uncertain { "4" } else { "15" }}
     let verify = if scenario == "failure" { "case \"$PWD\" in /tmp/mage_refinery_*) exit 1;; esac" } else { "true" }
     let mut args = ["run", "src/main.mg", "--", "ASTRA_PARENT_DELEGATE", "--dir", dir, "--api-url", url, "--api-key", "test-key", "--model", "gpt-4o-mini", "--workers", "2", "--mode", "swarm", "--verify", verify]
     if json { args.push("--json") }
@@ -597,7 +651,7 @@ priv fn check_astra_session(scenario: str, json: bool) -> Result<void, str> need
     let (rc, out, err) = result?
     if not out.contains("[preserved integration_worktree=") { return Err(f"missing integration note: {out} {err}") }
     if json { assert out.contains("\"summary\":") }
-    if scenario == "timeout" {
+    if scenario == "timeout" or uncertain {
         assert out.contains("hard_timeout")
     } else {
         assert out.contains("parent fixed summary")
@@ -609,6 +663,11 @@ priv fn check_astra_session(scenario: str, json: bool) -> Result<void, str> need
     if scenario == "success" {
         assert rc == 0
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    } else if uncertain {
+        assert rc != 0
+        if not out.contains("hard_timeout after promotion") { return Err(f"missing post-promotion timeout: {out} {err}") }
+        assert out.contains("\"tasks_merged\":0")
+        assert_uncertain_promotion(dir, base, promoted, out)?
     } else {
         assert rc != 0
         assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
@@ -625,4 +684,8 @@ test "v058 P0 session keeps delegation notes beside a fixed submission on succes
 
 test "v058 P0 session includes preserved integration path on checkout timeout" with fs, exec, net, env, async, rand {
     check_astra_session("timeout", true)?
+}
+
+test "v0516 delegate session carries uncertain promotion state into its summary" with fs, exec, net, env, async, rand {
+    check_astra_session("uncertain", true)?
 }

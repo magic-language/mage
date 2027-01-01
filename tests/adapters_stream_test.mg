@@ -501,6 +501,37 @@ test "buffered and live Responses streams reconcile item identity metadata and f
     }
 }
 
+test "Responses reconcile call-only records and streamed content before exposing tools" with net, fake_clock(3920), async {
+    let call = r#"{"type":"function_call","id":"i","call_id":"c","name":"write","arguments":"{}"}"#
+    let msg = r#"{"type":"message","id":"m","content":[{"type":"output_text","text":"ok"}]}"#
+    let completion = response_completion_data(call + "," + msg)
+    let done = response_data(r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c","name":"write","arguments":"{}"}}"#)
+    let args = response_data(r#"{"type":"response.function_call_arguments.delta","call_id":"c","delta":"{}"}"#)
+    let part = response_data(r#"{"type":"response.content_part.done","item_id":"m","output_index":1,"content_index":0,"part":{"type":"output_text","text":"ok"}}"#)
+    let text = response_data(r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"o"}"#)
+    for wire in [args + done + text + part + completion, done + response_completion_data(call.replace(r#""id":"i","call_id":"c""#, r#""id":"c""#))] {
+        assert parse_adapter_response_body("openai_responses", "test", "model", wire, 100)?.tool_calls[0].id == "c"
+        assert call_responses_wire(wire)?.tool_calls[0].id == "c"
+    }
+    for wire in [
+        done + done + completion,
+        done.replace("{}", "[]") + completion,
+        args.replace("{}", "[]") + completion,
+        response_data(r#"{"type":"response.content_part.done","item_id":"m","output_index":1,"content_index":0,"part":{"type":"output_text","text":"wrong"}}"#) + completion,
+        response_data(r#"{"type":"response.content_part.done","item_id":"i","output_index":0,"content_index":0,"part":{"type":"output_text","text":"ok"}}"#) + completion,
+        response_data(r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"wrong"}"#) + completion,
+        response_data(r#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"o"}"#) + completion,
+        response_completion_data(call + "," + call.replace(r#""id":"i","call_id":"c""#, r#""id":"c""#)),
+        response_data(r#"{"type":"response.function_call_arguments.done","call_id":"c","arguments":"{}","arguments":"[]"}"#) + completion,
+        response_data(r#"{"type":"response.completed","response":{"status":"completed","output":[],"output":[]}}"#)
+    ] {
+        if parse_adapter_response_body("openai_responses", "test", "model", wire, 100).is_ok() {
+            let unexpected: Result<void, str> = Err(wire)
+            unexpected?
+        }
+        assert call_responses_wire(wire).is_err()
+    }
+}
 test "Responses streams reject duplicate failure fields on frames and final response wrappers" with net, fake_clock(3930), async {
     let final_body = r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#
     for duplicate in [r#""status":"completed","status":"completed""#, r#""type":"response.completed","type":"response.completed""#, r#""error":null,"error":null"#, r#""ok":true,"ok":true"#, r#""success":true,"success":true"#, r#""is_error":false,"is_error":false"#, r#""status":"failed","status":"completed""#] {

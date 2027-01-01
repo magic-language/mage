@@ -952,6 +952,51 @@ test "Responses JSON requires unique item and call identities" {
     }
 }
 
+test "Adapter JSON rejects effective ID collisions and duplicate keys outside tool payloads" {
+    let responses = r#"{"type":"function_call","id":"a","call_id":"b","name":"write","arguments":"{}"}"#
+    let chat = r#"{"id":"a","call_id":"b","function":{"name":"write","arguments":"{}"}}"#
+    let anth = r#"{"type":"tool_use","id":"a","call_id":"b","name":"write","input":{"x":1,"x":2}}"#
+    for proto in ["openai_responses", "openai_chat", "anthropic_messages"] {
+        let call = if proto == "openai_responses" { responses } else if proto == "openai_chat" { chat } else { anth }
+        let prefix = if proto == "openai_responses" { r#"{"status":"completed","output":["# } else if proto == "openai_chat" { r#"{"choices":[{"message":{"tool_calls":["# } else { r#"{"content":["# }
+        let suffix = if proto == "openai_chat" { "]}}]}" } else { "]}" }
+        let fallback = call.replace(r#""id":"a","call_id":"b""#, r#""id":"b""#)
+        let anonymous = call.replace(r#""id":"a","call_id":"b","#, "")
+        let reserved = call.replace(r#""call_id":"b""#, r#""call_id":"call_0""#)
+        let distinct = fallback.replace(r#""id":"b""#, r#""id":"d""#)
+        let accepted = parse_adapter_response_body(proto, "test", "model", prefix + call + "," + distinct + suffix, 100)?
+        assert accepted.tool_calls[0].id == "b" and accepted.tool_calls[1].id == "d"
+        for body in [prefix + call + "," + fallback + suffix, prefix + anonymous + "," + reserved + suffix, prefix + call.replace(r#""id":"a""#, r#""id":"a","\u0069d":"a""#) + suffix] {
+            assert parse_adapter_response_body(proto, "test", "model", body, 100).is_err()
+        }
+    }
+    for body in [r#"{"status":"completed","output":[],"output":[]}"#, r#"{"status":"completed","output":[{"type":"message","output_index":1,"content":[]}]}"#] {
+        assert parse_adapter_response_body("openai_responses", "test", "model", body, 100).is_err()
+    }
+}
+
+test "CLI and Codex reconcile nested completion and failure records before extracting output" {
+    for provider in ["generic", "agy"] {
+        let accepted = parse_adapter_response_body("cli_bridge", provider, "model", r#"{"output":{"type":"response.completed","text":"ok"}}"#, 100)?
+        assert accepted.assistant_text == "ok"
+        for body in [
+            r#"{"item":{"type":"command.completed","exit_code":1},"output":{"status":"completed","output":[]}}"#,
+            r#"{"type":"output.added","text":"CANARY"}"#,
+            r#"{"object":"item.completed","text":"CANARY"}"#,
+            r#"{"response":"a","response":"b"}"#
+        ] {
+            assert parse_adapter_response_body("cli_bridge", provider, "model", body, 100).is_err()
+        }
+    }
+    let message = r#"{"type":"item.completed","item":{"type":"agent_message","id":"i","text":"ok"}}"# + "\n"
+    for body in [
+        message + r#"{"type":"turn.completed","turn":{"events":[{"type":"tool.cancelled"}]}}"#,
+        message + r#"{"type":"turn.completed","turn":{"events":[{"type":"response.failed"}]}}"#,
+        message + r#"{"type":"item.completed","item":{"id":"i","id":"j","type":"agent_message","text":"B"}}"# + "\n" + r#"{"type":"turn.completed"}"#
+    ] {
+        assert parse_codex_jsonl_result("codex", "model", body, 100).is_err()
+    }
+}
 test "Chat and Anthropic JSON validate provider control fields but not tool payloads" {
     let chat_call = r#"{"id":"c","type":"function","function":{"name":"write","arguments":"{\"type\":\"error\",\"status\":\"failed\",\"ok\":false,\"error\":1}"}}"#
     let anth_call = r#"{"id":"c","type":"tool_use","name":"write","input":{"type":"error","status":"failed","ok":false,"error":1}}"#
