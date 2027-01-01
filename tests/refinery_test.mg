@@ -1262,3 +1262,120 @@ test "integration cleanup preserves a directory held as an external CWD" with fs
     assert fs_read_text(f"{iw.worktree_path}/base.txt")? == "base\n"
     assert cleanup_integration_worktree_deadline(iw, now_ms() + 2000)? == ""
 }
+
+test "v0517 refinery sees a frozen directory descriptor after the removal rename" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "v0517 refinery sees a frozen directory descriptor after the removal rename"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "mv", r#"
+case "$4:$5" in
+    *.cleanup_*:*.rm_*)
+        case "$4" in *.rm_*) ;; *)
+            [ -z "$(find "$4" -perm /222 -print -quit)" ] || exit 1
+            setsid sh -c 'exec 9<"$1" || exit 1; touch "$2.ready"; for i in 1 2 3 4 5 6 7 8; do [ ! -e "$2.release" ] || break; sleep 0.5; done' sh "$4" "$5" </dev/null >/dev/null 2>&1 &
+            while [ ! -e "$5.ready" ]; do sleep 0.01; done
+            ;;
+        esac;;
+esac
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_remove_dirfd_{rand_u64()}"
+        init_test_repo(dir)?
+        let iw = create_integration_worktree(dir, "master", "remove_dirfd")?
+        let note = cleanup_integration_worktree_deadline(iw, now_ms() + 3000)?
+        let _ = t_shell(dir, "for p in \"$1\".cleanup_*.rm_*.ready; do [ -f \"$p\" ] || exit 1; touch \"${p%.ready}.release\"; done", [iw.worktree_path])?
+        assert note.contains("open_fd_or_cwd")
+        assert note.contains(f"[preserved integration_worktree={iw.worktree_path}]")
+        assert fs_read_text(f"{iw.worktree_path}/base.txt")? == "base\n"
+        fs_write_text(f"{iw.worktree_path}/base.txt", "editable\n")?
+        fs_write_text(f"{iw.worktree_path}/new.txt", "editable\n")?
+    }
+}
+
+priv fn t_unexpected_parked_entry(extra: str) -> Result<void, str> needs { fs, exec, rand, clock } {
+    let dir = f"/tmp/mage_rf_parked_inventory_{rand_u64()}"
+    t_make_promotion_fixture(dir)?
+    let hook = f"{dir}/.git/hooks/reference-transaction"
+    fs_write_text(hook, "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read -r old new ref; do\n [ \"$ref\" != refs/heads/master ] || sleep 6\ndone\n")?
+    let _ = t_shell(dir, "chmod +x \"$1\"", [hook])?
+    let before = tgit_ok(dir, ["rev-parse", "HEAD"], 10000)?
+    let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "parked_inventory", "true", 10000, [], true, now_ms() + 3000)?
+    assert not res.ok
+    assert res.error_msg.contains("concurrent_base_edit_preserved: unexpected parked entry:")
+    assert res.error_msg.contains(f"/parked/{extra}")
+    assert fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+    assert tgit_ok(dir, ["rev-parse", "HEAD"], 10000)? == before
+    assert fs_read_text(f"{dir}/base.txt")? == "base\n"
+    let parked = t_shell(dir, "for p in .mage-promotion-recovery_*/parked; do [ -d \"$p\" ] || exit 1; printf '%s' \"$p\"; done", [])?
+    if extra == "new.txt" {
+        assert fs_read_text(f"{dir}/{parked}/{extra}")? == "concurrent\n"
+    } else {
+        assert fs_is_dir(f"{dir}/{parked}/{extra}")
+    }
+    assert fs_read_text(f"{dir}/{parked}/base.txt")? == "promoted\n"
+    let _ = t_shell(dir, "test -z \"$(find \"$1\" ! -perm -200 -print -quit)\"", [parked])?
+    return Ok()
+}
+
+test "v0517 recovery preserves a file created during the first parked hash" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "v0517 recovery preserves a file created during the first parked hash"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "git", r#"
+case "$3:$5:$6" in hash-object:--:*.mage-promotion-recovery_*/parked/base.txt)
+    if [ ! -e "$2/.git/extra-injected" ]; then
+        printf 'concurrent\n' > "${6%/base.txt}/new.txt" || exit 1
+        touch "$2/.git/extra-injected"
+    fi;;
+esac
+"#)?
+    } else {
+        t_unexpected_parked_entry("new.txt")?
+    }
+}
+
+test "v0517 recovery preserves an unexpected empty parked directory" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "v0517 recovery preserves an unexpected empty parked directory"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "git", r#"
+case "$3:$5:$6" in hash-object:--:*.mage-promotion-recovery_*/parked/base.txt)
+    if [ ! -e "$2/.git/extra-injected" ]; then
+        mkdir "${6%/base.txt}/extra" || exit 1
+        touch "$2/.git/extra-injected"
+    fi;;
+esac
+"#)?
+    } else {
+        t_unexpected_parked_entry("extra")?
+    }
+}
+
+test "v0517 recovery keeps parked bytes when the removal rename carries an open dirfd" with fs, exec, rand, env, fake_clock(2000) {
+    let name = "v0517 recovery keeps parked bytes when the removal rename carries an open dirfd"
+    if env_get("MAGE_REFINERY_TEST_SHIM").unwrap_or("") != name {
+        t_run_refinery_shim(name, "mv", r#"
+case "$4:$5" in
+    *.mage-promotion-recovery_*/parked:*.rm_*)
+        [ -z "$(find "$4" -perm /222 -print -quit)" ] || exit 1
+        setsid sh -c 'exec 9<"$1" || exit 1; touch "$2.ready"; for i in 1 2 3 4 5 6 7 8; do [ ! -e "$2.release" ] || break; sleep 0.5; done' sh "$4" "$5" </dev/null >/dev/null 2>&1 &
+        while [ ! -e "$5.ready" ]; do sleep 0.01; done;;
+esac
+"#)?
+    } else {
+        let dir = f"/tmp/mage_rf_parked_dirfd_{rand_u64()}"
+        t_make_promotion_fixture(dir)?
+        let hook = f"{dir}/.git/hooks/reference-transaction"
+        fs_write_text(hook, "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read -r old new ref; do\n [ \"$ref\" != refs/heads/master ] || sleep 6\ndone\n")?
+        let _ = t_shell(dir, "chmod +x \"$1\"", [hook])?
+        let before = tgit_ok(dir, ["rev-parse", "HEAD"], 10000)?
+        let res = integrate_branch_isolated_owned_deadline(dir, "master", "worker", "parked_dirfd", "true", 10000, [], true, now_ms() + 3000)?
+        let parked = t_shell(dir, "for p in .mage-promotion-recovery_*/parked.rm_*.ready; do [ -f \"$p\" ] || exit 1; touch \"${p%.ready}.release\"; [ ! -e \"${p%.ready}\" ] || exit 1; printf '%s' \"${p%/parked.rm_*.ready}/parked\"; done", [])?
+        assert not res.ok
+        assert res.error_msg.contains("open_fd_or_cwd:")
+        assert fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+        assert tgit_ok(dir, ["rev-parse", "HEAD"], 10000)? == before
+        assert fs_read_text(f"{dir}/base.txt")? == "base\n"
+        assert fs_read_text(f"{dir}/{parked}/base.txt")? == "promoted\n"
+        fs_write_text(f"{dir}/{parked}/base.txt", "editable\n")?
+        fs_write_text(f"{dir}/{parked}/new.txt", "editable\n")?
+        let _ = t_shell("/tmp", "rm -rf -- \"$1\"", [dir])?
+    }
+}

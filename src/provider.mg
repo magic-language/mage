@@ -67,6 +67,7 @@ struct OpenAiStreamAcc {
 
 struct AnthropicStreamAcc {
     block_types: [str]
+    block_closed: [bool]
     block_ids: [str]
     block_names: [str]
     block_inputs: [str]
@@ -659,6 +660,16 @@ fn parse_reported_cost_micro_usd(usage_json: str) -> i64 {
     return total
 }
 
+fn provider_stop_reason(obj: str, key: str, fallback: str, anthropic: bool) -> Result<str, str> {
+    let raw = json_get_raw(obj, key).unwrap_or("null")
+    if raw == "null" { return Ok(fallback) }
+    let reason = json_parse_str(raw)?
+    let common = reason == "" or reason == "end_turn" or reason == "tool_use" or reason == "length" or reason == "max_tokens"
+    let allowed = if anthropic { reason == "stop_sequence" or reason == "pause_turn" } else { reason == "stop" or reason == "tool_calls" or reason == "function_call" }
+    if not common and not allowed { return Err(f"provider: invalid {key}: {reason}") }
+    return Ok(if reason == "max_tokens" { "length" } else { reason })
+}
+
 fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bool, str> {
     let trimmed = data_json.trim()
     if trimmed == "" {
@@ -726,14 +737,10 @@ fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bo
                 Ok(choices) {
                     if choices.len() > 0 {
                         let c0 = choices[0]
-                        match json_get_str(c0, "finish_reason") {
-                            Ok(fr) {
-                                if fr != "" and fr != "null" {
-                                    acc.stop_reason = fr
-                                    acc.saw_finish_reason = true
-                                }
-                            }
-                            Err(_) {}
+                        let fr = provider_stop_reason(c0, "finish_reason", "", false)?
+                        if fr != "" {
+                            acc.stop_reason = fr
+                            acc.saw_finish_reason = true
                         }
                         match json_get_raw(c0, "delta") {
                             Ok(delta) {
@@ -809,21 +816,25 @@ fn openai_stream_acc_feed(mut acc: OpenAiStreamAcc, data_json: str) -> Result<bo
                                                         let mut empty_frags: [str] = []
                                                         acc.tc_arg_parts.push(empty_frags)
                                                     }
-                                                    match json_get_str(tc, "id") {
-                                                        Ok(id) {
-                                                            if id != "" {
-                                                                acc.tc_ids[idx] = id
-                                                                got_token = true
+                                                    for key in ["id", "call_id"] {
+                                                        let id = json_get_str(tc, key).unwrap_or("")
+                                                        if id != "" {
+                                                            if acc.tc_ids[idx] != "" and acc.tc_ids[idx] != id {
+                                                                return Err("sse_conflicting_tool_call_id")
                                                             }
+                                                            acc.tc_ids[idx] = id
+                                                            got_token = true
                                                         }
-                                                        Err(_) {}
                                                     }
                                                     match json_get_raw(tc, "function") {
                                                         Ok(fobj) {
                                                             match json_get_str(fobj, "name") {
                                                                 Ok(nm) {
                                                                     if nm != "" {
-                                                                        acc.tc_names[idx] = acc.tc_names[idx] + nm
+                                                                        if acc.tc_names[idx] != "" and acc.tc_names[idx] != nm {
+                                                                            return Err("sse_conflicting_tool_call_name")
+                                                                        }
+                                                                        acc.tc_names[idx] = nm
                                                                         got_token = true
                                                                     }
                                                                 }
@@ -982,6 +993,7 @@ fn openai_stream_acc_finish(acc: OpenAiStreamAcc, ttft_ms: i64, decode_ms: i64, 
 fn anthropic_stream_acc_new() -> AnthropicStreamAcc {
     return AnthropicStreamAcc(
         block_types: [],
+        block_closed: [],
         block_ids: [],
         block_names: [],
         block_inputs: [],
@@ -1056,9 +1068,14 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
         return Ok(false)
     }
     if kind == "content_block_start" {
-        let idx = match json_get_i64(trimmed, "index") { Ok(v) => max(v, 0), Err(_) => 0 }
+        let idx = json_get_i64(trimmed, "index")?
+        if idx < 0 { return Err("sse_invalid_content_block_index") }
+        if idx < acc.block_types.len() and acc.block_types[idx] != "" {
+            return Err("sse_duplicate_content_block_start")
+        }
         while acc.block_types.len() <= idx {
             acc.block_types.push("")
+            acc.block_closed.push(false)
             acc.block_ids.push("")
             acc.block_names.push("")
             acc.block_inputs.push("")
@@ -1068,10 +1085,14 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
         }
         match json_get_raw(trimmed, "content_block") {
             Ok(cb) {
-                let btype = match json_get_str(cb, "type") { Ok(s) => s, Err(_) => "" }
+                let btype = json_get_str(cb, "type")?
+                if btype != "text" and btype != "tool_use" and btype != "thinking" and btype != "redacted_thinking" {
+                    return Err("sse_invalid_content_block_type")
+                }
                 acc.block_types[idx] = btype
                 if btype == "tool_use" {
-                    acc.block_ids[idx] = match json_get_str(cb, "id") { Ok(s) => s, Err(_) => f"tu_{idx}" }
+                    let call_id = json_get_str(cb, "call_id").unwrap_or("")
+                    acc.block_ids[idx] = if call_id != "" { call_id } else { json_get_str(cb, "id").unwrap_or(f"tu_{idx}") }
                     acc.block_names[idx] = match json_get_str(cb, "name") { Ok(s) => s, Err(_) => "" }
                     match json_get_raw(cb, "input") {
                         Ok(ini) {
@@ -1111,24 +1132,25 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
                     }
                 }
             }
-            Err(_) {}
+            Err(e) => return Err(e)
         }
         return Ok(false)
     }
-    if kind == "content_block_delta" {
-        let idx = match json_get_i64(trimmed, "index") { Ok(v) => max(v, 0), Err(_) => 0 }
-        while acc.block_types.len() <= idx {
-            acc.block_types.push("text")
-            acc.block_ids.push("")
-            acc.block_names.push("")
-            acc.block_inputs.push("")
-            acc.block_signatures.push("")
-            acc.block_raw.push("")
-            acc.block_extras.push("")
+    if kind == "content_block_delta" or kind == "content_block_stop" {
+        let idx = json_get_i64(trimmed, "index")?
+        if idx < 0 or idx >= acc.block_types.len() or acc.block_types[idx] == "" or acc.block_closed[idx] {
+            return Err("sse_inactive_content_block")
         }
+        if kind == "content_block_stop" {
+            acc.block_closed[idx] = true
+            return Ok(false)
+        }
+        let btype = acc.block_types[idx]
         match json_get_raw(trimmed, "delta") {
             Ok(d) {
-                let dtype = match json_get_str(d, "type") { Ok(s) => s, Err(_) => "" }
+                let dtype = json_get_str(d, "type")?
+                let compatible = (dtype == "text_delta" and btype == "text") or (dtype == "input_json_delta" and btype == "tool_use") or ((dtype == "thinking_delta" or dtype == "signature_delta") and btype == "thinking")
+                if not compatible { return Err("sse_incompatible_content_block_delta") }
                 if dtype == "text_delta" {
                     let t = match json_get_str(d, "text") { Ok(s) => s, Err(_) => "" }
                     if t != "" {
@@ -1155,29 +1177,22 @@ fn anthropic_stream_acc_feed(mut acc: AnthropicStreamAcc, ev_name: str, data_jso
                 } else if dtype == "signature_delta" {
                     let sg = match json_get_str(d, "signature") { Ok(s) => s, Err(_) => "" }
                     if sg != "" {
-                        if acc.block_types[idx] != "thinking" and acc.block_types[idx] != "redacted_thinking" {
-                            acc.block_types[idx] = "thinking"
-                        }
                         acc.block_signatures[idx] = acc.block_signatures[idx] + sg
                         return Ok(true)
                     }
                 }
             }
-            Err(_) {}
+            Err(e) => return Err(e)
         }
         return Ok(false)
     }
     if kind == "message_delta" {
         match json_get_raw(trimmed, "delta") {
             Ok(d) {
-                match json_get_str(d, "stop_reason") {
-                    Ok(sr) {
-                        if sr != "" and sr != "null" {
-                            acc.stop_reason = sr
-                            acc.saw_stop_reason = true
-                        }
-                    }
-                    Err(_) {}
+                let sr = provider_stop_reason(d, "stop_reason", "", true)?
+                if sr != "" {
+                    acc.stop_reason = sr
+                    acc.saw_stop_reason = true
                 }
             }
             Err(_) {}
@@ -1362,10 +1377,7 @@ fn parse_anthropic_response(body: str) -> Result<ProviderResponse, str> {
         }
         Err(_) {}
     }
-    let stop_reason = match json_get_str(body, "stop_reason") {
-        Ok(s) => s
-        Err(_) => "end_turn"
-    }
+    let stop_reason = provider_stop_reason(body, "stop_reason", "end_turn", true)?
     let raw_content = json_get_raw(body, "content")?
     let blocks = json_array_items(raw_content)?
 
@@ -1487,10 +1499,7 @@ fn parse_openai_response(body: str) -> Result<ProviderResponse, str> {
         return Err("provider: empty choices")
     }
     let choice0 = choices[0]
-    let stop_reason = match json_get_str(choice0, "finish_reason") {
-        Ok(s) => s
-        Err(_) => "stop"
-    }
+    let stop_reason = provider_stop_reason(choice0, "finish_reason", "stop", false)?
     let msg = json_get_raw(choice0, "message")?
     let assistant_text = match json_get_str(msg, "content") {
         Ok(s) => s

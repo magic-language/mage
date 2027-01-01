@@ -1069,3 +1069,56 @@ test "reported usage cost preserves zero and rounds scientific notation up exact
     let response = openai_stream_acc_finish(acc, 10, 20, 30)?
     assert response.reported_cost_micro_usd == 0
 }
+
+test "Chat and Anthropic JSON allow only recognized finish reasons" {
+    let chat = r#"{"choices":[{"message":{"content":"ok","tool_calls":[{"id":"c","function":{"name":"sample","arguments":"{}"}}]}}]}"#
+    let anth = r#"{"content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"c","name":"sample","input":{}}]}"#
+    for reason in ["content_filter", "refusal", "error", "failed", "cancelled", "incomplete", "safety", "recitation", "blocklist", "prohibited_content", "unrecognized"] {
+        let chat_bad = chat.replace(r#"{"message""#, "{\"finish_reason\":" + json_escape(reason) + r#", "message""#)
+        let anth_bad = anth.replace(r#"{"content""#, "{\"stop_reason\":" + json_escape(reason) + r#", "content""#)
+        assert json_valid(chat_bad) and json_valid(anth_bad)
+        assert parse_adapter_response_body("openai_chat", "test", "model", chat_bad, 100).is_err()
+        assert parse_adapter_response_body("anthropic_messages", "test", "model", anth_bad, 100).is_err()
+        assert parse_openai_response(chat_bad).is_err()
+        assert parse_anthropic_response(anth_bad).is_err()
+    }
+    let chat_ok = parse_adapter_response_body("openai_chat", "test", "model", chat, 100)?
+    let anth_ok = parse_adapter_response_body("anthropic_messages", "test", "model", anth, 100)?
+    assert chat_ok.tool_calls.len() == 1 and anth_ok.tool_calls.len() == 1
+    assert chat_ok.assistant_text == "ok" and anth_ok.assistant_text == "ok"
+}
+
+test "Responses schema properties are separate from lifecycle fields" {
+    let body = r#"{"status":"completed","tools":[{"type":"function","name":"sample","parameters":{"type":"object","properties":{"status":{"type":"string"},"error":{"type":"number"}}}}],"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#
+    let parsed = parse_adapter_response_body("openai_responses", "test", "model", body, 100)?
+    assert parsed.assistant_text == "ok"
+    for bad in [body.replace(r#""status":"completed""#, r#""status":"failed""#), body.replace(r#""type":"message""#, r#""type":"message","status":"failed""#)] {
+        assert parse_adapter_response_body("openai_responses", "test", "model", bad, 100).is_err()
+    }
+}
+
+test "Codex rejects nonzero command exits in turn collections" {
+    let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"# + "\n"
+    for key in ["events", "items"] {
+        let finish = r#"{"type":"turn.completed","turn":{"# + json_escape(key) + r#":[{"type":"command_execution","exit_code":0}]}}"#
+        let parsed = parse_codex_jsonl_result("codex", "model", message + finish, 100)?
+        assert parsed.assistant_text == "ok"
+        assert parse_codex_jsonl_result("codex", "model", message + finish.replace("exit_code\":0", "exit_code\":1"), 100).is_err()
+    }
+}
+
+test "CLI reads nested summaries and checks failures outside actual tool data" {
+    for provider in ["generic", "agy"] {
+        let flat = r#"{"output":{"type":"response.completed","summary":"ok"}}"#
+        let parsed = parse_adapter_response_body("cli_bridge", provider, "model", flat, 100)?
+        assert parsed.assistant_text == "ok"
+        for key in ["input", "arguments", "partial_json"] {
+            let bad = flat[..flat.len() - 1] + "," + json_escape(key) + r#":[{"type":"command.completed","exit_code":1}]}"#
+            assert parse_adapter_response_body("cli_bridge", provider, "model", bad, 100).is_err()
+        }
+        let tool = r#"{"content":[{"type":"tool_use","id":"c","name":"sample","input":{"status":"failed","error":1}}]}"#
+        let accepted = parse_adapter_response_body("cli_bridge", provider, "model", tool, 100)?
+        assert accepted.tool_calls.len() == 1
+        assert accepted.tool_calls[0].input_json == r#"{"status":"failed","error":1}"#
+    }
+}

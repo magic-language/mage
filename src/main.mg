@@ -2625,6 +2625,14 @@ priv fn cleanup_preserved_result(label: str, path: str, reason: str) -> (str, st
     return (cleanup_preserved_note(label, path, reason), path)
 }
 
+priv fn cleanup_remove_worktree(repo: str, path: str, q: str, qrm: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> Result<str, str> needs { exec, clock } {
+    let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", path, q], deadline_ms)?
+    cleanup_check_quarantine(repo, q, pre_existing, runtime_files, deadline_ms)?
+    let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", q, qrm], deadline_ms)?
+    cleanup_check_open_paths(repo, qrm, deadline_ms)?
+    let _ = worker_cleanup_command(repo, "find", [qrm, "-type", "d", "-exec", "chmod", "u+w", "--", "{}", "+"], deadline_ms)?
+    return worker_cleanup_command(repo, "rm", ["-rf", "--one-file-system", "--", qrm], deadline_ms)
+}
 priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> (str, str) needs { fs, exec, clock, rand } {
     if not fs_exists(path).unwrap_or(false) { return ("", "") }
     let locked = worker_cleanup_command(repo, "git", ["worktree", "lock", "--reason", "mage cleanup", "--", path], deadline_ms)
@@ -2633,21 +2641,8 @@ priv fn cleanup_registered_worktree(repo: str, path: str, branch: str, label: st
         Ok(_) {}
     }
     let q = f"{path}.cleanup_{rand_u64()}"
-    let qrm = f"{q}.rm"
-    let renamed = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", path, q], deadline_ms)
-    let outcome = match renamed {
-        Ok(_) => match cleanup_check_quarantine(repo, q, pre_existing, runtime_files, deadline_ms) {
-            Ok(_) => match worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", q, qrm], deadline_ms) {
-                Ok(_) => match worker_cleanup_command(repo, "find", [qrm, "-type", "d", "-exec", "chmod", "u+w", "--", "{}", "+"], deadline_ms) {
-                    Ok(_) => worker_cleanup_command(repo, "rm", ["-rf", "--one-file-system", "--", qrm], deadline_ms)
-                    Err(e) => Err(e)
-                }
-                Err(e) => Err(e)
-            }
-            Err(e) => Err(e)
-        }
-        Err(e) => Err(e)
-    }
+    let qrm = f"{q}.rm_{rand_u64()}"
+    let outcome = cleanup_remove_worktree(repo, path, q, qrm, pre_existing, runtime_files, deadline_ms)
     let mut reason = match outcome {
         Ok(_) => ""
         Err(e) => e
@@ -4259,6 +4254,10 @@ fn capture_worktree_rev(workdir: str, has_git: bool, _mut_counter: i64) -> (str,
     return (head, rev_tree)
 }
 
+priv fn dispatchable_stop_reason(stop: str) -> bool {
+    return stop == "" or stop == "stop" or stop == "completed" or stop == "end_turn" or stop == "stop_sequence" or stop == "pause_turn" or stop == "tool_calls" or stop == "tool_use"
+}
+
 fn run_agent_worker_wd(
     task_id: str,
     worker_id: str,
@@ -4897,7 +4896,8 @@ priv fn run_agent_worker_wd_deadline(
             break
         }
 
-        if resp.stop_reason == "length" or resp.stop_reason == "max_tokens" {
+        let low_stop = resp.stop_reason.trim().to_lower()
+        if low_stop == "length" or low_stop == "max_tokens" {
             consecutive_length_stops += 1
             failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
             if consecutive_length_stops >= 3 or (max_turns > 0 and turns_done >= max_turns) {
@@ -4915,6 +4915,11 @@ priv fn run_agent_worker_wd_deadline(
             continue
         }
         consecutive_length_stops = 0
+        if not dispatchable_stop_reason(low_stop) {
+            failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
+            status = f"incomplete_turn: {resp.stop_reason}"
+            break
+        }
 
         if use_openai {
             messages.push(resp.raw_content_json)
@@ -6157,7 +6162,7 @@ priv fn merge_timeout_note(merged: bool, detail: str) -> str {
     return append_report_note(f"hard_timeout {phase}", detail)
 }
 
-priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, deadline_ms: i64) -> Result<void, str> needs { fs, exec, clock } {
+priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, deadline_ms: i64) -> Result<void, str> needs { fs, exec, clock, rand } {
     if deadline_expired(deadline_ms) { return Err("hard_timeout before promotion") }
     match promote_integration_commit_deadline(iw, sha, tree, deadline_ms) {
         Ok(_) => return Ok()
@@ -6188,7 +6193,7 @@ priv fn promote_before_deadline(iw: IntegrationWorktree, sha: str, tree: str, de
     }
 }
 
-priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> Result<(str, str, i64), str> needs { fs, exec, clock } {
+priv fn integrate_before_deadline(iw: IntegrationWorktree, branch: str, verify_cmd: str, owned_files: [str], deadline_ms: i64) -> Result<(str, str, i64), str> needs { fs, exec, clock, rand } {
     let wp = iw.worktree_path
     let (m_rc, m_out, m_err) = git_before_deadline(wp, ["-c", "user.name=mage", "-c", "user.email=mage@local", "merge", "--no-ff", "--no-edit", branch], 30000, deadline_ms)?
     if m_rc != 0 {
@@ -6307,6 +6312,12 @@ priv fn resolve_route_api_key_override(route: ModelRoute, fallback_key: str) -> 
     return fallback_key
 }
 
+priv fn worktree_registered_here(repo: str, path: str, deadline_ms: i64) -> bool needs { clock, exec } {
+    match git_before_deadline(repo, ["worktree", "list", "--porcelain", "-z"], 1000, deadline_ms) {
+        Ok(t) { return t.0 == 0 and str_list_contains(t.1.split("\0"), f"worktree {path}") }
+        Err(_) { return false }
+    }
+}
 priv fn team_worker_loop(
     worker_num: i64,
     stamp: i64,
@@ -6356,6 +6367,7 @@ priv fn team_worker_loop(
 
         let mut wt_ok = false
         let mut wt_owned_by_mage = false
+        let mut fresh_run_path = false
         let mut pre_existing_mage_files: Result<[str], str> = Err("worktree not created")
         let mut runtime_files: [str] = []
         let mut wt_err = ""
@@ -6415,6 +6427,7 @@ priv fn team_worker_loop(
                 }
             }
             let add_t0 = now_ms()
+            fresh_run_path = got_setup and fs_exists(wt_path) == Ok(false)
             let added: Result<(i64, str, str), str> = if got_setup {
                 git_before_deadline(repo_dir, ["worktree", "add", "-b", branch, wt_path, base_sha], 30000, parent_deadline_ms)
             } else {
@@ -6479,7 +6492,7 @@ priv fn team_worker_loop(
 
         if not wt_ok {
             let timed_out = deadline_expired(parent_deadline_ms) or wt_err.contains("hard_timeout")
-            let partial = fs_is_dir(wt_path)
+            let partial = fs_is_dir(wt_path) and (fresh_run_path or worktree_registered_here(repo_dir, wt_path, parent_deadline_ms))
             if partial and resumed_from == "" {
                 wt_err = append_report_note(wt_err, f"[preserved branch={branch} worktree={wt_path}]")
             }
@@ -7101,7 +7114,7 @@ priv fn team_worker_loop(
                                                                 } else if pe.starts_with("base_moved") {
                                                                     failure_phase = "base_moved"
                                                                 } else {
-                                                                    failure_phase = "base_advance"
+                                                                    failure_phase = if pe.contains("hard_timeout") { "hard_timeout" } else { "base_advance" }
                                                                 }
                                                                 rep.error_msg = pe
                                                             }
@@ -7163,7 +7176,7 @@ priv fn team_worker_loop(
             let cl_t1 = now_ms()
             trace_emit_worktree_op(trace_handle, task.id, worker_id, "cleanup", cl_t0, cl_t1, max(cl_t1 - cl_t0, 0), cleanup_note == "", cleanup_note)
         }
-        if rep.status == "hard_timeout" or deadline_expired(merge_deadline_ms) or post_promotion_timeout(rep.error_msg) {
+        if rep.status == "hard_timeout" or deadline_expired(merge_deadline_ms) or failure_phase == "hard_timeout" or post_promotion_timeout(rep.error_msg) {
             rep.status = "hard_timeout"
             failure_phase = "hard_timeout"
             rep.error_msg = merge_timeout_note(merge_ok, rep.error_msg)
@@ -7355,7 +7368,7 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
 
     let stamp = now_ms()
     let run_id = f"team_{stamp}"
-    let wt_root = f"/tmp/mage_wt_{stamp}"
+    let wt_root = f"/tmp/mage_wt_{stamp}_{rand_u64()}"
     fs_mkdir_all(wt_root)?
 
     let total_tasks = recipe.tasks.len()
@@ -9717,7 +9730,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         }
 
         let low_stop = resp.stop_reason.trim().to_lower()
-        if low_stop == "length" or low_stop == "max_tokens" or low_stop == "incomplete" {
+        if low_stop == "length" or low_stop == "max_tokens" {
             consecutive_length_stops += 1
             failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
             if consecutive_length_stops >= 3 or (max_turns > 0 and turns_done >= max_turns) {
@@ -9743,6 +9756,11 @@ priv fn run_agent_worker_route_with_jobs_deadline(
             continue
         }
         consecutive_length_stops = 0
+        if not dispatchable_stop_reason(low_stop) {
+            failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
+            status = f"incomplete_turn: {resp.stop_reason}"
+            break
+        }
 
         history.push(CanonicalMessage(
             role: "assistant",
@@ -9753,23 +9771,6 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         ))
 
         if resp.tool_calls.len() == 0 {
-            let clean_stop = low_stop == "stop" or low_stop == "end_turn" or low_stop == "completed" or low_stop == ""
-            if not clean_stop {
-                failed_attempts.push(f"turn_{turns_done}_incomplete_stop:{resp.stop_reason}")
-                if max_turns > 0 and turns_done >= max_turns {
-                    status = f"incomplete_turn: {resp.stop_reason}"
-                    break
-                }
-                history.push(CanonicalMessage(
-                    role: "user",
-                    content: f"Your response terminated with finish_reason=`{resp.stop_reason}` rather than a clean stop. Complete the task and call `submit` with a concise summary.",
-                    tool_call_id: "",
-                    tool_calls: [],
-                    continuation: []
-                ))
-                turns_since_mutation += 1
-                continue
-            }
             let clean_text = resp.assistant_text.trim()
             if clean_text == "" {
                 if max_turns > 0 and turns_done >= max_turns {
@@ -11238,7 +11239,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.16 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.17 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11351,7 +11352,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.16 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.17 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

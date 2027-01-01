@@ -585,6 +585,79 @@ test "Chat and Anthropic SSE reject failure markers without inspecting tool payl
     }
 }
 
+test "Anthropic SSE tracks active block indices and accepts only matching deltas" with net, fake_clock(3960), async {
+    let proto = "anthropic_messages"
+    let start = response_data(r#"{"type":"message_start","message":{}}"#)
+    let text = response_data(r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}"#)
+    let tool = response_data(r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","call_id":"c","name":"sample","input":{}}}"#)
+    let text_delta = response_data(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" there"}}"#)
+    let tool_delta = response_data(r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"sample\":1}"}}"#)
+    let close_text = response_data(r#"{"type":"content_block_stop","index":0}"#)
+    let close_tool = response_data(r#"{"type":"content_block_stop","index":1}"#)
+    let finish = response_data(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#) + response_data(r#"{"type":"message_stop"}"#)
+    let good = start + text + text_delta + close_text + tool + tool_delta + close_tool
+    let accepted = call_provider_wire(proto, good + finish)?
+    assert accepted.assistant_text == "hello there" and accepted.tool_calls.len() == 1
+    assert accepted.tool_calls[0].id == "c" and accepted.tool_calls[0].input_json == r#"{"sample":1}"#
+    let tool_at_zero = tool.replace(r#""index":1"#, r#""index":0"#)
+    let text_at_one = text_delta.replace(r#""index":0"#, r#""index":1"#)
+    let tool_at_text = tool_delta.replace(r#""index":1"#, r#""index":0"#)
+    let signature_at_tool = response_data(r#"{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"sample"}}"#)
+    let missing_block = response_data(r#"{"type":"content_block_start","index":0}"#)
+    let missing_delta = response_data(r#"{"type":"content_block_delta","index":0}"#)
+    for frames in [text + text, text + close_text + tool_at_zero, tool + close_tool + tool, tool + text_at_one + close_tool, text + tool_at_text + close_text, tool + signature_at_tool + close_tool, text_delta + text + close_text, good + tool_delta, missing_block + good, text + missing_delta + close_text] {
+        assert call_provider_wire(proto, start + frames + finish).is_err()
+    }
+    for reason in ["refusal", "incomplete", "cancelled", "safety", "unknown"] {
+        assert call_provider_wire(proto, good + finish.replace("tool_use", reason)).is_err()
+    }
+}
+
+test "Chat SSE pins tool identity and name across continuation frames" with net, fake_clock(3970), async {
+    let proto = "openai_chat"
+    let finish = response_data(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#) + response_data("[DONE]")
+    let first = r#"{"choices":[{"delta":{"content":"ok","tool_calls":[{"index":0,"id":"c","function":{"name":"sample","arguments":"{"}}]}}]}"#
+    let continuation = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"sample","arguments":"}"}}]}}]}"#
+    for key in ["id", "call_id"] {
+        let initial = response_data(first.replace(r#""id""#, json_escape(key)))
+        for id in ["c", ""] {
+            let next = continuation.replace(r#""id":"c""#, json_escape(key) + ":" + json_escape(id))
+            let accepted = call_provider_wire(proto, initial + response_data(next) + finish)?
+            assert accepted.assistant_text == "ok" and accepted.tool_calls.len() == 1
+            assert accepted.tool_calls[0].id == "c" and accepted.tool_calls[0].input_json == "{}"
+        }
+        for next_key in ["id", "call_id"] {
+            let bad = continuation.replace(r#""id":"c""#, json_escape(next_key) + r#": "d""#)
+            assert call_provider_wire(proto, initial + response_data(bad) + finish).is_err()
+        }
+        let wrong_name = continuation.replace(r#""name":"sample""#, r#""name":"other""#)
+        assert call_provider_wire(proto, initial + response_data(wrong_name) + finish).is_err()
+        for reason in ["content_filter", "refusal", "error", "failed", "recitation", "blocklist", "prohibited_content", "unknown"] {
+            assert call_provider_wire(proto, initial + response_data(continuation) + finish.replace("tool_calls", reason)).is_err()
+        }
+    }
+}
+
+test "Responses SSE reconciles added parts and completed items in progress frames" with net, fake_clock(3980), async {
+    let done = r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"i","call_id":"c","name":"sample","arguments":"{}"}]}}"#
+    let added = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"i","call_id":"c","name":"sample","arguments":"{}","status":"completed"}}"#
+    let snapshot = r#"{"type":"response.in_progress","response":{"status":"in_progress","output":[{"type":"function_call","id":"i","call_id":"c","name":"sample","arguments":"{}","status":"completed"}]}}"#
+    for good in [added, snapshot] {
+        let wire = response_data(good) + response_data(done)
+        assert parse_adapter_response_body("openai_responses", "test", "model", wire, 100)?.tool_calls.len() == 1
+        assert call_responses_wire(wire)?.tool_calls.len() == 1
+    }
+    let part = r#"{"type":"response.content_part.added","item_id":"i","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}"#
+    for bad in [added.replace("{}", r#"{\"sample\":1}"#), snapshot.replace("{}", r#"{\"sample\":1}"#), part] {
+        let wire = response_data(bad) + response_data(done)
+        assert parse_adapter_response_body("openai_responses", "test", "model", wire, 100).is_err()
+        assert call_responses_wire(wire).is_err()
+    }
+    let schema = r#"{"type":"response.completed","response":{"status":"completed","tools":[{"type":"function","name":"sample","parameters":{"properties":{"status":{"type":"string"},"error":{"type":"number"}}}}],"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}"#
+    let wire = response_data(schema)
+    assert parse_adapter_response_body("openai_responses", "test", "model", wire, 100)?.assistant_text == "ok"
+    assert call_responses_wire(wire)?.assistant_text == "ok"
+}
 test "adapters call_http_adapter returns Err with http status for non 200 sse requests" with net, fake_clock(4000), async {
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)

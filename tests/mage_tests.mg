@@ -402,9 +402,13 @@ test "Anthropic SSE streaming parser reassembles blocks and rejects truncated/er
     assert resp.tool_calls[0].input_json == r#"{"path":"x.mg"}"#
 
     let mut trunc_acc = anthropic_stream_acc_new()
-    let _ = anthropic_stream_acc_feed(mut trunc_acc, "content_block_delta", e3)?
-    assert anthropic_stream_acc_finish(trunc_acc, 20, 20, 40).is_err()
-    assert anthropic_stream_acc_feed(mut trunc_acc, "error", r#"{"type":"error","error":{"message":"boom"}}"#).is_err()
+    assert anthropic_stream_acc_feed(mut trunc_acc, "content_block_delta", e3).is_err()
+    let mut trunc_acc2 = anthropic_stream_acc_new()
+    assert not anthropic_stream_acc_feed(mut trunc_acc2, "message_start", e1)?
+    assert not anthropic_stream_acc_feed(mut trunc_acc2, "content_block_start", e2)?
+    assert anthropic_stream_acc_feed(mut trunc_acc2, "content_block_delta", e3)?
+    assert anthropic_stream_acc_finish(trunc_acc2, 20, 20, 40).is_err()
+    assert anthropic_stream_acc_feed(mut trunc_acc2, "error", r#"{"type":"error","error":{"message":"boom"}}"#).is_err()
 }
 
 test "Coordinator permit pool, budget exhaustion, refund, forfeit, poison flag, and recipe parsing" with fake_clock(1000), async {

@@ -342,7 +342,14 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
     }
     let uncertain = scenario == "uncertain"
     let posthook = scenario == "posthook" or uncertain
+    let rollback = scenario == "rollback"
     if posthook { install_uncertain_promotion_hook(dir, marker, uncertain)? }
+    if rollback {
+        let hook = f"{dir}/.git/hooks/reference-transaction"
+        fs_write_text(hook, f"#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read -r old new ref; do\n if [ \"$ref\" = refs/heads/main ]; then touch '{marker}'; sleep 8; fi\ndone\n")?
+        let (rc, _, err) = exec_run("chmod", ["+x", hook], dir, 2000)?
+        if rc != 0 { return Err(err) }
+    }
     let srv = http_listen("127.0.0.1:0")?
     defer http_close(srv)
     let port = http_local_port(srv)?
@@ -350,7 +357,7 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
     let url = f"{host}:{port}/v1/chat/completions"
     let root = deadline_test_root()?
     let magic = resolve_magic_bin()
-    let timeout = if scenario == "preserve" { "10" } else if scenario == "baseline" { "7" } else if posthook { "4" } else { "2" }
+    let timeout = if scenario == "preserve" { "10" } else if scenario == "baseline" { "7" } else if posthook or rollback { "4" } else { "2" }
     let vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": timeout}
     let mut result: Result<(i64, str, str), str> = Err("not run")
     scope {
@@ -390,6 +397,13 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
         assert out.contains("\"waves_run\":1")
         assert deadline_test_git(dir, ["rev-parse", "HEAD"])? == base
         assert fs_read_text(f"{dir}/val.txt")? == "broken\n"
+        if rollback {
+            assert out.contains("\"stop_reason\":\"hard_timeout\"")
+            assert out.contains("\"status\":\"hard_timeout\"")
+            assert out.contains("\"final_score_verified\":true")
+            assert out.contains("hard_timeout before promotion [ref_advanced=false checkout_verified=true]")
+            assert not fs_exists(f"{dir}/.git/mage-promotion-uncertain")?
+        }
         if scenario == "integration" {
             assert not fs_exists(finished)?
             assert_preservation_note(dir, marker, out)?
@@ -397,6 +411,10 @@ priv fn check_repair_deadline(scenario: str) -> Result<i64, str> needs { fs, exe
     }
     let _ = exec_run("rm", ["-r", "--", scratch], "/tmp", 5000)
     return Ok(0)
+}
+
+test "v0517 repair stops on a clean pre-promotion timeout" with fs, exec, net, env, async, rand {
+    let _ = check_repair_deadline("rollback")?
 }
 
 test "v0514 repair reports a post-promotion timeout without masking the advanced ref" with fs, exec, net, env, async, rand {
@@ -439,16 +457,26 @@ priv fn check_team_checkout(scenario: str) -> Result<void, str> needs { fs, exec
     let cleanup_failure = scenario == "cleanup_failure" or scenario == "cleanup_stranded"
     let status_writer = scenario == "status_writer"
     let uncertain = scenario == "uncertain"
-    let timeout = if cleanup_timeout { "6" } else if uncertain { "4" } else if preserve or cleanup_failure or status_writer { "10" } else { "2" }
+    let timeout = if cleanup_timeout { "6" } else if uncertain { "4" } else if preserve or cleanup_failure or status_writer or scenario == "dirfd" { "10" } else { "2" }
     let mut vars: Map<str, str> = {"MAGE_HARD_TIMEOUT_S": timeout}
     if uncertain {
         install_uncertain_promotion_hook(dir, marker, true)?
     } else if preserve {
         install_deadline_hook(dir, f"case \"$PWD\" in /tmp/mage_refinery_*) pwd > {marker}; echo keep > local.secret;; /tmp/mage_repair_*|/tmp/mage_wt_*) pwd > {worker}; mkdir -p .mage/spill; echo keep > .mage/spill/step_user; echo checkout-owned > .mage/worktree_owner.json;; esac")?
-    } else if cleanup_timeout or cleanup_failure or status_writer {
-        let cmd = if cleanup_failure { "rm" } else { "git" }
+    } else if cleanup_timeout or cleanup_failure or status_writer or scenario == "dirfd" {
+        let cmd = if cleanup_failure { "rm" } else if scenario == "dirfd" { "mv" } else { "git" }
         let shim = f"{scratch}/{cmd}"
-        let script = if cleanup_timeout {
+        let script = if scenario == "dirfd" {
+            f"export marker={marker} release={finished} ready={scratch}/ready" + r#"
+case "$5:$6" in /tmp/mage_wt_*.cleanup_*:*.rm_*)
+    [ -z "$(find "$5" -perm /222 -print -quit)" ] || exit 1
+    printf '%s\n' "$6" > "$marker"
+    setsid sh -c 'exec 9<"$1" || exit 1; touch "$ready"; for i in 1 2 3 4 5 6 7 8; do [ ! -e "$release" ] || break; sleep 0.5; done' sh "$5" </dev/null >/dev/null 2>&1 &
+    while [ ! -e "$ready" ]; do sleep 0.01; done;;
+esac
+exec /usr/bin/mv "$@"
+"#
+        } else if cleanup_timeout {
             f"case \"$PWD:$*\" in /tmp/mage_wt_*.cleanup_*:'ls-files -v -z') pwd > {marker}; sleep 20; touch {finished};; esac\nexec /usr/bin/git \"$@\"\n"
         } else if status_writer {
             f"export marker={marker} stale={scratch}/status count={scratch}/status-count denied={finished}" + r#"
@@ -522,6 +550,25 @@ exec /usr/bin/rm "$@"
         assert out.contains("\"merge_ok\":true")
         assert fs_read_text(finished)? == "EACCES_BOTH\n"
         assert fs_read_text(f"{dir}/val.txt")? == "fixed\n"
+    } else if scenario == "dirfd" {
+        fs_write_text(finished, "release")?
+        if not fs_exists(marker)? { return Err(f"worker removal rename did not run: {out} {err}") }
+        let removal = fs_read_text(marker)?.trim()
+        let suffix = removal.find(".cleanup_")
+        assert suffix > 0
+        let original = removal[..suffix]
+        assert original.starts_with("/tmp/mage_wt_")
+        let root_suffix = original[13..]
+        let root_end = root_suffix.find("/")
+        assert root_end > 0
+        assert root_suffix[..root_end].contains("_")
+        let root_path = original[..13 + root_end]
+        assert rc == 0
+        assert out.contains("\"merge_ok\":true")
+        assert out.contains(f"\"preserved_worktree\":{json_escape(original)}")
+        assert fs_read_text(f"{original}/val.txt")? == "fixed\n"
+        assert not fs_exists(removal)?
+        let _ = exec_run("rm", ["-rf", "--", root_path], "/tmp", 5000)?
     } else if cleanup_timeout or cleanup_failure {
         if not fs_exists(marker)? { return Err(f"worker cleanup shim did not run: {out} {err}") }
         let quarantine = fs_read_text(marker)?.trim()
@@ -586,6 +633,10 @@ test "v0514 team restores and reports the surviving worktree after partial remov
 
 test "v0515 team preserves the worker when a writer closes after status starts" with fs, exec, net, env, async, rand {
     check_team_checkout("status_writer")?
+}
+
+test "v0517 team uses a randomized root and preserves a frozen worktree with an open dirfd after rename" with fs, exec, net, env, async, rand {
+    check_team_checkout("dirfd")?
 }
 
 test "v0515 team reports the quarantine when partial removal cannot be restored" with fs, exec, net, env, async, rand {
@@ -688,4 +739,32 @@ test "v058 P0 session includes preserved integration path on checkout timeout" w
 
 test "v0516 delegate session carries uncertain promotion state into its summary" with fs, exec, net, env, async, rand {
     check_astra_session("uncertain", true)?
+}
+
+priv fn astra_filtered_tool_server(srv: i64) -> Result<void, str> needs { net } {
+    let conn = http_accept(srv)?
+    let response = r#"{"choices":[{"finish_reason":"content_filter","message":{"role":"assistant","tool_calls":[{"id":"blocked","type":"function","function":{"name":"write","arguments":"{\"path\":\"blocked.txt\",\"content\":\"must not run\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+    let _ = http_respond(conn, 200, "application/json", response)?
+    return Ok()
+}
+
+test "v0517 a filtered response cannot dispatch a tool call" with fs, exec, net, env, async, rand, fake_clock(1000) {
+    let dir = f"/tmp/mage_astra_filtered_{rand_u64()}"
+    fs_mkdir_all(dir)?
+    let srv = http_listen("127.0.0.1:0")?
+    defer http_close(srv)
+    let port = http_local_port(srv)?
+    let url = "http:" + "/" + f"/127.0.0.1:{port}/v1/chat/completions"
+    let mut result: Result<RunResult, str> = Err("not run")
+    scope {
+        spawn astra_filtered_tool_server(srv)
+        result = run_agent_loop_with_trace(url, "k", "gpt-4o-mini", dir, "Do task", 200, 1, "")
+    }
+    let run = result?
+    if not run.status.contains("content_filter") {
+        let diagnostic: Result<void, str> = Err(f"unexpected status: {run.status}")
+        diagnostic?
+    }
+    assert not fs_exists(f"{dir}/blocked.txt")?
+    let _ = exec_run("rm", ["-rf", "--", dir], "/tmp", 5000)?
 }
