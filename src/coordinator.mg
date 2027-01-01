@@ -321,6 +321,8 @@ struct TeamRecipe {
     resume_worktree: str
     @json("extra_turns", default: 0)
     extra_turns: i64
+    @json("allow_unverified", default: false)
+    allow_unverified: bool
     tasks: [TeamTask]
 }
 
@@ -362,6 +364,16 @@ fn parse_team_recipe(raw_json: str) -> Result<TeamRecipe, str> {
     }
     if recipe.max_tokens < 0 {
         return Err("recipe: max_tokens must be >= 0")
+    }
+    let mut seen_ids: Set<str> = Set.new()
+    for t in recipe.tasks {
+        let tid = t.id.trim()
+        if tid == "" {
+            return Err("recipe: task id cannot be empty")
+        }
+        if not seen_ids.insert(tid) {
+            return Err(f"recipe: duplicate task id: {tid}")
+        }
     }
     return Ok(recipe)
 }

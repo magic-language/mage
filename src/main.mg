@@ -4058,11 +4058,12 @@ priv fn run_peer_review_check_route_deadline(
     }
     let sys_prompt = peer_review_system_prompt()
     let (user_prompt, is_partial) = build_peer_review_user_prompt_ex(task_summary, owned_files, df_out)
-    let proto = normalize_protocol(route.protocol, route.base_url)
-    let bmode = parse_billing_mode(route.billing_mode)
-    let eff_max_tokens = clamp(if route.max_tokens <= 0 { 4096 } else { route.max_tokens }, 1, 1000000)
+    let eff_route = resolve_effective_route_billing(route, api_key_override)
+    let proto = normalize_protocol(eff_route.protocol, eff_route.base_url)
+    let bmode = parse_billing_mode(eff_route.billing_mode)
+    let eff_max_tokens = clamp(if eff_route.max_tokens <= 0 { 4096 } else { eff_route.max_tokens }, 1, 1000000)
     let ctx_chars = clamp(sys_prompt.len() + user_prompt.len(), 0, 100000000)
-    let (want_hold, _) = estimate_worst_case_route_micro_usd(route, ctx_chars, eff_max_tokens)
+    let (want_hold, _) = estimate_worst_case_route_micro_usd(eff_route, ctx_chars, eff_max_tokens)
     let t0 = now_ms()
     if watchdog_is_route_excluded(wd, proto, route.provider, route.model, t0) {
         return peer_review_error_outcome(f"peer_review: route excluded ({proto}|{route.provider}|{route.model})", 0, true, 0, 0)
@@ -5222,10 +5223,26 @@ priv fn run_agent_worker_wd_deadline(
             sm_j -= 1
         }
 
+        let mut batch_has_error = false
+        let mut be_i: i64 = 0
+        while be_i < resp.tool_calls.len() {
+            if resp.tool_calls[be_i].name != "submit" and not outcomes[be_i].ok {
+                batch_has_error = true
+            }
+            be_i += 1
+        }
+
         let mut ti: i64 = 0
         while ti < resp.tool_calls.len() {
             let tc = resp.tool_calls[ti]
             let mut oc = outcomes[ti]
+
+            if oc.ok and oc.is_submit and batch_has_error {
+                oc.ok = false
+                oc.is_submit = false
+                oc.exit_code = 1
+                oc.output = "submit_rejected: earlier tool call failed in this batch; inspect the error, fix it, and submit in a subsequent turn"
+            }
 
             if oc.ok and oc.is_submit and is_team_mode {
                 match verify_worktree_changes_strict(workdir, base_sha, owned_files, allow_noop, allow_unrestricted) {
@@ -6560,6 +6577,24 @@ priv fn resolve_route_api_key_override(route: ModelRoute, fallback_key: str) -> 
     return fallback_key
 }
 
+priv fn resolve_effective_route_billing(route: ModelRoute, api_key: str) -> ModelRoute {
+    if route.billing_mode == "local_free" and api_key.trim() != "" {
+        return ModelRoute(
+            name: route.name,
+            protocol: route.protocol,
+            provider: route.provider,
+            model: route.model,
+            base_url: route.base_url,
+            api_key_env: route.api_key_env,
+            billing_mode: "api_metered",
+            cli_bin: route.cli_bin,
+            max_tokens: route.max_tokens,
+            timeout_ms: route.timeout_ms
+        )
+    }
+    return route
+}
+
 priv fn team_worker_loop(
     worker_num: i64,
     stamp: i64,
@@ -6803,8 +6838,9 @@ priv fn team_worker_loop(
                 timeout_ms: 90000
             )
         }
-        let task_proto = normalize_protocol(eff_worker_route.protocol, eff_worker_route.base_url)
         let eff_worker_key = resolve_route_api_key_override(eff_worker_route, api_key)
+        let eff_worker_route = resolve_effective_route_billing(eff_worker_route, eff_worker_key)
+        let task_proto = normalize_protocol(eff_worker_route.protocol, eff_worker_route.base_url)
         let run_via_route = use_route_adapters or task_proto == "openai_responses" or task_proto == "openai_codex" or task_proto == "anthropic_messages" or task_proto == "github_copilot" or task_proto == "gemini" or task_proto == "cli_bridge"
         let mut run_res: Result<RunResult, str> = Err("uninit")
         if run_via_route {
@@ -6973,8 +7009,9 @@ priv fn team_worker_loop(
             let max_review_cycles: i64 = 2
             let mut cycle: i64 = 1
             let contract_text = if job.contract_summary != "" { job.contract_summary } else { task.prompt }
-            let eff_rev_route = if reviewer_route.model.trim() != "" { reviewer_route } else { eff_worker_route }
-            let eff_rev_key = resolve_route_api_key_override(eff_rev_route, api_key)
+            let base_rev_route = if reviewer_route.model.trim() != "" { reviewer_route } else { eff_worker_route }
+            let eff_rev_key = resolve_route_api_key_override(base_rev_route, api_key)
+            let eff_rev_route = resolve_effective_route_billing(base_rev_route, eff_rev_key)
             while cycle <= max_review_cycles {
                 watchdog_update_worker(wd, worker_id, task.id, "peer_review", rep.turns, rep.accepted_mutations, rep.cost_micro_usd, now_ms())
                 rep.peer_review_cycles = cycle
@@ -7611,7 +7648,13 @@ fn cmd_team(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env, clo
     } else {
         16384
     }
-    let verify_cmd = if cli_verify_cmd != "" { cli_verify_cmd } else { recipe.verify_cmd }
+    let mut verify_cmd = if cli_verify_cmd != "" { cli_verify_cmd } else { recipe.verify_cmd }
+    if verify_cmd.trim() == "" and not recipe.allow_unverified {
+        let discovered = discover_verify_plan(recipe.repo_dir, "")
+        if discovered.command.trim() != "" {
+            verify_cmd = discovered.command.trim()
+        }
+    }
     let peer_review_enabled = cli_peer_review or recipe.peer_review
     let eff_watchdog_ms = if cli_watchdog_ms > 0 { cli_watchdog_ms } else if recipe.watchdog_ms > 0 { recipe.watchdog_ms } else { 15000 }
     let eff_budget_wait_ms = if cli_budget_wait_ms > 0 { cli_budget_wait_ms } else if recipe.budget_wait_timeout_ms > 0 { recipe.budget_wait_timeout_ms } else { 30000 }
@@ -9318,8 +9361,9 @@ priv fn run_agent_worker_route_with_jobs_deadline(
     fs_mkdir_all(spill_dir)?
 
     let allow_unrestricted = not is_team_mode
-    let proto = normalize_protocol(route.protocol, route.base_url)
-    let bmode = parse_billing_mode(route.billing_mode)
+    let eff_route = resolve_effective_route_billing(route, api_key_override)
+    let proto = normalize_protocol(eff_route.protocol, eff_route.base_url)
+    let bmode = parse_billing_mode(eff_route.billing_mode)
     let eff_max_tokens = clamp(if route.max_tokens <= 0 { 16384 } else { route.max_tokens }, 1, 1000000)
     let eff_timeout = if route.timeout_ms > 0 { route.timeout_ms } else { 90000 }
     let ctx_limit = route_context_limit(route)
@@ -9446,7 +9490,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
             let sup_sys_prompt = "You are a concise coding-session supervisor. Output strict JSON only: {\"action\":\"continue\"|\"handover\"|\"stop\",\"guidance\":\"...\"}."
             let sup_prompt = build_supervisor_checkin_prompt(turns_done, accepted_mutations, total_cost_micro, completed_steps, failed_attempts)
             let sup_chars = sup_sys_prompt.len() + sup_prompt.len()
-            let (sup_hold_micro, _) = estimate_worst_case_route_micro_usd(route, sup_chars, 256)
+            let (sup_hold_micro, _) = estimate_worst_case_route_micro_usd(eff_route, sup_chars, 256)
             let sup_acq = coord_acquire_provider_turn_for_mode(coord, bmode, sup_hold_micro, deadline_timeout(30000, hard_deadline_ms))
             let (sup_lease, sup_wait_ms, sup_hold_units) = match sup_acq {
                 Ok(tup) => tup
@@ -9763,7 +9807,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
             let attempt_payload_res = build_adapter_request_body(route, attempt_req)
             let attempt_ctx = preflight_ctx_chars(route, attempt_payload_res, attempt_req)
             safe_ctx = attempt_ctx
-            let (want_hold, _) = estimate_worst_case_route_micro_usd(route, safe_ctx, eff_max_tokens)
+            let (want_hold, _) = estimate_worst_case_route_micro_usd(eff_route, safe_ctx, eff_max_tokens)
             let acq = coord_acquire_provider_turn_for_mode(coord, bmode, want_hold, eff_acq_timeout)
             let (lease, prov_wait_ms, hold_units) = match acq {
                 Ok(tup) => tup
@@ -10307,10 +10351,24 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         let mut turn_check_ok = false
         let mut turn_test_passes: i64 = cur_rev_test_passes
 
+        let mut batch_has_error = false
+        let mut be_i: i64 = 0
+        while be_i < resp.tool_calls.len() {
+            if resp.tool_calls[be_i].name != "submit" and not outcomes[be_i].ok {
+                batch_has_error = true
+            }
+            be_i += 1
+        }
         let mut ti: i64 = 0
         while ti < resp.tool_calls.len() {
             let tc = resp.tool_calls[ti]
-            let oc = outcomes[ti]
+            let mut oc = outcomes[ti]
+            if oc.ok and oc.is_submit and batch_has_error {
+                oc.ok = false
+                oc.is_submit = false
+                oc.exit_code = 1
+                oc.output = "submit_rejected: earlier tool call failed in this batch; inspect the error, fix it, and submit in a subsequent turn"
+            }
             let rej_reason = classify_tool_rejection_reason(tc.name, oc.ok, oc.output)
             let (oc_h, oc_t) = capture_worktree_rev_before_deadline(workdir, has_git_repo, hard_deadline_ms)
             if cur_rev_evidence.verify_passed and not evidence_matches_rev(cur_rev_evidence, oc_h, oc_t) {
@@ -11575,7 +11633,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.28 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.29 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11694,7 +11752,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.28 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.29 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")

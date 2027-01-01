@@ -277,13 +277,88 @@ fn truncate_oppi(raw: str, max_chars: i64) -> (str, bool, i64) {
     return (sb.to_str(), true, omitted)
 }
 
-priv fn atomic_write_file(full_path: str, content: str) -> Result<void, str> needs { fs } {
+priv fn parse_octal_mode(raw: str) -> Result<i64, str> {
+    let s = raw.trim()
+    if s == "" or s.len() > 4 {
+        return Err(f"invalid octal mode: {raw}")
+    }
+    let mut val: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        if b < 48 or b > 55 {
+            return Err(f"invalid octal mode: {raw}")
+        }
+        val = val * 8 + (b - 48)
+    }
+    return Ok(val)
+}
+
+priv fn tools_path_basename(p: str) -> str {
+    let mut slash: i64 = -1
+    for i in 0..p.len() {
+        if p.byte_at(i) == 47 {
+            slash = i
+        }
+    }
+    if slash >= 0 and slash + 1 < p.len() {
+        return p[slash + 1..]
+    }
+    return p
+}
+
+priv fn atomic_write_file(full_path: str, content: str) -> Result<void, str> needs { fs, exec } {
     let parent = parent_dir_of_path(full_path)
     if parent != "" {
         fs_mkdir_all(parent)?
     }
-    let _ = fs_write_atomic(full_path, str_to_bytes(content))?
-    return Ok()
+    let exists = fs_exists(full_path)?
+    if not exists {
+        let _ = fs_write_atomic(full_path, str_to_bytes(content))?
+        return Ok()
+    }
+    let env_map: Map<str, str> = {}
+    let (rc, info_out, info_err) = exec_run_ex("sh", ["-c", "printf '%s:%s' \"$(stat -c '%a' -- \"$1\")\" \"$$\"", "sh", full_path], "", env_map, "", 5000)?
+    if rc != 0 {
+        return Err(f"stat failed for {full_path}: {info_err.trim()}")
+    }
+    let colon = info_out.find(":")
+    if colon <= 0 {
+        return Err(f"unexpected stat output for {full_path}: {info_out}")
+    }
+    let mode = parse_octal_mode(info_out[..colon])?
+    let pid_tag = info_out[colon + 1..].trim()
+    let dir = if parent != "" { parent } else { "." }
+    let base = tools_path_basename(full_path)
+    let mut tmp = ""
+    let mut attempt: i64 = 0
+    while attempt < 64 {
+        let cand = f"{dir}/.{base}.mage_tmp_{pid_tag}_{attempt}"
+        if not fs_exists(cand)? {
+            tmp = cand
+            break
+        }
+        attempt += 1
+    }
+    if tmp == "" {
+        return Err(f"could not allocate temp file for {full_path}")
+    }
+    let _ = fs_create_private(tmp, str_to_bytes(content))?
+    if mode != 384 {
+        match fs_chmod(tmp, mode) {
+            Ok(_) {}
+            Err(e) {
+                let _ = fs_remove(tmp)
+                return Err(e)
+            }
+        }
+    }
+    match fs_rename(tmp, full_path) {
+        Ok(_) => return Ok()
+        Err(e) {
+            let _ = fs_remove(tmp)
+            return Err(e)
+        }
+    }
 }
 
 priv fn count_lines_before(text: str, byte_offset: i64) -> i64 {
@@ -1564,7 +1639,7 @@ fn tool_edit_hashline(
     end_anchor: str,
     replacement: str,
     expected_sha256: str
-) -> Result<str, str> needs { fs } {
+) -> Result<str, str> needs { fs, exec } {
     let full = safe_resolve_path(workdir, rel_path)?
     let content = fs_read_text(full)?
     let cur_sha = file_sha256(content)
@@ -1642,7 +1717,7 @@ fn tool_edit_hashline(
     return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha}\n{diff}{anchors}")
 }
 
-fn tool_edit_legacy(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_text: str) -> Result<str, str> needs { fs } {
+fn tool_edit_legacy(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_text: str) -> Result<str, str> needs { fs, exec } {
     let full = safe_resolve_path(workdir, rel_path)?
     if old_text == "" {
         return Err("edit: old_text cannot be empty")
@@ -1676,11 +1751,11 @@ fn tool_edit_legacy(workdir: str, rel_path: str, expected_rev: str, old_text: st
     return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha}\n{diff}{anchors}")
 }
 
-fn tool_edit(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_text: str) -> Result<str, str> needs { fs } {
+fn tool_edit(workdir: str, rel_path: str, expected_rev: str, old_text: str, new_text: str) -> Result<str, str> needs { fs, exec } {
     return tool_edit_legacy(workdir, rel_path, expected_rev, old_text, new_text)
 }
 
-fn tool_edit_multi_hunks(workdir: str, rel_path: str, expected_rev: str, hunks: [(str, str)]) -> Result<str, str> needs { fs } {
+fn tool_edit_multi_hunks(workdir: str, rel_path: str, expected_rev: str, hunks: [(str, str)]) -> Result<str, str> needs { fs, exec } {
     if hunks.len() == 0 {
         return Err("edit: edits array cannot be empty")
     }
@@ -1740,7 +1815,7 @@ fn tool_edit_multi_hunks(workdir: str, rel_path: str, expected_rev: str, hunks: 
     return Ok(f"ok path={rel_path} rev={new_rev} file_sha256={new_sha} bytes={cur.len()} hunks={applied}\n{out.to_str()}{anchors}")
 }
 
-fn tool_write(workdir: str, rel_path: str, expected_rev: str, content: str) -> Result<str, str> needs { fs } {
+fn tool_write(workdir: str, rel_path: str, expected_rev: str, content: str) -> Result<str, str> needs { fs, exec } {
     let full = safe_resolve_path(workdir, rel_path)?
     let exists = fs_exists(full)?
     let mut old_line_count: i64 = 0
