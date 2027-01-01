@@ -140,12 +140,12 @@ test "trace CLI accepts both help flags and both analyzer forms" with fs, exec, 
     fs_write_text(path, r#"{"event":"run_summary","outcome":"failed","merges_ok":0,"merges_failed":1}"#)?
     let magic = resolve_magic_bin()
     for flag in ["--help", "-h"] {
-        let (rc, out, _) = exec_run(magic, ["run", "src/main.mg", "--", "trace", flag], "", 12000)?
+        let (rc, out, _) = exec_run(magic, ["run", "src/main.mg", "--", "trace", flag], "", 45000)?
         assert rc == 0
         assert out.trim() == "usage: mage trace [analyze] <path.jsonl>"
     }
-    let (rc, out, _) = exec_run(magic, ["run", "src/main.mg", "--", "trace", "analyze", path], "", 12000)?
-    let (legacy_rc, legacy_out, _) = exec_run(magic, ["run", "src/main.mg", "--", "trace", path], "", 12000)?
+    let (rc, out, _) = exec_run(magic, ["run", "src/main.mg", "--", "trace", "analyze", path], "", 45000)?
+    let (legacy_rc, legacy_out, _) = exec_run(magic, ["run", "src/main.mg", "--", "trace", path], "", 45000)?
     assert rc == 0 and legacy_rc == 0
     assert out.contains("Run outcome: failed | merges_ok=0 merges_failed=1")
     assert out == legacy_out

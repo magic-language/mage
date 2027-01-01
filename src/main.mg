@@ -2612,7 +2612,57 @@ priv fn cleanup_check_open_paths(repo: str, q: str, deadline_ms: i64) -> Result<
     return Ok()
 }
 
-priv fn cleanup_check_quarantine(repo: str, q: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
+priv fn cleanup_runtime_file_matches(q: str, p: str, runtime_files: [str]) -> bool needs { fs } {
+    if str_list_contains(runtime_files, p) { return true }
+    let prefix = p + "\n"
+    for entry in runtime_files {
+        if entry.starts_with(prefix) {
+            let expected_hash = entry[prefix.len()..]
+            match hash_file_bytes_sha256(f"{q}/{p}") {
+                Ok(actual_hash) {
+                    if actual_hash == expected_hash { return true }
+                }
+                Err(_) {}
+            }
+        }
+    }
+    return false
+}
+
+priv fn extract_tool_artifact_name(out: str) -> str {
+    let key = "artifact="
+    let idx = out.find(key)
+    if idx < 0 { return "" }
+    let rest = out[idx + key.len()..]
+    let mut end = rest.len()
+    let mut i: i64 = 0
+    while i < rest.len() {
+        let b = rest.byte_at(i)
+        if b == 32 or b == 10 or b == 13 or b == 9 {
+            end = i
+            break
+        }
+        i += 1
+    }
+    return rest[..end]
+}
+
+priv fn record_runtime_spill_file(workdir: str, mut runtime_files: [str], out: str) needs { fs } {
+    let art = extract_tool_artifact_name(out)
+    if art == "" or not is_mage_step_spill_filename(art) { return }
+    let rel = f".mage/spill/{art}"
+    match hash_file_bytes_sha256(f"{workdir}/{rel}") {
+        Ok(h) {
+            let entry = f"{rel}\n{h}"
+            if not str_list_contains(runtime_files, entry) {
+                runtime_files.push(entry)
+            }
+        }
+        Err(_) {}
+    }
+}
+
+priv fn cleanup_check_quarantine(repo: str, q: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> Result<void, str> needs { fs, exec, clock } {
     let _ = worker_cleanup_command(repo, "find", [q, "-depth", "(", "-type", "f", "-o", "-type", "d", ")", "-exec", "chmod", "a-w", "--", "{}", "+"], deadline_ms)?
     cleanup_check_open_paths(repo, q, deadline_ms)?
     let index = worker_cleanup_command(q, "git", ["ls-files", "-v", "-z"], deadline_ms)?
@@ -2623,8 +2673,8 @@ priv fn cleanup_check_quarantine(repo: str, q: str, pre_existing: [str], runtime
     for entry in status {
         if not (entry.starts_with("?? ") or entry.starts_with("!! ")) { return Err("worktree has tracked changes") }
         let p = entry[3..]
-        let allowed = if entry.starts_with("!! ") { is_worker_mage_runtime_untracked(p) } else { is_worker_porcelain_runtime_path(p) }
-        if not allowed or str_list_contains(pre_existing, p) or not str_list_contains(runtime_files, p) {
+        let allowed = is_worker_porcelain_runtime_path(p)
+        if not allowed or str_list_contains(pre_existing, p) or not cleanup_runtime_file_matches(q, p, runtime_files) {
             return Err(f"worktree contains additional data: {p}")
         }
     }
@@ -2640,7 +2690,7 @@ priv fn cleanup_preserved_result(label: str, path: str, reason: str) -> (str, st
     return (cleanup_preserved_note(label, path, reason), path)
 }
 
-priv fn cleanup_remove_worktree(repo: str, path: str, branch: str, admin: str, token: str, q: str, vault: str, item: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> Result<void, str> needs { exec, clock } {
+priv fn cleanup_remove_worktree(repo: str, path: str, branch: str, admin: str, token: str, q: str, vault: str, item: str, pre_existing: [str], runtime_files: [str], deadline_ms: i64) -> Result<void, str> needs { fs, exec, clock } {
     let _ = worker_cleanup_command(repo, "sh", ["-c", rf_worktree_owner_script(), "sh", path, path, branch, admin, token], deadline_ms)?
     let _ = worker_cleanup_command(repo, "mv", ["--no-copy", "--update=none-fail", "-T", "--", path, q], deadline_ms)?
     cleanup_check_quarantine(repo, q, pre_existing, runtime_files, deadline_ms)?
@@ -5129,6 +5179,9 @@ priv fn run_agent_worker_wd_deadline(
             let mut span_idx: i64 = 0
             for out in span_out {
                 let name = span[span_idx].name
+                if name == "run" {
+                    record_runtime_spill_file(workdir, mut runtime_files, out.output)
+                }
                 if out.ok and (name == "write" or name == "write_file" or name == "edit" or name == "edit_file") and not is_noop_mutation_output(out.output) {
                     batch_mutations += 1
                 }
@@ -10222,6 +10275,9 @@ priv fn run_agent_worker_route_with_jobs_deadline(
                 hard_deadline_ms
             )
             for so in single_out {
+                if tc_ord.name == "run" {
+                    record_runtime_spill_file(workdir, mut runtime_files, so.output)
+                }
                 outcomes.push(so)
             }
             ci += 1
@@ -11514,7 +11570,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.5.25 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.5.26 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -11633,7 +11689,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.5.25 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.5.26 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
