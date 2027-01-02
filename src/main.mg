@@ -306,6 +306,12 @@ priv fn extract_rev_token(text: str) -> str {
     return ""
 }
 
+priv fn extract_header_rev_token(text: str) -> str {
+    let nl = text.find("\n")
+    let first_line = if nl >= 0 { text[..nl] } else { text }
+    return extract_rev_token(first_line)
+}
+
 fn load_workspace_extensions(workdir: str) -> (PluginRegistry, [McpServerConfig]) needs { fs } {
     let plug_reg = match plugins_load_dir(workdir) {
         Ok(r) => r
@@ -948,8 +954,9 @@ priv fn dispatch_read_only_tool_ex(coord: Mutex<Coordinator>, workdir: str, spil
         let path_filter = parse_json_str_or(tc.input_json, "path", "")
         let glob_filter = parse_json_str_or(tc.input_json, "glob", "")
         let max_matches = parse_json_i64_or(tc.input_json, "max_matches", 50)
+        let context_lines = parse_json_i64_or(tc.input_json, "context_lines", 0)
         q_wait = coord_acquire_os_io(coord)
-        match tool_search_fast_ex(workdir, pattern, path_filter, glob_filter, max_matches, eff_roots) {
+        match tool_search_fast_ex(workdir, pattern, path_filter, glob_filter, max_matches, eff_roots, context_lines) {
             Ok(tup) {
                 let (out, m, fs_cnt, bs_cnt) = tup
                 matches = m
@@ -971,7 +978,10 @@ priv fn dispatch_read_only_tool_ex(coord: Mutex<Coordinator>, workdir: str, spil
     } else if tc.name == "outline" {
         let path = parse_json_str_or(tc.input_json, "path", "")
         let max_symbols = parse_json_i64_or(tc.input_json, "max_symbols", 200)
-        res = tool_outline_ex(workdir, path, max_symbols, eff_roots)
+        let filter = parse_json_str_or(tc.input_json, "filter", "")
+        let start_line = parse_json_i64_or(tc.input_json, "start_line", 0)
+        let end_line = parse_json_i64_or(tc.input_json, "end_line", 0)
+        res = tool_outline_filtered(workdir, path, max_symbols, filter, start_line, end_line, eff_roots)
     } else if tc.name == "lsp_info" {
         let path = parse_json_str_or(tc.input_json, "path", "")
         let action = parse_json_str_or(tc.input_json, "action", "detect")
@@ -1121,6 +1131,9 @@ fn classify_tool_rejection_reason(tool_name: str, ok: bool, output: str) -> str 
     }
     if trimmed.starts_with("file_exists:") {
         return "file_exists_unread"
+    }
+    if trimmed.starts_with("large_file_write_blocked:") {
+        return "large_file_write_blocked"
     }
     if trimmed.starts_with("file_not_found:") {
         return "file_not_found"
@@ -1404,6 +1417,10 @@ priv fn dispatch_mutating_tool(
         }
         let expected_rev = parse_json_str_or(tc.input_json, "expected_rev", "")
         let expected_sha = parse_json_str_or(tc.input_json, "expected_sha256", "")
+        let force_overwrite = match json_get_bool(tc.input_json, "force_overwrite") {
+            Ok(b) => b
+            Err(_) => false
+        }
         let mut res: Result<str, str> = Err("write: missing required `content` argument")
         match json_get_str(tc.input_json, "content") {
             Ok(content) {
@@ -1411,7 +1428,7 @@ priv fn dispatch_mutating_tool(
                 if ver == "" {
                     ver = resolve_known_rev(known_revs, path)
                 }
-                res = tool_write(workdir, path, ver, content)
+                res = tool_write_ex(workdir, path, ver, content, force_overwrite)
             }
             Err(_) {}
         }
@@ -2359,6 +2376,14 @@ fn execute_tool_batch_with_jobs_ext2(
                 if (rc_name == "read" or rc_name == "read_file") and outcomes[r_idx].ok {
                     let rpath = parse_json_str_or(calls[r_idx].input_json, "path", "")
                     record_known_rev(mut known_revs, rpath, extract_rev_token(outcomes[r_idx].output))
+                } else if (rc_name == "search" or rc_name == "grep") and outcomes[r_idx].ok {
+                    let spath = parse_json_str_or(calls[r_idx].input_json, "path", "")
+                    if spath != "" and spath != "." {
+                        let srev = extract_header_rev_token(outcomes[r_idx].output)
+                        if srev != "" {
+                            record_known_rev(mut known_revs, spath, srev)
+                        }
+                    }
                 }
                 r_idx += 1
             }
@@ -9812,12 +9837,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
     let sys_prompt = canonical_system_prompt() + magic_quick_reference_for_workdir(workdir)
     let compact_overhead = compaction_overhead_tokens(sys_prompt, tools_list, eff_max_tokens)
     if compact_trigger_pct >= 20 and compact_trigger_pct <= 95 {
-        compact_cfg = CompactConfig(
-            context_limit_tokens: ctx_limit,
-            trigger_pct: compact_trigger_pct,
-            keep_recent_messages: compact_cfg.keep_recent_messages,
-            max_summary_chars: compact_cfg.max_summary_chars
-        )
+        compact_cfg = make_compact_config(ctx_limit, compact_trigger_pct, compact_cfg.keep_recent_messages, compact_cfg.max_summary_chars)
     }
     let has_git_repo = base_sha != ""
     let max_retries: i64 = 3
@@ -10150,12 +10170,7 @@ priv fn run_agent_worker_route_with_jobs_deadline(
         } else {
             let avail_tokens = max(compact_cfg.context_limit_tokens - compact_overhead, 1024)
             if msgs_tokens_est + compact_overhead > compact_cfg.context_limit_tokens {
-                let tight_cfg = CompactConfig(
-                    context_limit_tokens: avail_tokens,
-                    trigger_pct: compact_cfg.trigger_pct,
-                    keep_recent_messages: compact_cfg.keep_recent_messages,
-                    max_summary_chars: compact_cfg.max_summary_chars
-                )
+                let tight_cfg = make_compact_config(avail_tokens, compact_cfg.trigger_pct, compact_cfg.keep_recent_messages, compact_cfg.max_summary_chars)
                 compact_cfg = tight_cfg
             }
             comp_res = compact_messages_strict(serial_msgs, compact_cfg)
@@ -12228,7 +12243,7 @@ priv fn cmd_repl(argv: [str]) -> Result<i64, str> needs { io, fs, net, exec, env
         }
         None {}
     }
-    print(f"mage v0.6.6 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
+    print(f"mage v0.6.8 interactive session (route={route.protocol}:{route.model} verify={repo_kind_str(vplan.repo_kind)}). Type /exit or /quit to end.")
     let mut history: [CanonicalMessage] = []
     let mut prompt_history: [str] = []
     let mut repl_jobs = job_registry_new(f"{intent.repo_dir}/.mage/jobs")
@@ -12347,7 +12362,7 @@ priv fn cmd_trace(argv: [str]) -> Result<i64, str> needs { io, fs } {
 }
 
 fn usage() needs { io } {
-    print("mage v0.6.6 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
+    print("mage v0.6.8 - Unified Prompt-First Autonomous Coding-Agent Harness in pure Magic (.mg)")
     print("")
     print("Usage:")
     print("  mage \"<prompt>\" [--dir <path>] [--model <m>] [--route <name>] [--config <toml>] [--verify \"<cmd>\"] [--max-turns N] [--budget-usd 0.50] [--workers N] [--mode auto|direct|plan|swarm] [--trace <path.jsonl>] [--json]")
@@ -12444,4 +12459,256 @@ test "worker commits an owned staged rename" with fs, exec, fake_clock(1000), ra
     let change = exec_run("git", ["-C", repo, "diff", "--name-status", "-M", base.1.trim(), "HEAD"], "/tmp", 5000)?
     assert change.1.trim() == "R100\toriginal.txt\trenamed.txt"
     let _ = exec_run("rm", ["-rf", repo], "/tmp", 5000)
+}
+
+test "tool schemas expose multi-hunk edits, outline filters, write force_overwrite, search context_lines, and large-file prompt guidance" {
+    let anth = canonical_anthropic_tools_json()
+    let oai = canonical_openai_tools_json()
+    assert json_valid(anth)
+    assert json_valid(oai)
+    for schema in [anth, oai] {
+        assert schema.contains("\"edits\":{\"type\":\"array\"")
+        assert schema.contains("\"force_overwrite\":{\"type\":\"boolean\"}")
+        assert schema.contains("\"context_lines\":{\"type\":\"integer\"}")
+        assert schema.contains("\"filter\":{\"type\":\"string\"}")
+        assert schema.contains("\"start_line\":{\"type\":\"integer\"}")
+        assert schema.contains("\"end_line\":{\"type\":\"integer\"}")
+    }
+
+    let specs = canonical_tool_specs()
+    let mut saw_edit_edits = false
+    let mut saw_write_force = false
+    let mut saw_outline_filter = false
+    let mut saw_search_ctx = false
+    for sp in specs {
+        assert json_valid(sp.parameters_json)
+        if sp.name == "edit" {
+            saw_edit_edits = sp.parameters_json.contains("\"edits\":{\"type\":\"array\"")
+        } else if sp.name == "write" {
+            saw_write_force = sp.parameters_json.contains("\"force_overwrite\":{\"type\":\"boolean\"}")
+        } else if sp.name == "outline" {
+            saw_outline_filter = sp.parameters_json.contains("\"filter\":{\"type\":\"string\"}") and sp.parameters_json.contains("\"start_line\":{\"type\":\"integer\"}") and sp.parameters_json.contains("\"end_line\":{\"type\":\"integer\"}")
+        } else if sp.name == "search" {
+            saw_search_ctx = sp.parameters_json.contains("\"context_lines\":{\"type\":\"integer\"}")
+        }
+    }
+    assert saw_edit_edits
+    assert saw_write_force
+    assert saw_outline_filter
+    assert saw_search_ctx
+
+    let prompt = canonical_system_prompt()
+    assert prompt.contains("300 lines")
+    assert prompt.contains("outline")
+    assert prompt.contains("read(start_line, max_lines)")
+    assert prompt.contains("edits[]")
+
+    let clamped = make_compact_config(0, 5, 0, 10)
+    assert clamped.context_limit_tokens == 128000
+    assert clamped.trigger_pct == 10
+    assert clamped.keep_recent_messages == 1
+    assert clamped.max_summary_chars == 256
+    let custom = make_compact_config(64000, 80, 8, 2048)
+    assert custom.context_limit_tokens == 64000
+    assert custom.trigger_pct == 80
+    assert custom.keep_recent_messages == 8
+    assert custom.max_summary_chars == 2048
+}
+
+test "outline supports C, Rust, and Magic declarations with filter and line range" with fs, exec, env, fake_clock(1000), async, rand {
+    let dir = f"/tmp/mage_outline_upgrade_{rand_u64()}"
+    fs_mkdir_all(dir)?
+
+    let rs_src = "pub(crate) struct Engine {\n    x: i64,\n}\npub(super) enum Mode {\n    Fast,\n}\npub(crate) type EngineRes = Result<(), String>;\npub(crate) trait Runner {\n    fn run(&self);\n}\nimpl Engine {\n    pub(crate) fn step(&self) {}\n    pub(super) fn helper(&self) {}\n    const fn size() -> usize { 4 }\n    pub const fn max_len() -> usize { 8 }\n    unsafe fn raw_ptr(&self) -> *const i64 { &self.x }\n    pub unsafe fn drop_raw(&mut self) {\n        let local_val = 42;\n    }\n}\n"
+    fs_write_text(f"{dir}/sample.rs", rs_src)?
+
+    let mg_src = "value struct Vec2 {\n    x: i64\n}\nlinear struct Handle {\n    fd: i64\n}\npub value struct Point {\n    a: i64\n}\npub linear struct Token {\n    id: i64\n}\npub fn run_it() -> i64 {\n    return 1\n}\n"
+    fs_write_text(f"{dir}/sample.mg", mg_src)?
+
+    let c_src = "typedef struct MgBuf {\n    int len;\n} MgBuf;\ntypedef enum MgTag {\n    TAG_A = 1\n} MgTag;\nstatic int fwd_decl(int x);\nstatic inline int64_t fast_add(int64_t a, int64_t b) {\n    int local_sum = a + b;\n    return local_sum;\n}\nMG_SIMD_INLINE void simd_mix(float *dst, const float *src) {\n    dst[0] = src[0];\n}\nint64_t top_compute(int64_t x) {\n    int64_t tmp = fast_add(x, 1);\n    return tmp;\n}\n"
+    fs_write_text(f"{dir}/sample.c", c_src)?
+
+    let rs_out = tool_outline(dir, "sample.rs", 100)?
+    assert rs_out.contains("L1: pub(crate) struct Engine {")
+    assert rs_out.contains("L4: pub(super) enum Mode {")
+    assert rs_out.contains("L7: pub(crate) type EngineRes = Result<(), String>;")
+    assert rs_out.contains("L8: pub(crate) trait Runner {")
+    assert rs_out.contains("L12: pub(crate) fn step(&self) {}")
+    assert rs_out.contains("L13: pub(super) fn helper(&self) {}")
+    assert rs_out.contains("L14: const fn size() -> usize { 4 }")
+    assert rs_out.contains("L15: pub const fn max_len() -> usize { 8 }")
+    assert rs_out.contains("L16: unsafe fn raw_ptr(&self) -> *const i64 { &self.x }")
+    assert rs_out.contains("L17: pub unsafe fn drop_raw(&mut self) {")
+    assert not rs_out.contains("local_val")
+
+    let mg_out = tool_outline(dir, "sample.mg", 100)?
+    assert mg_out.contains("L1: value struct Vec2 {")
+    assert mg_out.contains("L4: linear struct Handle {")
+    assert mg_out.contains("L7: pub value struct Point {")
+    assert mg_out.contains("L10: pub linear struct Token {")
+    assert mg_out.contains("L13: pub fn run_it() -> i64 {")
+
+    let c_out = tool_outline(dir, "sample.c", 100)?
+    assert c_out.contains("L1: typedef struct MgBuf {")
+    assert c_out.contains("L4: typedef enum MgTag {")
+    assert not c_out.contains("fwd_decl")
+    assert c_out.contains("L8: static inline int64_t fast_add(int64_t a, int64_t b) {")
+    assert c_out.contains("L12: MG_SIMD_INLINE void simd_mix(float *dst, const float *src) {")
+    assert c_out.contains("L15: int64_t top_compute(int64_t x) {")
+    assert not c_out.contains("local_sum")
+    assert not c_out.contains("int64_t tmp")
+
+    let none_roots: [str] = []
+    let filtered = tool_outline_filtered(dir, "sample.c", 100, "SIMD", 0, 0, none_roots)?
+    assert filtered.contains("symbols=1")
+    assert filtered.contains("L12: MG_SIMD_INLINE void simd_mix")
+    assert not filtered.contains("fast_add")
+
+    let ranged = tool_outline_filtered(dir, "sample.rs", 100, "", 12, 16, none_roots)?
+    assert ranged.contains("L12: pub(crate) fn step")
+    assert ranged.contains("L16: unsafe fn raw_ptr")
+    assert not ranged.contains("L1: pub(crate) struct Engine")
+    assert not ranged.contains("L17: pub unsafe fn drop_raw")
+
+    let coord = coordinator_new(200000, 20, 1, 1, 1)?
+    let mut revs: Map<str, str> = {}
+    let calls: [ToolCall] = [
+        ToolCall(
+            id: "o1",
+            name: "outline",
+            input_json: "{\"path\":\"sample.rs\",\"filter\":\"RAW\",\"start_line\":14,\"end_line\":18}"
+        )
+    ]
+    let outs = execute_tool_batch_with_state(dir, f"{dir}/.mage/spill", 1, calls, [], coord, mut revs, false, true, 0, 0)
+    assert outs.len() == 1
+    assert outs[0].ok
+    assert outs[0].output.contains("L16: unsafe fn raw_ptr")
+    assert outs[0].output.contains("L17: pub unsafe fn drop_raw")
+    assert not outs[0].output.contains("L14: const fn size")
+    let _ = exec_run("rm", ["-rf", dir], "/tmp", 5000)
+}
+
+test "write guards existing files over 300 lines unless force_overwrite is true" with fs, exec, env, fake_clock(1000), async, rand {
+    let dir = f"/tmp/mage_write_guard_{rand_u64()}"
+    fs_mkdir_all(dir)?
+
+    let sb = StrBuf.new(8192)
+    let mut ln: i64 = 1
+    while ln <= 320 {
+        sb.push(f"row_{ln} = {ln}\n")
+        ln += 1
+    }
+    let big_body = sb.to_str()
+
+    let created = tool_write(dir, "huge.txt", "", big_body)?
+    assert created.contains("ok path=huge.txt")
+    let rev0 = file_rev(big_body)
+
+    let blocked = tool_write(dir, "huge.txt", rev0, "rewritten\n")
+    assert blocked.is_err()
+    let err_msg = match blocked {
+        Ok(_) => ""
+        Err(e) => e
+    }
+    assert err_msg.contains("large_file_write_blocked: `huge.txt` has 320 lines (>300)")
+    assert err_msg.contains("force_overwrite=true")
+    assert classify_tool_rejection_reason("write", false, err_msg) == "large_file_write_blocked"
+    assert fs_read_text(f"{dir}/huge.txt")? == big_body
+
+    let coord = coordinator_new(200000, 20, 1, 1, 1)?
+    let mut revs: Map<str, str> = {}
+    let read_and_block: [ToolCall] = [
+        ToolCall(id: "r1", name: "read", input_json: "{\"path\":\"huge.txt\",\"start_line\":1,\"max_lines\":10}"),
+        ToolCall(id: "w1", name: "write", input_json: "{\"path\":\"huge.txt\",\"content\":\"nope\\n\"}")
+    ]
+    let outs1 = execute_tool_batch_with_state(dir, f"{dir}/.mage/spill", 1, read_and_block, ["huge.txt"], coord, mut revs, true, false, 0, 0)
+    assert outs1.len() == 2
+    assert outs1[0].ok
+    assert not outs1[1].ok
+    assert outs1[1].output.contains("large_file_write_blocked:")
+    assert fs_read_text(f"{dir}/huge.txt")? == big_body
+
+    let forced: [ToolCall] = [
+        ToolCall(id: "w2", name: "write", input_json: "{\"path\":\"huge.txt\",\"content\":\"replaced_body\\n\",\"force_overwrite\":true}")
+    ]
+    let outs2 = execute_tool_batch_with_state(dir, f"{dir}/.mage/spill", 2, forced, ["huge.txt"], coord, mut revs, true, false, 0, 0)
+    assert outs2.len() == 1
+    assert outs2[0].ok
+    assert fs_read_text(f"{dir}/huge.txt")? == "replaced_body\n"
+    let _ = exec_run("rm", ["-rf", dir], "/tmp", 5000)
+}
+
+test "search supports context_lines and single-file rev tracking for direct edit" with fs, exec, env, fake_clock(1000), async, rand {
+    let dir = f"/tmp/mage_search_ctx_rev_{rand_u64()}"
+    fs_mkdir_all(f"{dir}/src")?
+
+    let sb = StrBuf.new(1024)
+    let mut i: i64 = 1
+    while i <= 20 {
+        if i == 4 {
+            sb.push("alpha = NEEDLE_ONE\n")
+        } else if i == 16 {
+            sb.push("omega = NEEDLE_TWO\n")
+        } else {
+            sb.push(f"plain_line_{i} = {i}\n")
+        }
+        i += 1
+    }
+    let body = sb.to_str()
+    fs_write_text(f"{dir}/src/my-target.txt", body)?
+    fs_write_text(f"{dir}/src/other.txt", "other file content\n")?
+    let expected_rev = file_rev(body)
+
+    let none_roots: [str] = []
+    let (single_out, single_m, _, _) = tool_search_fast_ex(dir, "NEEDLE", "src/my-target.txt", "", 50, none_roots, 2)?
+    assert single_m == 2
+    assert single_out.contains(f"rev={expected_rev}")
+    assert single_out.contains("src/my-target.txt:2:")
+    assert single_out.contains("- plain_line_2 = 2")
+    assert single_out.contains("src/my-target.txt:4:")
+    assert single_out.contains(": alpha = NEEDLE_ONE")
+    assert single_out.contains("src/my-target.txt:6:")
+    assert single_out.contains("--\n")
+    assert single_out.contains("src/my-target.txt:14:")
+    assert single_out.contains("src/my-target.txt:16:")
+    assert single_out.contains(": omega = NEEDLE_TWO")
+    assert single_out.contains("src/my-target.txt:18:")
+
+    let (dir_out, dir_m, _, _) = tool_search_fast_ex(dir, "NEEDLE", "src", "", 50, none_roots, 1)?
+    assert dir_m == 2
+    let first_nl = dir_out.find("\n")
+    let dir_hdr = if first_nl >= 0 { dir_out[..first_nl] } else { dir_out }
+    assert not dir_hdr.contains("rev=")
+
+    let coord = coordinator_new(200000, 20, 1, 1, 1)?
+    let mut revs: Map<str, str> = {}
+    let batch1: [ToolCall] = [
+        ToolCall(
+            id: "s1",
+            name: "search",
+            input_json: "{\"pattern\":\"NEEDLE\",\"path\":\"src/my-target.txt\",\"context_lines\":1}"
+        )
+    ]
+    let outs1 = execute_tool_batch_with_state(dir, f"{dir}/.mage/spill", 1, batch1, ["src/my-target.txt"], coord, mut revs, true, false, 0, 0)
+    assert outs1.len() == 1
+    assert outs1[0].ok
+    assert outs1[0].output.contains(f"rev={expected_rev}")
+    assert outs1[0].output.contains("plain_line_3 = 3")
+
+    let batch2: [ToolCall] = [
+        ToolCall(
+            id: "e1",
+            name: "edit",
+            input_json: "{\"path\":\"src/my-target.txt\",\"edits\":[{\"old_text\":\"alpha = NEEDLE_ONE\",\"new_text\":\"alpha = FIXED_ONE\"},{\"old_text\":\"omega = NEEDLE_TWO\",\"new_text\":\"omega = FIXED_TWO\"}]}"
+        )
+    ]
+    let outs2 = execute_tool_batch_with_state(dir, f"{dir}/.mage/spill", 2, batch2, ["src/my-target.txt"], coord, mut revs, true, false, 0, 0)
+    assert outs2.len() == 1
+    assert outs2[0].ok
+    let updated = fs_read_text(f"{dir}/src/my-target.txt")?
+    assert updated.contains("alpha = FIXED_ONE")
+    assert updated.contains("omega = FIXED_TWO")
+    assert not updated.contains("NEEDLE_ONE")
+    assert not updated.contains("NEEDLE_TWO")
+    let _ = exec_run("rm", ["-rf", dir], "/tmp", 5000)
 }

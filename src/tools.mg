@@ -1022,6 +1022,98 @@ fn tool_list_dir_ex(workdir: str, rel_path: str, read_roots: [str]) -> Result<st
 }
 
 fn tool_search_ex(workdir: str, pattern: str, max_matches: i64) -> Result<(str, i64, i64, i64), str> needs { fs } {
+    return tool_search_ex_ctx(workdir, pattern, max_matches, 0)
+}
+
+priv fn search_lines_with_context(
+    rel_file: str,
+    lines: [str],
+    pattern: str,
+    ctx: i64,
+    remaining_matches: i64,
+    remaining_chars: i64
+) -> (str, i64, bool) {
+    let total_lines = lines.len()
+    let mut match_indices: [i64] = []
+    let mut hit_cap = false
+    let mut i: i64 = 0
+    while i < total_lines {
+        if lines[i].contains(pattern) {
+            if match_indices.len() >= remaining_matches {
+                hit_cap = true
+                break
+            }
+            match_indices.push(i)
+        }
+        i += 1
+    }
+    if match_indices.len() == 0 {
+        return ("", 0, hit_cap)
+    }
+    let out = StrBuf.new(1024)
+    let mut emitted_matches: i64 = 0
+    if ctx <= 0 {
+        for m_idx in match_indices {
+            let line = lines[m_idx]
+            let clipped = if line.len() > 240 { line[..240] + "..." } else { line }
+            let h2 = line_hash2(line)
+            let row = f"{rel_file}:{m_idx + 1}:{h2}: {clipped}\n"
+            if out.len() + row.len() > remaining_chars {
+                hit_cap = true
+                break
+            }
+            out.push(row)
+            emitted_matches += 1
+        }
+        return (out.to_str(), emitted_matches, hit_cap)
+    }
+    let mut last_emitted: i64 = -1
+    let mut mp: i64 = 0
+    let mut mi: i64 = 0
+    while mi < match_indices.len() {
+        let m_idx = match_indices[mi]
+        let lo = max(m_idx - ctx, 0)
+        let hi = min(m_idx + ctx, total_lines - 1)
+        if last_emitted >= 0 and lo > last_emitted + 1 {
+            if out.len() + 3 > remaining_chars {
+                hit_cap = true
+                break
+            }
+            out.push("--\n")
+        }
+        let mut j = if last_emitted >= lo { last_emitted + 1 } else { lo }
+        let mut char_full = false
+        while j <= hi {
+            while mp < match_indices.len() and match_indices[mp] < j {
+                mp += 1
+            }
+            let is_match = mp < match_indices.len() and match_indices[mp] == j
+            let line = lines[j]
+            let clipped = if line.len() > 240 { line[..240] + "..." } else { line }
+            let h2 = line_hash2(line)
+            let sep = if is_match { ":" } else { "-" }
+            let row = f"{rel_file}:{j + 1}:{h2}{sep} {clipped}\n"
+            if out.len() + row.len() > remaining_chars {
+                hit_cap = true
+                char_full = true
+                break
+            }
+            out.push(row)
+            if is_match {
+                emitted_matches += 1
+            }
+            last_emitted = j
+            j += 1
+        }
+        if char_full {
+            break
+        }
+        mi += 1
+    }
+    return (out.to_str(), emitted_matches, hit_cap)
+}
+
+priv fn tool_search_ex_ctx(workdir: str, pattern: str, max_matches: i64, context_lines: i64) -> Result<(str, i64, i64, i64), str> needs { fs } {
     if pattern == "" {
         return Err("search: empty pattern")
     }
@@ -1030,7 +1122,8 @@ fn tool_search_ex(workdir: str, pattern: str, max_matches: i64) -> Result<(str, 
         return Err("search: invalid workdir")
     }
     let cap_matches = clamp(if max_matches <= 0 { 50 } else { max_matches }, 1, 100)
-    let max_chars: i64 = 8000
+    let eff_ctx = clamp(context_lines, 0, 10)
+    let max_chars: i64 = 16384
 
     let mut stack: [str] = [""]
     let out = StrBuf.new(2048)
@@ -1064,27 +1157,25 @@ fn tool_search_ex(workdir: str, pattern: str, max_matches: i64) -> Result<(str, 
                     Err(_) => continue
                 }
                 bytes_scanned += text.len()
-                let mut line_no: i64 = 1
-                for line in text.lines() {
-                    if line.contains(pattern) {
-                        let clipped = if line.len() > 240 { line[..240] + "..." } else { line }
-                        let h2 = line_hash2(line)
-                        let row = f"{child_rel}:{line_no}:{h2}: {clipped}\n"
-                        if out.len() + row.len() > max_chars {
-                            hit_cap = true
-                            break
-                        }
-                        out.push(row)
-                        matches += 1
-                        if matches >= cap_matches {
-                            hit_cap = true
-                            break
-                        }
-                    }
-                    line_no += 1
-                }
-                if hit_cap {
+                let rem_matches = cap_matches - matches
+                let rem_chars = max_chars - out.len()
+                if rem_matches <= 0 or rem_chars <= 0 {
+                    hit_cap = true
                     break
+                }
+                let (chunk, added, capped) = search_lines_with_context(child_rel, text.lines(), pattern, eff_ctx, rem_matches, rem_chars)
+                if chunk != "" {
+                    if eff_ctx > 0 and out.len() > 0 and out.len() + 3 + chunk.len() <= max_chars {
+                        out.push("--\n")
+                    }
+                    out.push(chunk)
+                }
+                matches += added
+                if capped or matches >= cap_matches {
+                    if capped {
+                        hit_cap = true
+                        break
+                    }
                 }
             }
         }
@@ -1160,54 +1251,75 @@ priv fn tools_simple_glob_match(pat: str, text: str) -> bool {
     return true
 }
 
-priv fn search_single_file_fallback(base: str, rel_file: str, pattern: str, cap_matches: i64, max_chars: i64) -> Result<(str, i64, i64, i64), str> needs { fs } {
-    let full = f"{base}/{rel_file}"
-    let text = fs_read_text(full)?
-    let out = StrBuf.new(1024)
-    let mut matches: i64 = 0
-    let mut hit_cap = false
-    let mut line_no: i64 = 1
-    for line in text.lines() {
-        if line.contains(pattern) {
-            let clipped = if line.len() > 240 { line[..240] + "..." } else { line }
-            let h2 = line_hash2(line)
-            let row = f"{rel_file}:{line_no}:{h2}: {clipped}\n"
-            if out.len() + row.len() > max_chars {
-                hit_cap = true
-                break
+priv fn parse_rg_result_line(raw_line: str) -> (bool, bool, str, str, str) {
+    let n = raw_line.len()
+    let mut i: i64 = 1
+    while i < n {
+        let b = raw_line.byte_at(i)
+        if b == 58 or b == 45 {
+            let mut j = i + 1
+            while j < n {
+                let d = raw_line.byte_at(j)
+                if d >= 48 and d <= 57 {
+                    j += 1
+                } else {
+                    break
+                }
             }
-            out.push(row)
-            matches += 1
-            if matches >= cap_matches {
-                hit_cap = true
-                break
+            if j > i + 1 and j < n and raw_line.byte_at(j) == b {
+                let rel_file = strip_leading_dot_slash(raw_line[..i])
+                let line_str = raw_line[i + 1..j]
+                let text_part = raw_line[j + 1..]
+                let is_match = b == 58
+                return (true, is_match, rel_file, line_str, text_part)
             }
         }
-        line_no += 1
+        i += 1
     }
-    let hdr = StrBuf.new(out.len() + 160)
+    return (false, false, "", "", "")
+}
+
+priv fn search_single_file_fallback(
+    base: str,
+    rel_file: str,
+    pattern: str,
+    cap_matches: i64,
+    max_chars: i64,
+    context_lines: i64,
+    single_file_rev: str
+) -> Result<(str, i64, i64, i64), str> needs { fs } {
+    let full = f"{base}/{rel_file}"
+    let text = fs_read_text(full)?
+    let rev = if single_file_rev != "" { single_file_rev } else { file_rev(text) }
+    let eff_ctx = clamp(context_lines, 0, 10)
+    let (body, matches, hit_cap) = search_lines_with_context(rel_file, text.lines(), pattern, eff_ctx, cap_matches, max_chars)
+    let hdr = StrBuf.new(body.len() + 192)
     hdr.push("matches=")
     hdr.push_i64(matches)
     hdr.push(" files_scanned=1 bytes_scanned=")
     hdr.push_i64(text.len())
+    if rev != "" {
+        hdr.push(" rev=")
+        hdr.push(rev)
+    }
     if hit_cap {
         hdr.push(" truncated=true")
     }
     hdr.push("\n")
-    hdr.push(out.to_str())
+    hdr.push(body)
     return Ok((hdr.to_str(), matches, 1, text.len()))
 }
 
 fn tool_search_fast(workdir: str, pattern: str, path_filter: str, glob_filter: str, max_matches: i64) -> Result<(str, i64, i64, i64), str> needs { fs, exec } {
     let none_roots: [str] = []
-    return tool_search_fast_ex(workdir, pattern, path_filter, glob_filter, max_matches, none_roots)
+    return tool_search_fast_ex(workdir, pattern, path_filter, glob_filter, max_matches, none_roots, 0)
 }
 
-fn tool_search_fast_ex(workdir: str, pattern: str, path_filter: str, glob_filter: str, max_matches: i64, read_roots: [str]) -> Result<(str, i64, i64, i64), str> needs { fs, exec } {
+fn tool_search_fast_ex(workdir: str, pattern: str, path_filter: str, glob_filter: str, max_matches: i64, read_roots: [str], context_lines: i64) -> Result<(str, i64, i64, i64), str> needs { fs, exec } {
     if pattern == "" {
         return Err("search: empty pattern")
     }
-    let base = strip_trailing_slashes(workdir.trim())
+    let mut base = strip_trailing_slashes(workdir.trim())
     if base == "" or not fs_is_dir(base) {
         return Err("search: invalid workdir")
     }
@@ -1265,7 +1377,23 @@ fn tool_search_fast_ex(workdir: str, pattern: str, path_filter: str, glob_filter
         gi += 1
     }
     let cap_matches = clamp(if max_matches <= 0 { 50 } else { max_matches }, 1, 100)
+    let eff_ctx = clamp(context_lines, 0, 10)
     let max_bytes: i64 = 16384
+
+    let mut single_file_rev = ""
+    if pf != "" and pf != "." and not fs_is_dir(target_full) {
+        match fs_exists(target_full) {
+            Ok(is_file) {
+                if is_file {
+                    match fs_read_text(target_full) {
+                        Ok(file_txt) => single_file_rev = file_rev(file_txt)
+                        Err(_) {}
+                    }
+                }
+            }
+            Err(_) {}
+        }
+    }
 
     let mut rg_args: [str] = [
         "--no-heading",
@@ -1283,6 +1411,10 @@ fn tool_search_fast_ex(workdir: str, pattern: str, path_filter: str, glob_filter
         "!.mage",
         "--stats"
     ]
+    if eff_ctx > 0 {
+        rg_args.push("-C")
+        rg_args.push(f"{eff_ctx}")
+    }
     if gf != "" {
         rg_args.push("-g")
         rg_args.push(gf)
@@ -1331,6 +1463,7 @@ fn tool_search_fast_ex(workdir: str, pattern: str, path_filter: str, glob_filter
                 let out = StrBuf.new(2048)
                 let mut matches: i64 = 0
                 let mut hit_cap = false
+                let mut hit_match_cap = false
                 let mut idx: i64 = 0
                 while idx < match_end {
                     let raw_line = all_lines[idx]
@@ -1338,41 +1471,61 @@ fn tool_search_fast_ex(workdir: str, pattern: str, path_filter: str, glob_filter
                     if raw_line == "" {
                         continue
                     }
-                    let c1 = raw_line.find(":")
-                    if c1 <= 0 {
+                    if raw_line == "--" {
+                        if hit_match_cap {
+                            hit_cap = true
+                            break
+                        }
+                        if eff_ctx > 0 {
+                            if out.len() + 3 > max_bytes {
+                                hit_cap = true
+                                break
+                            }
+                            out.push("--\n")
+                        }
                         continue
                     }
-                    let after_c1 = raw_line[c1 + 1..]
-                    let c2_rel = after_c1.find(":")
-                    if c2_rel <= 0 {
+                    let (parsed_ok, is_match, rel_file, line_str, text_part) = parse_rg_result_line(raw_line)
+                    if not parsed_ok {
                         continue
                     }
-                    let rel_file = strip_leading_dot_slash(raw_line[..c1])
-                    let line_str = after_c1[..c2_rel]
-                    let text_part = after_c1[c2_rel + 1..]
+                    if hit_match_cap and is_match {
+                        hit_cap = true
+                        break
+                    }
                     let clipped = if text_part.len() > 240 { text_part[..240] + "..." } else { text_part }
                     let h2 = line_hash2(text_part)
-                    let row = f"{rel_file}:{line_str}:{h2}: {clipped}\n"
+                    let sep = if is_match { ":" } else { "-" }
+                    let row = f"{rel_file}:{line_str}:{h2}{sep} {clipped}\n"
                     if out.len() + row.len() > max_bytes {
                         hit_cap = true
                         break
                     }
                     out.push(row)
-                    matches += 1
-                    if matches >= cap_matches {
-                        if idx < match_end {
-                            hit_cap = true
+                    if is_match {
+                        matches += 1
+                        if matches >= cap_matches {
+                            if eff_ctx == 0 {
+                                if idx < match_end {
+                                    hit_cap = true
+                                }
+                                break
+                            }
+                            hit_match_cap = true
                         }
-                        break
                     }
                 }
-                let hdr = StrBuf.new(out.len() + 160)
+                let hdr = StrBuf.new(out.len() + 192)
                 hdr.push("matches=")
                 hdr.push_i64(matches)
                 hdr.push(" files_scanned=")
                 hdr.push_i64(files_scanned)
                 hdr.push(" bytes_scanned=")
                 hdr.push_i64(bytes_scanned)
+                if single_file_rev != "" {
+                    hdr.push(" rev=")
+                    hdr.push(single_file_rev)
+                }
                 if hit_cap {
                     hdr.push(" truncated=true")
                 }
@@ -1385,9 +1538,9 @@ fn tool_search_fast_ex(workdir: str, pattern: str, path_filter: str, glob_filter
     }
 
     if target_rel != "" and not fs_is_dir(target_full) {
-        return search_single_file_fallback(base, target_rel, pattern, cap_matches, max_bytes)
+        return search_single_file_fallback(base, target_rel, pattern, cap_matches, max_bytes, eff_ctx, single_file_rev)
     }
-    return tool_search_ex(target_full, pattern, cap_matches)
+    return tool_search_ex_ctx(target_full, pattern, cap_matches, eff_ctx)
 }
 
 fn tool_find_files(workdir: str, pattern: str, max_files: i64) -> Result<str, str> needs { fs, exec } {
@@ -1534,29 +1687,109 @@ fn tool_find_files_ex(workdir: str, pattern: str, max_files: i64, read_roots: [s
     return Ok(hdr.to_str())
 }
 
-priv fn is_outline_decl_line(trimmed: str) -> bool {
+priv fn is_c_decl_prefix_chars(s: str) -> bool {
+    if s == "" {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        let is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        let is_digit = b >= 48 and b <= 57
+        let ok = is_alpha or is_digit or b == 95 or b == 42 or b == 32 or b == 9
+        if not ok {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+priv fn is_c_top_level_decl(raw_line: str, trimmed: str) -> bool {
+    if raw_line == "" or trimmed == "" {
+        return false
+    }
+    let b0 = raw_line.byte_at(0)
+    if b0 == 32 or b0 == 9 {
+        return false
+    }
+    if trimmed.starts_with("typedef struct ") or trimmed.starts_with("typedef enum ") or trimmed.starts_with("typedef union ") or trimmed.starts_with("typedef struct{") or trimmed.starts_with("typedef enum{") or trimmed.starts_with("typedef union{") {
+        return true
+    }
+    if trimmed.starts_with("typedef ") {
+        return true
+    }
+    if trimmed.ends_with(";") {
+        return false
+    }
+    let paren = trimmed.find("(")
+    if paren <= 0 {
+        return false
+    }
+    let prefix = trimmed[..paren].trim()
+    if not prefix.contains(" ") {
+        return false
+    }
+    if not is_c_decl_prefix_chars(prefix) {
+        return false
+    }
+    if prefix.starts_with("if ") or prefix.starts_with("else ") or prefix.starts_with("for ") or prefix.starts_with("while ") or prefix.starts_with("switch ") or prefix.starts_with("return ") or prefix.starts_with("case ") or prefix.starts_with("let ") or prefix.starts_with("var ") or prefix.starts_with("assert ") or prefix.starts_with("match ") or prefix.starts_with("test ") or prefix.starts_with("requires ") or prefix.starts_with("ensures ") or prefix.starts_with("invariant ") or prefix.starts_with("import ") or prefix.starts_with("use ") {
+        return false
+    }
+    if trimmed.starts_with("static ") or trimmed.starts_with("MG_SIMD_INLINE ") or trimmed.starts_with("inline ") {
+        return true
+    }
+    if trimmed.ends_with("{") or trimmed.ends_with(")") or trimmed.ends_with(",") {
+        return true
+    }
+    return false
+}
+
+priv fn is_outline_decl_line(raw_line: str) -> bool {
+    let trimmed = raw_line.trim()
+    if trimmed == "" {
+        return false
+    }
     if trimmed.starts_with("fn ") or trimmed.starts_with("pub fn ") or trimmed.starts_with("priv fn ") {
         return true
     }
-    if trimmed.starts_with("async fn ") or trimmed.starts_with("pub async fn ") {
+    if trimmed.starts_with("async fn ") or trimmed.starts_with("pub async fn ") or trimmed.starts_with("priv async fn ") {
         return true
     }
-    if trimmed.starts_with("struct ") or trimmed.starts_with("pub struct ") {
+    if trimmed.starts_with("pub(crate) fn ") or trimmed.starts_with("pub(super) fn ") or trimmed.starts_with("pub(crate) async fn ") or trimmed.starts_with("pub(super) async fn ") {
         return true
     }
-    if trimmed.starts_with("enum ") or trimmed.starts_with("pub enum ") {
+    if trimmed.starts_with("const fn ") or trimmed.starts_with("pub const fn ") or trimmed.starts_with("pub(crate) const fn ") or trimmed.starts_with("pub(super) const fn ") {
         return true
     }
-    if trimmed.starts_with("trait ") or trimmed.starts_with("pub trait ") {
+    if trimmed.starts_with("unsafe fn ") or trimmed.starts_with("pub unsafe fn ") or trimmed.starts_with("pub(crate) unsafe fn ") or trimmed.starts_with("pub(super) unsafe fn ") {
         return true
     }
-    if trimmed.starts_with("impl ") or trimmed.starts_with("impl<") {
+    if trimmed.starts_with("const unsafe fn ") or trimmed.starts_with("pub const unsafe fn ") {
+        return true
+    }
+    if trimmed.starts_with("unsafe async fn ") or trimmed.starts_with("pub unsafe async fn ") or trimmed.starts_with("pub(crate) unsafe async fn ") or trimmed.starts_with("pub(super) unsafe async fn ") {
+        return true
+    }
+    if trimmed.starts_with("struct ") or trimmed.starts_with("pub struct ") or trimmed.starts_with("priv struct ") or trimmed.starts_with("pub(crate) struct ") or trimmed.starts_with("pub(super) struct ") {
+        return true
+    }
+    if trimmed.starts_with("value struct ") or trimmed.starts_with("linear struct ") or trimmed.starts_with("pub value struct ") or trimmed.starts_with("pub linear struct ") or trimmed.starts_with("priv value struct ") or trimmed.starts_with("priv linear struct ") {
+        return true
+    }
+    if trimmed.starts_with("enum ") or trimmed.starts_with("pub enum ") or trimmed.starts_with("priv enum ") or trimmed.starts_with("pub(crate) enum ") or trimmed.starts_with("pub(super) enum ") {
+        return true
+    }
+    if trimmed.starts_with("trait ") or trimmed.starts_with("pub trait ") or trimmed.starts_with("pub(crate) trait ") or trimmed.starts_with("pub(super) trait ") or trimmed.starts_with("unsafe trait ") or trimmed.starts_with("pub unsafe trait ") {
+        return true
+    }
+    if trimmed.starts_with("impl ") or trimmed.starts_with("impl<") or trimmed.starts_with("unsafe impl ") or trimmed.starts_with("unsafe impl<") {
         return true
     }
     if trimmed.starts_with("class ") or trimmed.starts_with("def ") or trimmed.starts_with("async def ") {
         return true
     }
-    if trimmed.starts_with("func ") or trimmed.starts_with("type ") or trimmed.starts_with("pub type ") {
+    if trimmed.starts_with("func ") or trimmed.starts_with("type ") or trimmed.starts_with("pub type ") or trimmed.starts_with("priv type ") or trimmed.starts_with("pub(crate) type ") or trimmed.starts_with("pub(super) type ") {
         return true
     }
     if trimmed.starts_with("export fn") or trimmed.starts_with("export function") or trimmed.starts_with("export async function") {
@@ -1568,15 +1801,27 @@ priv fn is_outline_decl_line(trimmed: str) -> bool {
     if trimmed.starts_with("function ") or trimmed.starts_with("interface ") {
         return true
     }
-    return false
+    return is_c_top_level_decl(raw_line, trimmed)
 }
 
 fn tool_outline(workdir: str, rel_path: str, max_symbols: i64) -> Result<str, str> needs { fs } {
     let none_roots: [str] = []
-    return tool_outline_ex(workdir, rel_path, max_symbols, none_roots)
+    return tool_outline_filtered(workdir, rel_path, max_symbols, "", 0, 0, none_roots)
 }
 
 fn tool_outline_ex(workdir: str, rel_path: str, max_symbols: i64, read_roots: [str]) -> Result<str, str> needs { fs } {
+    return tool_outline_filtered(workdir, rel_path, max_symbols, "", 0, 0, read_roots)
+}
+
+fn tool_outline_filtered(
+    workdir: str,
+    rel_path: str,
+    max_symbols: i64,
+    filter: str,
+    start_line: i64,
+    end_line: i64,
+    read_roots: [str]
+) -> Result<str, str> needs { fs } {
     let full = resolve_read_allow_path(workdir, rel_path, read_roots)?
     let fsize = fs_stat_size(full)?
     if fsize > 1048576 {
@@ -1587,22 +1832,27 @@ fn tool_outline_ex(workdir: str, rel_path: str, max_symbols: i64, read_roots: [s
     let max_bytes: i64 = 16384
     let all_lines = content.lines()
     let total_lines = all_lines.len()
+    let filter_low = filter.trim().to_lower()
+    let mut idx: i64 = if start_line > 1 { start_line - 1 } else { 0 }
+    let limit_idx: i64 = if end_line > 0 and end_line < total_lines { end_line } else { total_lines }
     let out = StrBuf.new(2048)
     let mut shown: i64 = 0
     let mut truncated = false
-    let mut idx: i64 = 0
-    while idx < total_lines {
-        let trimmed = all_lines[idx].trim()
-        if is_outline_decl_line(trimmed) {
-            let line_no = idx + 1
-            let clipped = if trimmed.len() > 200 { trimmed[..200] + "..." } else { trimmed }
-            let row = f"L{line_no}: {clipped}\n"
-            if shown >= cap or (out.len() + row.len() > max_bytes and shown > 0) {
-                truncated = true
-                break
+    while idx < limit_idx {
+        let raw_line = all_lines[idx]
+        let trimmed = raw_line.trim()
+        if is_outline_decl_line(raw_line) {
+            if filter_low == "" or trimmed.to_lower().contains(filter_low) {
+                let line_no = idx + 1
+                let clipped = if trimmed.len() > 200 { trimmed[..200] + "..." } else { trimmed }
+                let row = f"L{line_no}: {clipped}\n"
+                if shown >= cap or (out.len() + row.len() > max_bytes and shown > 0) {
+                    truncated = true
+                    break
+                }
+                out.push(row)
+                shown += 1
             }
-            out.push(row)
-            shown += 1
         }
         idx += 1
     }
@@ -1816,6 +2066,10 @@ fn tool_edit_multi_hunks(workdir: str, rel_path: str, expected_rev: str, hunks: 
 }
 
 fn tool_write(workdir: str, rel_path: str, expected_rev: str, content: str) -> Result<str, str> needs { fs, exec } {
+    return tool_write_ex(workdir, rel_path, expected_rev, content, false)
+}
+
+fn tool_write_ex(workdir: str, rel_path: str, expected_rev: str, content: str, force_overwrite: bool) -> Result<str, str> needs { fs, exec } {
     let full = safe_resolve_path(workdir, rel_path)?
     let exists = fs_exists(full)?
     let mut old_line_count: i64 = 0
@@ -1835,10 +2089,13 @@ fn tool_write(workdir: str, rel_path: str, expected_rev: str, content: str) -> R
         if cur_rev != expected_rev and cur_sha != expected_rev {
             return Err(f"stale_revision: expected={expected_rev} current={cur_rev}")
         }
+        old_line_count = cur.lines().len()
+        if old_line_count > 300 and not force_overwrite {
+            return Err(f"large_file_write_blocked: `{rel_path}` has {old_line_count} lines (>300); use `edit` with `edits` array or Hashline anchors for surgical changes (or pass force_overwrite=true if a full rewrite is strictly necessary)")
+        }
         if cur == content {
             return Ok(f"ok path={rel_path} rev={cur_rev} file_sha256={cur_sha} bytes={content.len()} changed=false noop_write=true")
         }
-        old_line_count = cur.lines().len()
     }
     atomic_write_file(full, content)?
     let new_sha = file_sha256(content)

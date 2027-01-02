@@ -28,6 +28,19 @@ fn default_compact_config(context_limit_tokens: i64) -> CompactConfig {
     )
 }
 
+fn make_compact_config(context_limit_tokens: i64, trigger_pct: i64, keep_recent_messages: i64, max_summary_chars: i64) -> CompactConfig {
+    let lim = if context_limit_tokens <= 0 { 128000 } else { context_limit_tokens }
+    let pct = if trigger_pct < 10 { 10 } else if trigger_pct > 95 { 95 } else { trigger_pct }
+    let keep = if keep_recent_messages < 1 { 1 } else { keep_recent_messages }
+    let max_sum = if max_summary_chars < 256 { 256 } else { max_summary_chars }
+    return CompactConfig(
+        context_limit_tokens: lim,
+        trigger_pct: pct,
+        keep_recent_messages: keep,
+        max_summary_chars: max_sum
+    )
+}
+
 fn estimate_tokens_from_chars(char_count: i64) -> i64 {
     requires char_count >= 0 and char_count <= 4000000000
     ensures result >= 0

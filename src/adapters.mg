@@ -56,8 +56,8 @@ fn canonical_tool_specs() -> [CanonicalToolSpec] {
         ),
         CanonicalToolSpec(
             name: "search",
-            description: "Fast ripgrep-backed search across workspace files with optional path and glob filters.",
-            parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"max_matches":{"type":"integer"}},"required":["pattern"]}"#
+            description: "Fast ripgrep-backed search across workspace files with optional path, glob, and context_lines (0-10) filters. When path targets a single file, returns rev=<12-hex> and records it for direct edit.",
+            parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"max_matches":{"type":"integer"},"context_lines":{"type":"integer"}},"required":["pattern"]}"#
         ),
         CanonicalToolSpec(
             name: "find_files",
@@ -66,8 +66,8 @@ fn canonical_tool_specs() -> [CanonicalToolSpec] {
         ),
         CanonicalToolSpec(
             name: "outline",
-            description: "Extract top-level declarations with 1-based line numbers from a source file.",
-            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"max_symbols":{"type":"integer"}},"required":["path"]}"#
+            description: "Extract declarations with 1-based line numbers from a source file, with optional case-insensitive filter and start_line/end_line range.",
+            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"max_symbols":{"type":"integer"},"filter":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path"]}"#
         ),
         CanonicalToolSpec(
             name: "lsp_info",
@@ -76,13 +76,13 @@ fn canonical_tool_specs() -> [CanonicalToolSpec] {
         ),
         CanonicalToolSpec(
             name: "edit",
-            description: "Atomic MVCC edit supporting Hashline anchors or exact replace.",
-            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"start_anchor":{"type":"string"},"end_anchor":{"type":"string"},"replacement":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"]}"#
+            description: "Atomic MVCC edit supporting Hashline anchors, exact replace, or multi-hunk edits array ([{old_text, new_text}]).",
+            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"start_anchor":{"type":"string"},"end_anchor":{"type":"string"},"replacement":{"type":"string"},"expected_sha256":{"type":"string"},"expected_rev":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"]}}},"required":["path"]}"#
         ),
         CanonicalToolSpec(
             name: "write",
-            description: "Create or atomically replace a workspace file.",
-            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"expected_rev":{"type":"string"}},"required":["path","content"]}"#
+            description: "Create or atomically replace a workspace file. Overwriting existing files > 300 lines requires force_overwrite=true (prefer edit).",
+            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"expected_rev":{"type":"string"},"force_overwrite":{"type":"boolean"}},"required":["path","content"]}"#
         ),
         CanonicalToolSpec(
             name: "run",
